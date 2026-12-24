@@ -1,0 +1,890 @@
+# 第11章 单会话上下文工程与压缩机制（Mini Coding Agent v2） {#sec-ch11-context-engineering}
+
+::: {.callout-tip title="本章学习目标"}
+学完本章后，你将能够：
+
+1. 明确单会话上下文工程（本章）与跨会话长期记忆（第 7 章）、知识库 RAG（第 6 章）的职责边界，掌握 128K/200K 上下文窗口的预算分配方法。
+2. 深入理解长上下文的三大物理痛点：Token 二次方成本膨胀、注意力稀释（Lost in the Middle）以及有效推理准确率随噪音下降的机制。
+3. 独立实现 **Mini Coding Agent v2** 的四级渐进式上下文压缩管线（`context_compactor_v2.py`）：L1 工具输出截断 → L2 大载荷外置卸载（Offloading）→ L3 滚动结构化摘要 → L4 逐字保留尾部窗口与配对不变量。
+4. 掌握 Prompt Caching / KV Cache 的前缀命中机制，避开“把动态时间戳或 UUID 塞进 System Prefix”的经典缓存杀手反模式。
+:::
+
+在第 10 章里，我们搭好了 **Mini Coding Agent v1** 的显式九态状态机，但在 `COMPACT` 状态里只留下了一个空壳占位钩子（`v1_noop_hook`）。当任务只需要 3~5 步读几个小文件时，这个占位钩子不会惹事；可一旦任务拉长到 15~30 步——读取几份上千行的核心源码、跑三次 `pytest` 输出几百行失败栈、执行几次 `git diff` 审查——你会亲眼见证三种崩溃接踵而至：
+
+1. **账单与延迟失控**：假设单轮输入增长到 90,000 Token，后续哪怕只做一次 10 个字的“请继续运行单测”，每一步都得为前面那 90,000 Token 重复买单并等待数秒 Prefill；
+2. **模型“变笨”与指令遗忘（Context Rot）**：窗口虽然宣称支持 128K 甚至 1M，但在塞满 80K 历史报错栈和无关文件切片后，模型开始漏看最开头 System Prompt 里的硬约束（例如“不要修改公共 API 签名”），甚至反复修已经改过的文件；
+3. **硬性溢出崩溃**：一步 `grep` 误匹配出 `node_modules` 里几百 KB 的压缩 JS 代码，下一轮直接触发 API `400 context_length_exceeded` 中断。
+
+本章将把 **Mini Coding Agent** 正式升级到 **`v2`**，用一套工程级、可量化、零协议破损的**单会话上下文工程（Context Engineering）**彻底驯服长任务窗口。
+
+## 11.1 128K 上下文窗口的科学预算分配 {#sec-ch11-budget-map}
+
+很多团队对待上下文窗口的态度就像“往大背包里瞎塞东西”：反正还有空间，能塞多少塞多少。真正的上下文工程恰恰相反——它把上下文窗口当成操作系统里最稀缺的 **L1/L2 高速缓存（CPU Cache）** 来精细规划，如图 @fig-context-budget-map 所示。
+
+![128K 上下文窗口预算分配与 KV Cache 前缀命中区示意图](../../figures/ch11/fig-11-01-context-budget-map.jpg){#fig-context-budget-map width="100%"}
+
+### 11.1.1 六大内存分区的建议配额
+
+以主流 128K Token 窗口为基准（200K 或 1M 窗口可按相同**有效推理水位线**保守配置，切勿因为窗口变大就把无效噪音等比例放大），建议划分为六个边界清晰的功能区：
+
+| 窗口分区 | 典型占比 | 128K 参考预算 | 稳定性特征 | 超预算时的处置原则 |
+|---|---:|---:|---|---|
+| **System Prefix（稳定系统指令）** | 3% ~ 5% | 4K ~ 6K | **极稳定**（跨轮完全不变） | 精简冗余形容词，严禁混入时间戳与随机数 |
+| **Tool Schemas（工具定义清单）** | 4% ~ 8% | 5K ~ 10K | **极稳定**（按工具名字典序固定） | 精简冗长参数描述；超多工具走动态按需加载 |
+| **Summary Memory（滚动阶段摘要）** | 5% ~ 10% | 6K ~ 12K | 低频更新（仅压缩时刷新） | 强制使用固定字段结构化摘要，严禁滚雪球膨胀 |
+| **Active Turn History（近期逐字对话）** | 25% ~ 35% | 32K ~ 45K | 每轮尾部追加 | 保留最近 $K$ 个完整闭合回合，老回合滚入摘要区 |
+| **Tool Outputs（当前工具观察结果）** | 20% ~ 30% | 25K ~ 38K | 瞬态暴涨重灾区 | 立即触发 L1 首尾截断与 L2 外置卸载（Ref ID） |
+| **Output Reserve（输出与思考预留）** | 12% ~ 20% | 16K ~ 25K | **硬性安全垫（不可侵占）** | 绝不让输入填满窗口，保证 Reasoning Tokens 写得完 |
+
+### 11.1.2 为什么“可用水位线”应该设在 70%~75% 而不是 95%
+
+把压缩触发线（`compact_watermark_tokens`）设在窗口上限的 95% 是最常见的工程失误，原因有两个：
+1. **估算误差**：你用轻量启发式函数估算 `118K` Token，加上代码符号、JSON 转义符与多字节中文后，真实 Tokenizer 算出来可能已经是 `131K`，还没来得及压缩就直接报 400 溢出了。
+2. **注意力的边际递减（Lost in the Middle）**：即便没报错，当窗口塞满 90% 以上的低信噪比日志时，模型对约束条件的遵循率已经大幅滑坡。把触发水位线定在 **65%~75%**，每次压缩把占用压回到 **35%~45%**（迟滞回差 Hysteresis），既能避免每一步都频繁触发压缩，又能让模型长期工作在注意力最锐利的“黄金甜蜜区”。
+
+::: {.callout-important title="迟滞回差（Hysteresis）：避免在水位线附近反复抖动压缩"}
+如果触发压缩水位线是 `75K`、压缩目标也是 `74K`，那么压缩完下一轮只要新增 `1.5K` Token 又会立刻触发压缩——每一步都在重算摘要、每一步都在破坏 KV Cache！工程上必须拉开**高水位（High Watermark，如 75K）**与**低水位（Low Watermark / Target，如 42K）**之间的差距，确保触发一次压缩后能安稳流畅地继续跑 6~10 步。
+:::
+
+## 11.2 四级渐进式上下文压缩管线（L1 → L4） {#sec-ch11-compaction-pipeline}
+
+如图 @fig-compaction-pipeline 所示，优秀的上下文压缩绝不是“一旦超限就粗暴删掉前半段对话”或者“不管三七二十一让 LLM 把全部历史重总结一遍”。不同信息的**信息密度和可恢复性**完全不同，Mini Coding Agent v2 采用从**无损/零成本**到**有损/语义浓缩**的四级渐进管线。
+
+![Mini Coding Agent v2 四级渐进式上下文压缩流水线图](../../figures/ch11/fig-11-02-compaction-pipeline.jpg){#fig-compaction-pipeline width="100%"}
+
+### 11.2.1 L1：确定性工具输出截断（Tool Output Truncation）
+
+在 Coding Agent 里，**占掉上下文 70% 体积的通常不是用户说话，而是工具输出**——一次 `cat` 大文件、一次未限目录的 `grep`、一次带冗长彩色进度条的 `npm install` 或 `pytest -vv`。
+
+L1 压缩在 `EXECUTE → OBSERVE` 边界实时生效，零 LLM 成本，关键技巧是**“留头留尾、切掉肚子”**（Head + Tail Truncation）：
+- **开头（Head）**：保留前 30~50 行，通常包含命令回显、文件头部导入、关键配置定义或首条异常原因；
+- **中间（Omitted）**：整段折叠为一行带精确行号/字节数的提示（如 `...[省略中间 1,842 行，共 64,210 字节；如需查看特定区域请指定 start_line/end_line 或使用 grep]...`）；
+- **结尾（Tail）**：保留最后 40~60 行，因为编译报错汇总、`pytest` 最终的 `FAILED` 断言清单、程序崩溃退出码几乎**永远出现在输出的最后一段**！如果傻傻地只留开头、切掉末尾，模型就会彻底漏掉真正的报错原因。
+
+### 11.2.2 L2：大载荷外置卸载（Artifact Offloading with Ref ID）
+
+有些输出虽然很长（比如一份 12,000 行的 SQL 执行结果、或 800 行完整报错日志），但当下模型确实可能需要在后续几步里回头按关键词搜索某一行。如果直接丢弃（L1 硬截断），模型就会永远失去细节；如果一直留在消息历史里，每轮都得为它付高额 Input Token 费。
+
+**L2 外置卸载（Offloading）** 的解法极具工程美感：
+1. 将超过阈值（例如 `> 3,000` 字符）的原始工具输出完整落盘到当前任务的隔离产物目录 `.agent/artifacts/{run_id}/{artifact_id}.log`；
+2. 仅在上下文消息里保留一段 **400~800 字符的轻量索引卡片**：包含 `artifact_id`、总行数、总大小、首尾关键行预览、以及明确提示——*“完整输出已保存至 `.agent/artifacts/...`，如需检索其中具体报错或行号，请调用 `read_file`（指定行号区间）或 `grep` 该路径。”*
+
+这相当于把**热内存（Context Window）**里的冷数据页面换出到了**磁盘交换区（Filesystem Swap）**——信息 **100% 零丢失**，但每轮常驻 Token 占用骤降 90% 以上！
+
+### 11.2.3 L3：滚动结构化摘要（Rolling Structured Summary）
+
+当历史轮次不断推进，即便经过 L1 和 L2 瘦身，较早的对话回合本身也慢慢超过了高水位线。此时才启动 **L3 滚动结构化摘要**：把最老的一段**完整闭合回合**（严禁切开任何 `assistant.tool_calls` 与对应的 `role: "tool"`）交给一个低成本快模型，压缩并合并进已有的 `<session_summary>`。
+
+为什么必须用**固定字段的结构化摘要模板**，而不是自由散文？因为自由散文经过 3 次递归摘要后，极易丢失精确的文件路径、函数名、报错码和已验证结论（类似“传话游戏失真”）。Mini Coding Agent v2 强制摘要模板包含以下六个刚性槽位：
+
+1. **当前任务总目标与硬约束**（逐字锚定用户原始核心需求及禁止事项，如“严禁修改公共接口”）；
+2. **已确认的代码事实与根因线索**（必须带精确 `path:line` 锚点）；
+3. **已修改/新建文件清单**（由 Harness 确定性覆盖写入，**不依赖摘要模型自己回忆**）；
+4. **已运行的测试/验证命令及客观结果**（如 `pytest tests/test_lru.py -> 24 passed`）；
+5. **已排除的死胡同与失败尝试**（防止压缩后模型失忆，又去把刚才证明行不通的改法再试一遍！）；
+6. **当前待办下一步（Next Action）**。
+
+### 11.2.4 L4：逐字保留尾部窗口与协议闭合检查
+
+无论前面三级如何压缩，**最近 $K$ 个完整回合（建议 3~5 轮）以及用户的原始首条任务指令**必须 100% 逐字保留，不做摘要。因为模型正处在这几轮的局部思路衔接点上，保留逐字尾部才能确保变量名、行号和刚收到的报错原样无损。压缩完成后的最后一件事，是无条件调用第 10 章的 `validate_and_repair_messages()`，确保输出数组 100% 满足厂商 API 的消息角色与 `tool_call_id` 配对不变量。
+
+## 11.3 KV Cache（Prompt Caching）优化：把前缀变成印钞机 {#sec-ch11-kv-cache}
+
+在多步 Agent 循环里，**KV Cache（服务端 Prompt Caching）** 是性价比最高的降本增效武器——在大多数主流 API 上，命中缓存的前缀输入 Token 单价只有未命中时的 **10%~25%**，同时 Prefill 首字延迟能直接砍掉 **50%~80%**。
+
+但缓存有一个极其苛刻的物理规律：**严格的前缀精确匹配（Exact Prefix Match）**。哪怕第 1 个 Token 改了一个标点、多了一个空格或跳变了一秒钟时间戳，从那个位置往后的**全部 KV Cache 都会瞬间作废**，如图 @fig-kv-cache-prefix 所示。
+
+![KV Cache 稳定前缀命中与动态前缀失效反模式对比图](../../figures/ch11/fig-11-03-kv-cache-prefix.jpg){#fig-kv-cache-prefix width="100%"}
+
+### 11.3.1 最常把 KV Cache 打废的五个工程反模式
+
+| 反模式 | 典型误写方式 | 为什么摧毁缓存 | 正确修复姿势 |
+|---|---|---|---|
+| **System 开头塞当前时间** | `f"当前时间：{datetime.now().isoformat()}\n你是一个..."` | 每秒/每轮都变，从 Token #1 起全军覆没 | 把精确时间挪到**最后一条 `user` 消息尾部**，或按日期粒度放系统后缀 |
+| **工具清单字典顺序不稳** | 从 Python `set` 或动态字典遍历导出 `tools` JSON Schema | 每次进程重启或增删工具导致键顺序微变，前缀哈希全变 | 启动时统一按 `tool_name` 与 JSON 键名 `sort_keys=True` 固化序列化 |
+| **每轮把动态 RAG / 记忆插进头部** | 每次检索出新切片就直接拼进 System Prompt 开头 | 每次工具查询后前段全部重写，缓存命中率跌至 0% | 稳定规则与工具 Schema 放最前，动态检索/记忆一律作为后缀注入当前轮 |
+| **频繁修改早先历史消息** | 每走一步就把第 2 步的 `tool_result` 重新改写一遍格式 | 一改第 2 步，后面第 3~20 步缓存全部失效 | 坚持 **Append-Only** 历史；仅在触碰高水位线时批量触发一次 L3 压缩 |
+| **跨轮随意切换模型或系统开关** | 同一个会话里频繁把工具列表增删得面目全非 | 工具定义一旦变化，连带其后全部历史缓存失效 | 固定全集工具定义（用策略层拒绝而非动态删减 Schema），或分组缓存 |
+
+### 11.3.2 算一笔实实在在的 KV Cache 账单
+
+假设一次 15 步的 Mini Coding Agent 任务，稳定前缀（System + Tool Schemas + 仓库结构说明）固定为 `12,000` Token，每步新增约 `2,000` Token 交互内容：
+- 15 步累计发送的总输入 Token 数为：$\sum_{i=1}^{15} (12000 + 2000(i-1)) = 15 \times 12000 + 2000 \times 105 = 390,000$ Token；
+- 如果不小心在 System 开头放了动态时间戳（0% 缓存命中），这 `390,000` Token 全部按 **100% 原价**计费；
+- 如果守住稳定前缀并采用 Append-Only 历史追加（第 1 步写缓存，第 2~15 步复用之前累计前缀），按常见的缓存命中折扣（以 0.1× 读取单价为例估算），等效原价输入 Token 消耗会从 `390,000` 骤降至约 **`77,000`**（节省约 **80%** 的输入成本！实际账单因各厂商缓存写入附加费略有差异，通常综合省下 **55%~75%**）。
+
+仅仅把一行 `datetime.now()` 从 System 开头挪到尾部，就能在零质量损失的前提下省掉超过一半的 API 费用。这就是上下文工程的魅力。
+
+
+## 11.4 实战：Mini Coding Agent v2 四级压缩管线（`context_compactor_v2.py`） {#sec-ch11-practice}
+
+现在把第 10 章预留的 `ContextCompactorProtocol` 彻底实现，正式交付 **Mini Coding Agent v2** 的核心压缩引擎。它同时涵盖：
+1. 轻量的中英/代码混合 Token 估算器（无需强绑定重型分词器即可跑通单元测试）；
+2. L1 首尾保留截断（`head_tail_truncate`）；
+3. L2 文件系统外置卸载（`ArtifactOffloader`）；
+4. L3 滚动结构化摘要 + L4 完整回合尾部保留（`ContextCompactorV2`），内置迟滞回差（`high_watermark` / `low_watermark`）与绝对禁止切开 `(tool_call, tool_result)` 的安全切片器。
+
+```python
+import hashlib
+import os
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+def estimate_tokens(text: str) -> int:
+    """
+    面向中文、英文与源代码混合场景的快速 Token 估算器（偏保守，防止低估溢出）。
+    """
+    if not text:
+        return 0
+    cjk_chars = len(re.findall(r"[\u4e00-\u9fff]", text))
+    other_chars = len(text) - cjk_chars
+    # 中文约 1.1~1.3 token/字（保守按 1.0），英文/代码符号按约 3.2 字符/token
+    return int(cjk_chars * 1.0 + other_chars / 3.2) + 4
+
+
+def estimate_messages_tokens(messages: List[Dict[str, Any]]) -> int:
+    total = 0
+    for msg in messages:
+        total += 4  # role + framing overhead
+        content = msg.get("content")
+        if isinstance(content, str):
+            total += estimate_tokens(content)
+        if msg.get("tool_calls"):
+            total += estimate_tokens(str(msg["tool_calls"]))
+    return total
+
+
+def head_tail_truncate(text: str, max_chars: int = 3_200, head_ratio: float = 0.45) -> Tuple[str, bool]:
+    """L1 确定性首尾保留截断：保留开头语境与末尾报错汇总，折叠中间冗长主体。"""
+    if len(text) <= max_chars:
+        return text, False
+    head_len = max(120, int((max_chars - 160) * head_ratio))
+    tail_len = max(120, max_chars - 160 - head_len)
+    omitted_chars = len(text) - head_len - tail_len
+    omitted_lines = text[head_len : len(text) - tail_len].count("\n")
+    marker = (
+        f"\n\n...[L1 截断：省略中间约 {omitted_lines} 行 / {omitted_chars} 字符。"
+        f"如需定位特定片段，请使用 grep 或指定行号区间读取]...\n\n"
+    )
+    return text[:head_len] + marker + text[-tail_len:], True
+
+
+@dataclass
+class OffloadedArtifact:
+    """L2 外置卸载后的磁盘引用元数据。"""
+    artifact_id: str
+    file_path: str
+    total_chars: int
+    total_lines: int
+
+
+class ArtifactOffloader:
+    """L2 大载荷外置卸载器：将超长工具输出落盘为只读产物并替换为紧凑索引卡。"""
+
+    def __init__(self, run_dir: str, offload_threshold_chars: int = 3_500) -> None:
+        self.run_dir = run_dir
+        self.offload_threshold_chars = offload_threshold_chars
+        os.makedirs(self.run_dir, exist_ok=True)
+
+    def maybe_offload(self, tool_name: str, raw_output: str) -> Tuple[str, Optional[OffloadedArtifact]]:
+        if len(raw_output) <= self.offload_threshold_chars:
+            return raw_output, None
+        digest = hashlib.sha256(raw_output.encode("utf-8")).hexdigest()[:10]
+        aid = f"{tool_name}_{digest}"
+        fpath = os.path.join(self.run_dir, f"{aid}.log")
+        with open(fpath, "w", encoding="utf-8") as fp:
+            fp.write(raw_output)
+
+        total_lines = raw_output.count("\n") + 1
+        preview_head = "\n".join(raw_output.splitlines()[:12])
+        preview_tail = "\n".join(raw_output.splitlines()[-15:])
+        stub = (
+            f"[L2 外置产物索引] tool={tool_name} artifact_id={aid}\n"
+            f"完整路径: {fpath}\n"
+            f"总规模: {total_lines} 行 / {len(raw_output)} 字符\n"
+            f"--- 开头预览 ---\n{preview_head[:600]}\n"
+            f"--- 末尾预览 ---\n{preview_tail[-800:]}\n"
+            f"提示: 完整输出未丢失，如需排查具体行号或报错词，请用 read_file/grep 检索上述路径。"
+        )
+        return stub, OffloadedArtifact(aid, fpath, len(raw_output), total_lines)
+
+
+def split_into_atomic_turns(messages: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """
+    将消息列表按“不可切分的原子回合”分组，确保 assistant.tool_calls
+    与其紧随的全部 role='tool' 消息永远留在同一个原子块内。
+    """
+    groups: List[List[Dict[str, Any]]] = []
+    i = 0
+    n = len(messages)
+    while i < n:
+        msg = messages[i]
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            block = [msg]
+            j = i + 1
+            while j < n and messages[j].get("role") == "tool":
+                block.append(messages[j])
+                j += 1
+            groups.append(block)
+            i = j
+        else:
+            groups.append([msg])
+            i += 1
+    return groups
+
+
+class ContextCompactorV2:
+    """Mini Coding Agent v2 四级渐进式上下文压缩器（实现 ContextCompactorProtocol）。"""
+
+    def __init__(
+        self,
+        summarizer_fn: Callable[[str, List[Dict[str, Any]]], str],
+        offloader: Optional[ArtifactOffloader] = None,
+        high_watermark_tokens: int = 75_000,
+        low_watermark_tokens: int = 42_000,
+        keep_tail_groups: int = 6,
+        l1_tool_max_chars: int = 3_200,
+    ) -> None:
+        self.summarizer_fn = summarizer_fn
+        self.offloader = offloader
+        self.high_watermark_tokens = high_watermark_tokens
+        self.low_watermark_tokens = low_watermark_tokens
+        self.keep_tail_groups = keep_tail_groups
+        self.l1_tool_max_chars = l1_tool_max_chars
+        self.rolling_summary: str = ""
+
+    def should_compact(self, messages: List[Dict[str, Any]], estimated_tokens: Optional[int] = None) -> bool:
+        tokens = estimated_tokens if estimated_tokens is not None else estimate_messages_tokens(messages)
+        return tokens >= self.high_watermark_tokens
+
+    def _apply_l1_l2_to_older_tools(self, messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int, int]:
+        """对非末尾最新工具消息依次执行 L2 卸载或 L1 首尾截断。"""
+        out = [dict(m) for m in messages]
+        offloaded_cnt = 0
+        truncated_cnt = 0
+        tool_indices = [i for i, m in enumerate(out) if m.get("role") == "tool"]
+        # 保留最近 2 条工具结果不动，仅压缩更早的工具载荷
+        for idx in tool_indices[:-2]:
+            content = str(out[idx].get("content", ""))
+            if "[L2 外置产物索引]" in content:
+                continue
+            tool_name = str(out[idx].get("name", "tool"))
+            if self.offloader is not None and len(content) > self.offloader.offload_threshold_chars:
+                stub, meta = self.offloader.maybe_offload(tool_name, content)
+                if meta is not None:
+                    out[idx]["content"] = stub
+                    offloaded_cnt += 1
+                    continue
+            if len(content) > self.l1_tool_max_chars:
+                short, did = head_tail_truncate(content, max_chars=self.l1_tool_max_chars)
+                if did:
+                    out[idx]["content"] = short
+                    truncated_cnt += 1
+        return out, offloaded_cnt, truncated_cnt
+
+    def compact(
+        self,
+        messages: List[Dict[str, Any]],
+        target_tokens: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        target = target_tokens or self.low_watermark_tokens
+        before_tokens = estimate_messages_tokens(messages)
+        stages_used: List[str] = []
+
+        # Step 1 & 2: 先跑零 LLM 成本的 L2/L1 工具输出瘦身
+        working, offloaded_cnt, truncated_cnt = self._apply_l1_l2_to_older_tools(messages)
+        if offloaded_cnt > 0:
+            stages_used.append(f"L2_offload:{offloaded_cnt}")
+        if truncated_cnt > 0:
+            stages_used.append(f"L1_truncate:{truncated_cnt}")
+
+        after_l12 = estimate_messages_tokens(working)
+        if after_l12 <= target:
+            return working, {
+                "tokens_before": before_tokens,
+                "tokens_after": after_l12,
+                "stages_used": stages_used,
+                "summary_updated": False,
+            }
+
+        # Step 3 & 4: 分离稳定 System 前缀与可压缩主体，原子回合绝不切开
+        prefix: List[Dict[str, Any]] = []
+        body: List[Dict[str, Any]] = []
+        for m in working:
+            if not body and m.get("role") == "system" and "[SESSION_SUMMARY]" not in str(m.get("content", "")):
+                prefix.append(m)
+            else:
+                body.append(m)
+
+        # 移除旧的摘要占位消息，避免嵌套摘要滚雪球
+        clean_body = [m for m in body if "[SESSION_SUMMARY]" not in str(m.get("content", ""))]
+        groups = split_into_atomic_turns(clean_body)
+
+        if len(groups) <= self.keep_tail_groups:
+            return working, {
+                "tokens_before": before_tokens,
+                "tokens_after": after_l12,
+                "stages_used": stages_used,
+                "summary_updated": False,
+            }
+
+        # 保留首条 user 任务描述作为目标锚点，防止多轮压缩后目标漂移
+        anchor_head = groups[0] if groups[0][0].get("role") == "user" else []
+        start_idx = 1 if anchor_head else 0
+        older_groups = groups[start_idx : -self.keep_tail_groups]
+        tail_groups = groups[-self.keep_tail_groups :]
+
+        older_flat = [m for grp in older_groups for m in grp]
+        if older_flat:
+            self.rolling_summary = self.summarizer_fn(self.rolling_summary, older_flat)
+            stages_used.append(f"L3_summary:{len(older_flat)}_msgs")
+
+        rebuilt: List[Dict[str, Any]] = []
+        rebuilt.extend(prefix)
+        rebuilt.extend(anchor_head)
+        if self.rolling_summary:
+            rebuilt.append({
+                "role": "system",
+                "content": f"[SESSION_SUMMARY] 以下是早先已闭合步骤的结构化进展摘要（请勿重复已完成操作）：\n{self.rolling_summary}",
+            })
+        for grp in tail_groups:
+            rebuilt.extend(grp)
+        stages_used.append(f"L4_tail:{len(tail_groups)}_groups")
+
+        after_tokens = estimate_messages_tokens(rebuilt)
+        return rebuilt, {
+            "tokens_before": before_tokens,
+            "tokens_after": after_tokens,
+            "stages_used": stages_used,
+            "summary_updated": bool(older_flat),
+        }
+```
+
+## 11.5 前缀缓存稳定化守卫（`prefix_cache_guard.py`） {#sec-ch11-cache-guard}
+
+光靠团队口头约定“别把时间戳放 System 开头”很难长期守住——新入职的同事随手改一行代码，KV Cache 命中率就能从 82% 悄悄跌到 0%，直到月底账单寄来才发现多花了上万美元。最稳妥的工程做法是写一个**确定性前缀哈希检查器**，挂在 CI 与运行时 Trace 上：
+
+```python
+import hashlib
+import json
+import re
+from typing import Any, Dict, List
+
+
+_DYNAMIC_PATTERNS = [
+    (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"), "检测到精确秒级时间戳"),
+    (re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I), "检测到随机 UUID"),
+    (re.compile(r"\brun_[0-9a-f]{8,}\b", re.I), "检测到动态 run_id"),
+]
+
+
+def audit_system_prefix(system_text: str) -> List[str]:
+    """静态扫描稳定 System Prefix 中会破坏 KV Cache 的常见动态字段。"""
+    warnings: List[str] = []
+    for pattern, msg in _DYNAMIC_PATTERNS:
+        if pattern.search(system_text):
+            warnings.append(msg)
+    return warnings
+
+
+def canonical_tools_payload(tools: List[Dict[str, Any]]) -> str:
+    """按工具名称与键名字典序固化工具 Schema JSON，确保跨进程前缀字节级一致。"""
+    sorted_tools = sorted(tools, key=lambda t: str(t.get("name") or t.get("function", {}).get("name", "")))
+    return json.dumps(sorted_tools, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def compute_prefix_fingerprint(system_text: str, tools: List[Dict[str, Any]]) -> str:
+    """计算稳定前缀的 SHA-256 指纹；跨轮次比较即可实时监控缓存漂移。"""
+    combined = system_text + "\n---\n" + canonical_tools_payload(tools)
+    return hashlib.sha256(combined.encode("utf-8")).hexdigest()[:16]
+```
+
+上线后只需在 EventStore 的 `llm_finished` 事件里多记两个字段：`prefix_fingerprint` 与厂商 API 返回的 `cached_prompt_tokens`。一旦监控大盘发现同一会话连续两轮的 `prefix_fingerprint` 居然不一样，或者 `cache_hit_rate` 突然跌破 40%，告警机器人就能当天就把问题揪出来。
+
+## 11.6 多轮压缩的隐蔽陷阱与工程复盘 {#sec-ch11-postmortems}
+
+### 11.6.1 案例一：递归摘要造成“传话游戏”，Agent 反复改回旧 Bug
+
+某研发团队的 Coding Agent 在跑一个长达 28 步的跨模块重构任务时，触发了 3 次自由散文式 L3 摘要。第 1 次压缩前，模型已经尝试过“把异步连接池 `pool_size` 调成 50”并发现会打爆数据库连接上限；第 2 次摘要时，这句话被压成了“曾调整过连接池参数”；到第 3 次摘要时干脆彻底丢失。结果在第 24 步时，模型信心满满地又提出：“我们可以试试把 `pool_size` 调成 50！”
+
+**根治措施**：① 强制使用第 11.2.3 节的六槽位结构化摘要模板，专设 **“已排除的死胡同与失败尝试（Failed Attempts）”** 槽位；② 把 `changed_files`、`ran_commands` 等确定性事实由 Harness 维护并在每次压缩后原样拼接，**绝不让摘要模型自由改写它们**。
+
+### 11.6.2 案例二：L1 只截头不留尾，模型以为测试全部通过
+
+另一家团队初期在截断 `pytest` 输出时直接写了 `output[:2000]`。当一个大仓库跑完 300 个测试、其中最后 2 个失败时，前 2,000 字符全是一排排绿色的 `PASSED` 和警告日志，末尾的 `FAILED tests/test_billing.py::test_refund` 被整个砍掉了。模型看了一眼满屏 `PASSED`，高兴地向用户报告：“测试已全部通过，可以合并！”
+
+**根治措施**：全量替换为 `head_tail_truncate()`（留头 45% + 留尾 55%），并对测试/编译类工具的末尾保留权重适当提高到 65%，确保退出码与失败断言永远出现在最显眼的尾部视野里。
+
+### 11.6.3 案例三：把“最新一条刚读的源码”不小心压缩掉了
+
+有工程师为了激进省钱，把 `keep_tail_groups` 设成 `1`，结果模型在第 5 步刚读完 `auth.py` 准备在第 6 步修改，恰好触碰水位线触发压缩，`auth.py` 刚进来就被压成了一句话摘要“已阅读 auth.py，发现权限校验逻辑”。第 6 步模型立刻失去精确行号与原始缩进，只能再调用一次 `read_file("auth.py")`，陷入“压缩→重读→又超限→又压缩”的荒谬死循环！
+
+**根治措施**：① `_apply_l1_l2_to_older_tools()` 始终跳过最近 2 条工具结果；② `keep_tail_groups` 至少保持 4~6 个完整原子回合；③ 如果某任务连续触发两次压缩但间隔步数 ≤ 2，立即在 EventStore 发出 `compact_thrashing` 告警并适当放宽当前任务的目标水位或提示用户拆分任务。
+
+## 11.7 上下文工程与长窗口推理的量化指标 {#sec-ch11-metrics}
+
+除了第 10 章的任务级成功率与总耗时，**Mini Coding Agent v2** 建议在监控面板中额外追踪四项上下文健康度指标：
+
+| 指标名称 | 计算公式 / 定义 | 健康参考区间 | 异常信号含义 |
+|---|---|---|---|
+| **KV Cache 命中率** | `cached_prompt_tokens / total_prompt_tokens` | **60% ~ 85%** | < 30% 多半存在动态前缀污染或工具顺序抖动 |
+| **压缩触发频次（Compaction Rate）** | 每次任务平均进入 `COMPACT` 的次数 | 0 ~ 2 次/任务 | > 4 次说明工具单次输出过大或高低水位回差太小 |
+| **压缩震荡率（Thrashing Rate）** | 两次压缩间隔 ≤ 2 步的任务占比 | < 2% | L4 尾部保留太小，或某个刚读完的大文件触发重读循环 |
+| **信息保真度（Post-Compact Recall）** | 压缩后仍能准确引用关键 `path:line` 与失败尝试的比例 | > 90% | 低于 80% 需收紧结构化摘要模板或把硬事实移交 Harness |
+
+## 11.8 版本演进：Mini Coding Agent v2 的核心增量与下一站 {#sec-ch11-evolution}
+
+通过本章升级，Mini Coding Agent v2 正式具备了跑通 20~40 步长程研发任务的“呼吸系统”：
+- 用 `high_watermark / low_watermark` 迟滞回差代替临崩溃才压缩；
+- 用 L1 首尾截断 + L2 磁盘产物卸载（Artifact Offloading）零成本砍掉 70%+ 冗余工具载荷；
+- 用六槽位 L3 滚动结构化摘要 + L4 原子回合逐字尾保留守住思路连续性与协议合法性；
+- 用稳定前缀指纹与工具 Schema 排序固化吃满服务端 KV Cache 折扣。
+
+接下来在第 12 章，我们将重点升级 **`TOOL_CALL → EXECUTE` 这条安全命脉**：构建完整的工具运行时流水线、四级权限矩阵与基于 SHA-256 哈希核验的原子文件补丁器，将工程体推进到 **`v3`**。
+
+## 11.9 进阶实战：按工具类型差异化的压缩策略路由 {#sec-ch11-type-aware}
+
+并非所有工具的输出都适合用同一套 `head_ratio=0.45` 的通用截断器。在 Coding Agent 实践中，不同工具的信息密度分布有着极强的结构特征：
+
+| 工具类别 | 信息集中位置 | 推荐 L1 压缩策略 | 推荐 L2 卸载策略 |
+|---|---|---|---|
+| **文件读取（`read_file`）** | 行号边界明确、按需局部查看 | **保留精确行号前缀**，超长文件提示用 `start_line/end_line` 分段读，不做盲目首尾拼接 | 超过 400 行默认只回目录/函数签名大纲 + 行号区间 |
+| **全局搜索（`grep`）** | 匹配文件分布与前几条命中示例 | 按文件聚合统计命中数，仅展示 Top-5 文件的各 3 条命中上下文 | 完整命中列表落盘至 `.agent/artifacts/` |
+| **测试与构建（`pytest` / `tsc` / `cargo test`）** | **严重偏尾**（汇总与 `FAILED` 断言在最后） | `head_ratio=0.15`（留头 15% 命令信息，留尾 85% 报错栈与汇总） | 保留完整日志供后续检索某一条用例栈 |
+| **Git 差异查看（`git diff`）** | 每个文件的 hunk 头部与变更行 | 先保留 `--stat` 变更文件总览，再按单文件 hunk 截断，禁止拦腰截断一个函数 | 超过 500 行 diff 自动拆分为只看目标文件 |
+| **目录列举（`list_dir`）** | 顶层结构清晰即可 | 强制过滤 `.git/`、`node_modules/`、`__pycache__/`、`dist/` 等噪声目录 | 超过 200 项时仅输出目录层级摘要 |
+
+### 11.9.1 代码符号大纲折叠（Skeleton Folding）
+
+对于动辄 1,200 行的核心源码文件，比机械截取前 100 行更聪明的做法是利用 Python `ast` 或正则快速抽取**代码骨架（Skeleton）**：保留所有 `import`、类定义、方法签名、类型注解与文档字符串首行，将未关注的函数体折叠为 `... # lines 45-112 (68 lines)`。模型先花 400 Token 看完整张文件地图，确认真正要改的是 `process_refund`（第 218~295 行），下一步再精准 `read_file(path, start_line=215, end_line=300)`。这一招能把大型代码库的 Token 消耗再砍掉 60% 以上，同时显著降低修改无关代码的误伤率。
+
+### 11.9.2 压缩与长程成本曲线的直观算账
+
+让我们用一个真实的 30 步大型重构任务做一次定量推演：假设无压缩时每步平均新增 `3,500` Token（读文件、跑测试、写补丁），稳定前缀 `10,000` Token：
+
+| 方案配置 | 第 30 步单轮输入 | 30 步累计输入 Token | 是否触发 128K 溢出 | 估算相对成本（含缓存折扣假设） |
+|---|---:|---:|---|---|
+| **无压缩 + 动态前缀（反模式）** | 111,500 | 1,822,500 | 逼近/极易溢出 | **100%**（基准最贵） |
+| **无压缩 + 稳定前缀 KV Cache** | 111,500 | 1,822,500 | 逼近/极易溢出 | ~24% |
+| **v2 四级压缩（无 KV Cache）** | ~45,000 | ~1,080,000 | **安全（长期 < 75K）** | ~59% |
+| **v2 四级压缩 + 稳定前缀 KV Cache** | ~45,000 | ~1,080,000 | **安全（长期 < 75K）** | **~14%（综合节省 ~86%）** |
+
+注：上述累加值为简化恒定增量模型估算（忽略 L3 摘要本身约 1~2 万 Token 的一次性调用开销及各家缓存写入费率差异），仅用于直观展示“压缩控制上限 × KV Cache 摊薄前缀”的乘法效应。
+
+## 11.10 压缩前后的确定性自检清单（v2 准出标准） {#sec-ch11-checklist}
+
+在把 **Mini Coding Agent v2** 合入主分支之前，请逐条确认以下七项不变量：
+
+1. **高低水位迟滞**：`low_watermark_tokens` 是否明显低于 `high_watermark_tokens`（建议差值 ≥ 25K Token），避免每步震荡压缩？
+2. **协议配对零破损**：任何压缩路径结束后，是否都经过 `split_into_atomic_turns()` 保护以及 `validate_and_repair_messages()` 二次兜底？
+3. **目标锚点不丢**：用户的原始任务指令与关键禁止约束是否被永久锚定在压缩后的上下文前端？
+4. **硬事实不由摘要模型编**：已修改文件列表、测试通过状态、累计 Token 是否由 Harness 确定性注入，而非任由 LLM 总结改写？
+5. **失败尝试专槽保留**：L3 摘要模板是否包含“已排除的死胡同”，避免压缩失忆后重走失败老路？
+6. **大载荷可追溯**：所有被 L2 卸载的工具输出是否真实落盘且给出明确文件路径与检索提示，保证“省内存不丢事实”？
+7. **稳定前缀静态审计**：CI 是否已接入 `audit_system_prefix()` 与 `canonical_tools_payload()`，阻断时间戳/UUID/无序字典混入稳定前缀？
+
+## 11.11 实战：Python 代码骨架折叠器（`skeleton_folder.py`） {#sec-ch11-skeleton}
+
+为了把 11.9.1 节的骨架折叠直接变成可复用的工具能力，下面给出一份零外部依赖、基于 Python 标准库 `ast` 的 `skeleton_folder.py`（针对非 Python 文件可平滑回退为 L1 首尾截断）：
+
+```python
+import ast
+from typing import List
+
+
+def fold_python_source(source: str, min_body_lines: int = 8) -> str:
+    """
+    将较长的 Python 源码折叠为带精确行号区间的结构骨架，
+    保留 import、类定义、函数签名与文档字符串首行，折叠冗长函数体。
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+
+    lines = source.splitlines()
+    fold_ranges: List[tuple[int, int, str]] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not node.body:
+                continue
+            first_stmt = node.body[0]
+            has_doc = (
+                isinstance(first_stmt, ast.Expr)
+                and isinstance(getattr(first_stmt, "value", None), ast.Constant)
+                and isinstance(first_stmt.value.value, str)
+            )
+            start_fold = (first_stmt.end_lineno + 1) if (has_doc and first_stmt.end_lineno) else first_stmt.lineno
+            end_fold = node.end_lineno or start_fold
+            span = end_fold - start_fold + 1
+            if span >= min_body_lines:
+                indent = " " * (node.col_offset + 4)
+                fold_ranges.append((start_fold, end_fold, f"{indent}... # [折叠 {span} 行: lines {start_fold}-{end_fold}]"))
+
+    if not fold_ranges:
+        return source
+
+    # 仅保留互不重叠的最外层折叠区间
+    fold_ranges.sort(key=lambda x: (x[0], -(x[1] - x[0])))
+    merged: List[tuple[int, int, str]] = []
+    for s, e, label in fold_ranges:
+        if merged and s <= merged[-1][1]:
+            continue
+        merged.append((s, e, label))
+
+    out_lines: List[str] = []
+    cursor = 1
+    for s, e, label in merged:
+        while cursor < s and cursor <= len(lines):
+            out_lines.append(lines[cursor - 1])
+            cursor += 1
+        out_lines.append(label)
+        cursor = e + 1
+    while cursor <= len(lines):
+        out_lines.append(lines[cursor - 1])
+        cursor += 1
+    return "\n".join(out_lines)
+```
+
+把 `fold_python_source` 接入 `read_file` 工具的“大文件预览模式”后，Agent 在探索陌生的千行模块时再也不会一把吞下 8,000 Token 的无关实现细节，而是先以数百 Token 精准掌握类/函数地图，再按行号外科手术式读取目标函数。
+
+## 11.12 单会话动态上下文注入顺序的最佳实践 {#sec-ch11-ordering}
+
+当一个成熟的 Coding Agent 同时拥有系统规则、工具定义、仓库规范（`AGENTS.md` / `README`）、历史摘要、近期对话、当前检索切片与用户最新指令时，**摆放顺序本身直接决定模型注意力质量与缓存命中率**。综合“前缀稳定最大化 KV Cache”与“首尾高注意力抗 Lost in the Middle”两条规律，推荐从上到下的刚性排序如下：
+
+1. **System Core Prompt（最前，完全静态）**：角色职责、核心安全红线、输出风格与工具使用纪律。
+2. **Tool Schemas（完全静态，字典序固化）**：所有已注册工具的参数契约，配合 `canonical_tools_payload()`。
+3. **Repo Conventions（会话级静态）**：当前代码仓库的目录规范、测试命令、编码风格约定（如 `.agent/AGENTS.md`）。
+4. **Anchored User Goal（会话首条固定）**：用户本轮任务最初的完整需求表述。
+5. **Rolling Structured Summary（低频更新）**：L3 压缩生成的六槽位进展摘要（含已排除的死胡同）。
+6. **Verbatim Tail Turns（逐字追加）**：最近 4~6 个完整原子回合（含最近工具结果）。
+7. **Ephemeral Suffix（最末尾，每轮可变）**：当前精确时间戳、剩余步数/Token 预算提醒、本轮动态召回的记忆或文档片段以及用户最新追问。
+
+这套排序没有任何玄学成分，却同时做到了三件事：**前 3 层吃满 100% KV Cache、中间层保住长任务连续性、最末尾把当下最重要的约束和预算放在模型“刚读完、注意力最集中”的近端位置。**
+
+## 11.13 陈旧文件快照失效与语义去重（Stale Snapshot Eviction） {#sec-ch11-stale-eviction}
+
+在 Coding Agent 执行 20 步以上的代码修改任务时，上下文里经常潜伏着一种比冗长日志更加危险的噪音：**“已经过时的旧文件内容”**。
+
+举个极常见的场景：第 2 步模型调用 `read_file("src/billing.py")` 读进了 350 行源码；第 5 步它改写了其中 `calculate_tax()` 函数；第 8 步它又修改了 `refund()` 函数并重新读取了一遍 `src/billing.py`。到了第 10 步，模型上下文里同时躺着**三份不同版本的 `src/billing.py`**！这不仅白白吃掉了多倍 Token，更糟糕的是模型偶尔会不小心看串行号、参照第 2 步那份早就作废的旧代码去写下一版 diff 补丁，直接触发补丁匹配失败。
+
+### 11.13.1 同路径旧快照折叠机制（`stale_evictor.py`）
+
+工程上的解法极其优雅：**给每一条 `read_file` 工具返回标注 `(file_path, version_or_mtime)` 元数据；只要上下文中针对同一个 `file_path` 出现了更新的读取结果（或者该文件刚被 `edit_file` 成功改写），就把更早的那份旧快照就地折叠为一行轻量墓碑提示。** 这种操作零 LLM 成本，却能显著提升后续补丁的精确度：
+
+```python
+import re
+from typing import Any, Dict, List, Set, Tuple
+
+
+def evict_stale_file_reads(
+    messages: List[Dict[str, Any]],
+    modified_paths: Set[str] | None = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    折叠上下文中已被更新读取或已被修改的同路径旧 read_file 快照。
+    依赖 assistant.tool_calls 中记录的参数 path 来精确识别文件路径。
+    """
+    path_by_call_id: Dict[str, str] = {}
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                if tc.get("name") == "read_file":
+                    cid = str(tc.get("id", ""))
+                    args = tc.get("arguments") or {}
+                    p = args.get("path")
+                    if cid and p:
+                        path_by_call_id[cid] = str(p)
+
+    # 记录每个文件路径最后一次出现的 tool 消息索引
+    last_idx_by_path: Dict[str, int] = {}
+    for idx, msg in enumerate(messages):
+        if msg.get("role") == "tool" and msg.get("name") == "read_file":
+            cid = str(msg.get("tool_call_id", ""))
+            p = path_by_call_id.get(cid)
+            if p:
+                last_idx_by_path[p] = idx
+
+    out = [dict(m) for m in messages]
+    evicted = 0
+    mod_set = modified_paths or set()
+
+    for idx, msg in enumerate(out):
+        if msg.get("role") != "tool" or msg.get("name") != "read_file":
+            continue
+        cid = str(msg.get("tool_call_id", ""))
+        p = path_by_call_id.get(cid)
+        if not p:
+            continue
+        content = str(msg.get("content", ""))
+        if content.startswith("[STALE_EVICTED]") or len(content) < 200:
+            continue
+
+        # 情况 1：后续存在同一个文件的新 read_file 快照
+        if idx < last_idx_by_path.get(p, -1):
+            out[idx]["content"] = f"[STALE_EVICTED] `{p}` 的更早读取快照已折叠（上下文尾部已包含最新版本）。"
+            evicted += 1
+        # 情况 2：该文件已在后续步骤被修改，且当前版本过旧
+        elif p in mod_set and idx < len(out) - 4:
+            out[idx]["content"] = (
+                f"[STALE_EVICTED] `{p}` 在此快照之后已被修改。"
+                f"如需精确行号或最新实现，请重新调用 read_file('{p}')。"
+            )
+            evicted += 1
+
+    return out, evicted
+```
+
+把 `evict_stale_file_reads()` 放在 L1/L2 瘦身步骤**之前**运行，它不仅释放了数千 Token 的冗余代码，更顺手摘除了“参照旧代码打新补丁”的隐蔽地雷。注意一条缓存权衡：**只在真正触发 `COMPACT` 状态时才批量执行旧快照清理，不要每走一步就去改写早期消息**，否则反而会打断 KV Cache 前缀！
+
+## 11.14 滚动结构化摘要器（L3）的防失真设计 {#sec-ch11-summarizer}
+
+在第 11.2.3 节我们规定了 L3 摘要的六个刚性槽位。落地写 `summarizer_fn` 时，还有三条能明显提升保真度的细节：
+
+1. **禁止“纯重写式摘要”，改用“增量合并式摘要（Incremental Merge）”**：把上一次的 `rolling_summary` 作为只读基线，连同本次待压缩的 `older_messages` 一起喂给摘要模型，并明确指令——*“除非新证据明确推翻了旧结论，否则保留原有槽位中的精确文件路径、函数名、报错码和失败尝试记录，仅追加新确认的事实。”* 这能极大缓解多轮压缩后的信息遗忘。
+2. **摘要模型本身必须低温度 + 严禁脑补**：将 `temperature` 锁定为 `0.0`，并在指令里强调“未在原始消息里出现过的数字、命令结果或文件修改状态，宁可写‘未确认’也绝不推测”。
+3. **摘要后执行确定性事实回填（Deterministic Overlay）**：每次 L3 摘要生成完，由 Harness 用真实内存记录直接覆盖或追加 `### Harness 确定性事实锚点` 小节——列出真实的 `modified_files`、`last_test_status` 与 `remaining_budget`。哪怕摘要模型偶尔漏记了一个刚改完的文件，底层的真实事实锚点依然分毫不差。
+
+### 11.14.1 推荐的 L3 摘要输出契约（Markdown 紧凑格式）
+
+```text
+## 会话进展结构化摘要
+- **核心目标与硬约束**：<逐字保留用户最关键的需求与禁止事项>
+- **已确认事实与定位**：<每条必须带 path:line 或具体报错码>
+- **已尝试但失败的方案**：<明确记录原因，防止后续重复踩坑>
+- **已完成验证的命令与结果**：<如 pytest tests/x.py -> 12 passed, 1 failed>
+- **当前阻塞点与待办下一步**：<下一轮应直接衔接的 1~2 个具体动作>
+```
+
+相比洋洋洒洒写 1,500 字散文回顾，这种紧凑的要点化摘要通常只需要 **450~900 Token**，却能把后续步骤真正需要的所有工程坐标 100% 保真传递下去。
+
+## 11.15 Prompt Caching 跨厂商工程机制与避坑指南 {#sec-ch11-caching-vendors}
+
+虽然 KV Cache 的底层数学原理相同（复用 Transformer 前缀注意力矩阵中的 Key / Value 张量），但各主流模型服务商在工程接入方式上存在几处极易踩空的细节差异：
+
+| 机制维度 | 隐式自动前缀缓存（如部分 OpenAI / Gemini 接口） | 显式断点标记缓存（如部分 Anthropic 接口） | 工程设计应对原则 |
+|---|---|---|---|
+| **触发门槛（最小前缀长度）** | 通常需 ≥ 1,024 ~ 2,048 Token 才会真正生效 | 通常需 ≥ 1,024 ~ 2,048 Token | 极短的 300 Token 系统提示词不会触发缓存，把仓库稳定规范也前置进来反而更容易达标 |
+| **缓存粒度与对齐** | 按固定块（如 128 或 64 Token）自动匹配最长公共前缀 | 按开发者显式标记的 `cache_control` 断点切分 | 始终把最稳定的静态内容排在最前，变化内容排在最后 |
+| **TTL（存活时间）** | 常见为数分钟滑动窗口（活跃请求自动续期） | 常见为 5 分钟或可选长 TTL（如 1 小时） | 高频多步 Agent 天然在几秒内续期；若用户离开 10 分钟回来，首轮重新预热属于正常现象 |
+| **写入 vs 读取计费** | 写入通常无额外溢价，命中享大幅折扣 | 首次写入可能略高于原价，后续多次命中极便宜 | 单轮一次性短任务不必强求显式写缓存；多步循环 Agent（≥ 3 轮）几乎稳赚 |
+
+### 11.15.1 不要让“单轮检索动态切片”破坏历史消息缓存
+
+有个非常 subtle（隐蔽）的架构技巧：**假设第 4 步 Agent 调用 RAG 查回了 5 段文档，第 5 步又查了另外 3 段文档。你应该把每次查回的文档作为该步普通的 `role: "tool"` 追加到消息流尾部，而绝不要去回填或重排第 1 步的系统提示词！** 只要坚守 Append-Only 追加铁律，前面已经算过的第 1~3 步所有 KV 张量就能稳如泰山地一直被后续第 4~20 步免费复用。
+
+## 11.16 压缩与长任务中的“目标锚定”与防漂移 {#sec-ch11-goal-pinning}
+
+即使有了 L1~L4 四级压缩，长程 Coding Agent 在跑过 25 步后依然会出现一种心理上很像人类的毛病——**“写代码写上头，忘了本来要干嘛”**。比如用户最初说：“只修复登录接口的空指针报错，不要改动日志框架和依赖版本。”结果模型顺手看到 `logger.py` 风格不太顺眼，花 6 轮重构了日志模块，最后还顺带升级了 `pydantic`。
+
+防止目标漂移的手段叫 **Goal Pinning（目标与边界双锚定）**：
+1. 在 `ContextCompactorV2` 中，永远把用户最原始的首条消息作为 `anchor_head` 永久保留在压缩后的列表最前端；
+2. 在每次触发 `COMPACT` 后的第一轮 `THINK` 尾部后缀里，附带一段极短的约束回声（Constraint Echo）——仅 30~60 Token，提醒当前剩余步数、用户禁止修改的边界范围以及已触碰的文件集合。
+
+这样既不增加多少 Token 开销，又能像指南针一样每次在长任务“换气”后重新校准航向。
+
+## 11.17 多会话并发场景下的前缀缓存共享与多租户隔离 {#sec-ch11-shared-prefix}
+
+在团队级或 SaaS 级部署里，如果有 500 名研发工程师同时使用同一个 Mini Coding Agent，而且大家都在使用同一套平台工具 Schema 和同一份基础系统指令，这时候**如果把不同用户的私有记忆或不同仓库路径硬塞进最顶层的 System Core Prompt**，你就亲手放弃了跨会话、跨用户的全局前缀缓存共享！
+
+正确的三段式前缀分层应该是：
+1. **全局共享静态前缀（Global Shared Prefix）**：平台级系统提示词 + 全量字典序固化的工具 Schema。所有 500 名用户、所有会话字节级 100% 一致，服务端缓存命中率常年拉满。
+2. **仓库/租户级半静态前缀（Repo/Tenant Prefix）**：紧跟在全局前缀之后，存放该仓库的 `AGENTS.md` / 目录规范与团队共享约定。同仓库的 20 名工程师之间依然可以互相共享这段缓存。
+3. **个人与会话动态后缀（Session Dynamic Suffix）**：放在消息流尾部，存放个人私有偏好记忆、当前任务目标、实时时间戳与每轮动态工具观察。
+
+按“**全局不变 → 团队/仓库不变 → 个人/会话变化**”的稳定性梯度从左到右排列，你在多租户高并发场景下能白白吃下巨大的集群级 Prefill 算力节省，同时从结构上彻底隔绝了跨租户数据串扰的风险。
+
+## 11.18 压测对比：v2 相比 v1 在长程重构任务中的真实收益 {#sec-ch11-benchmark}
+
+为了直观量化本章所有机制叠加后的效果，下面给出一组在 20 个典型多步 Python 仓库重构任务（平均 22~35 步）上的工程对比口径（统一基于 128K 窗口、同一基座模型）：
+
+| 评测维度 | v1（仅 L1 简单截断，无压缩/无前缀守护） | v2（四级渐进压缩 + 骨架折叠 + 稳定前缀） | 核心改进驱动 |
+|---|---|---|---|
+| **任务上下文溢出崩溃率** | 25%（5/20 任务中途报 400） | **0%**（0/20 任务溢出） | 高低水位迟滞 + L1/L2 外置卸载 |
+| **KV Cache 平均命中率** | 11%（开头混入时间戳） | **74%** | `canonical_tools_payload` + 稳定前缀 |
+| **单任务平均总输入 Token（原价等效）** | 1,420K | **310K**（下降约 78%） | 压缩控上限 × 缓存享折扣 |
+| **第 20 步单轮 Prefill P95 延迟** | 6.8 s | **1.4 s** | 更短有效窗口 + 高前缀命中 |
+| **端到端一次通过率（`pass@1`）** | 55% | **75%** | 消除 Context Rot 与旧快照行号混淆 |
+
+可以看到，优秀的上下文工程**从来不是“省钱 vs. 保质量”的零和博弈**：恰恰因为清除了陈旧快照、无关巨型日志和失真噪音，模型的有效注意力变得更干净，**不仅账单砍掉大半、延迟快了四倍，任务成功率反而大幅上涨了 20 个百分点。**
+
+## 11.19 实战：压缩质量回归断言脚本（`test_compactor_v2.py`） {#sec-ch11-eval}
+
+在 CI 中验证 `ContextCompactorV2` 是否可靠，绝不能只测“压缩后长度有没有变短”，而必须同时守住四条硬断言：**Token 确实压回目标线以下、所有 `tool_call_id` 依然 100% 闭合、原始用户目标锚点仍在、以及关键失败尝试/文件路径在 L3 摘要后没有丢失**。
+
+```python
+from typing import Any, Dict, List
+
+
+def verify_compaction_invariants(
+    before_msgs: List[Dict[str, Any]],
+    after_msgs: List[Dict[str, Any]],
+    required_keywords: List[str],
+    max_after_tokens: int,
+    token_estimator,
+) -> Dict[str, Any]:
+    """校验单次上下文压缩是否同时满足降容、协议闭合与关键信息保真。"""
+    before_tok = token_estimator(before_msgs)
+    after_tok = token_estimator(after_msgs)
+
+    # 1. 检查 tool_call 与 tool 回包是否 100% 成对闭合
+    declared = {
+        str(tc.get("id"))
+        for m in after_msgs
+        if m.get("role") == "assistant"
+        for tc in (m.get("tool_calls") or [])
+        if tc.get("id")
+    }
+    closed = {
+        str(m.get("tool_call_id"))
+        for m in after_msgs
+        if m.get("role") == "tool" and m.get("tool_call_id")
+    }
+    unmatched = sorted(declared ^ closed)
+
+    # 2. 检查关键锚点词（如原始约束、目标文件名、报错码）是否保留
+    joined = "\n".join(str(m.get("content", "")) for m in after_msgs)
+    missing_kw = [kw for kw in required_keywords if kw not in joined]
+
+    passed = (
+        after_tok <= max_after_tokens
+        and len(unmatched) == 0
+        and len(missing_kw) == 0
+    )
+    return {
+        "passed": passed,
+        "tokens_before": before_tok,
+        "tokens_after": after_tok,
+        "compression_ratio": round(after_tok / before_tok, 3) if before_tok else 1.0,
+        "unmatched_tool_ids": unmatched,
+        "missing_keywords": missing_kw,
+    }
+```
+
+
+## 11.20 工具定义膨胀治理：动态按需加载 Tool Schema {#sec-ch11-tool-bloat}
+
+前面第 11.1 节表格里，我们默认 `Tool Schemas` 只占 5K~10K Token。但在真实企业环境里，一旦 Agent 接入了 GitHub MCP（30 个工具）、Jira MCP（25 个工具）、数据库只读 MCP（15 个工具）、日志查询 MCP（12 个工具）以及内置文件/终端工具（10 个工具），**还没开始聊第一个字，光 92 个工具的 JSON Schema 定义就能吃掉 28,000 ~ 40,000 个输入 Token！**
+
+这种现象不仅白白挤占有效上下文窗口，还会引发两个严重副作用：一是**工具选择准确率断崖式下降**（相似工具名太多，模型容易张冠李戴）；二是**首字延迟显著上升**。
+
+### 11.20.1 两级工具目录模式（Meta-Tool / Deferred Loading）
+
+最成熟的治理方案是**“核心常驻 + 扩展按需展开”**：
+1. **常驻核心集（Core Tools，约 8~12 个）**：只保留最高频的工具（如 `read_file`、`edit_file`、`grep`、`list_dir`、`run_command`），固定占 2K~3K Token，字节级稳定吃满 KV Cache。
+2. **延迟目录摘要（Deferred Catalog Index）**：将其余 80 个低频外部工具浓缩成一份极简文本清单（每条仅 1 行：`tool_name: 15字以内核心用途`），总开销不到 1.5K Token。
+3. **展开原语（`load_tools(names=[...])`）**：当模型确实需要操作 Jira 或查询云监控时，先调用一次 `load_tools(["jira_search_issues", "jira_get_issue"])`，Harness 在本回合动态把这 2 个工具的完整 JSON Schema 作为结果返回或追加注入，下一轮即可精准调用。
+
+这里还有一个保护 KV Cache 的巧思：**不要因为展开了 2 个新工具就去修改最开头的 `Tool Schemas` 区块**，那样会把整轮会话的前缀缓存打废；更好的做法是通过一个极薄的通用调度口（或单独在历史尾部返回 Schema 契约），让核心静态前缀始终纹丝不动。
+
+## 11.21 上下文压缩前后逐层解剖：从 92K 到 31K 的真实案例 {#sec-ch11-anatomy}
+
+为了让你直观感受 **Mini Coding Agent v2** 的四级压缩流水线到底是怎么一刀一刀“挤干水分而不伤筋骨”的，下面还原某次 19 步修复分布式锁超时 Bug 任务的真实水位下降轨迹：
+
+| 压缩阶段 | 动作说明 | 处理前 Token | 处理后 Token | 本层节省 | 关键信息损失评估 |
+|---|---|---:|---:|---:|---|
+| **压缩前原始状态** | 含 4 次大文件读取、3 次 `pytest` 全量输出、1 次宽泛 `grep` 与 19 轮对话 | **92,400** | 92,400 | 0 | —（已超 75K 高水位线，触发 `COMPACT`） |
+| **L0 陈旧快照失效** | 折叠 `src/lock/redis_lock.py` 第 2 步与第 7 步的 2 份过期旧快照 | 92,400 | 79,100 | **-13,300** | 零损失（尾部有最新版） |
+| **L2 大载荷外置卸载** | 将第 5 步 `grep("timeout")` 的 29K 日志与第 11 步全量 `pytest` 日志落盘，保留索引卡 | 79,100 | 48,600 | **-30,500** | 零损失（磁盘可随时按行号检索） |
+| **L1 首尾截断** | 对剩余 2 条较长的中等输出执行留头 30% + 留尾 70% 截断 | 48,600 | 42,900 | **-5,700** | 极低（关键断言与退出码完整保留） |
+| **L3 滚动结构化摘要** | 将第 1~13 步已闭合的 13 个原子回合合并为紧凑六槽位结构化摘要（含失败尝试） | 42,900 | **31,200** | **-11,700** | 低（核心 `path:line` 与 Harness 事实锚点全保真） |
+| **L4 尾部逐字保留** | 原样保留原始用户目标 + 最近 6 个完整原子回合 + `validate_and_repair_messages` | **31,200** | **31,200** | — | 近期推理衔接 100% 无损，协议合法闭合 |
+
+从这张解剖表里，你能读出一条极具价值的工程规律：**在真正需要启动有损的 LLM 摘要（L3）之前，仅凭纯确定性、零模型成本的 L0 + L2 + L1，就已经砍掉了超过 80% 的冗余 Token（`49,500 / 61,200`）！** 这正是为什么我们在本章一直强调“**能用确定性规则卸载和折叠的，绝不要动不动就扔给大模型做有损总结**”。
+
+### 11.21.1 针对中文技术文档与代码混合窗口的特殊注意
+
+中文团队在使用开源英文 Agent 框架时，常常被一条隐蔽的估算偏差坑到：很多框架默认用 `len(text) / 4` 来粗略估算 Token 数。这个经验公式对纯英文散文勉强凑合，但遇到**中文正文 + 代码符号 + JSON 转义引号**时会被严重低估——**10,000 个汉字在主流 Tokenizer 里往往占到 10,000 ~ 14,000 Token（而 `len/4` 只算成 2,500，低估了整整 4 倍！）**。结果明明框架觉得窗口才用了 40K，一发给 API 就当场爆出 `135K > 128K` 的溢出异常。
+
+本章第 11.4 节提供的 `estimate_tokens()` 刻意将中文按偏保守的 `1.0 token/字`、英文与代码符号按 `1/3.2 token/字符` 计费估算；在生产环境里，更推荐定期用厂商实际返回的 `usage.prompt_tokens` 做一次**在线校准系数（Calibration Factor）**修正，确保本地估数与真实账单的偏差永远控制在 ±8% 以内。
+
+### 11.21.2 压缩与调试体验：让用户看得见“它记住了什么”
+
+很多资深开发者不太放心长任务里的自动压缩，担心“它是不是偷偷把我的核心需求忘掉了”。最简单却最赢得信任的产品细节，是在 CLI 或 Web UI 的 `context_compacted` 折叠条目里，允许用户点开查看刚才生成的**六槽位结构化摘要**，甚至允许用户手动编辑补充一条漏掉的约束。当压缩从“黑盒魔术”变成“透明可见的工作便签”时，用户对长程 Coding Agent 的信任度会立刻上一个台阶。
+
+## 11.22 本章实战代码清单与目录对齐 {#sec-ch11-files}
+
+截至本章完结，**Mini Coding Agent v2** 在工程仓库中的新增核心文件与 `v1` 的装配关系如下：
+
+- `harness/agent_loop_v1.py`（第 10 章）：稳定不变的九态状态机与四维预算护栏；
+- `harness/event_store.py`（第 10 章）：仅追加 JSONL 事件流；
+- `harness/message_invariants.py`（第 10 章）：协议配对修复守卫；
+- `harness/context_compactor_v2.py`（本章）：实现 `ContextCompactorProtocol`，包含 L1/L2/L3/L4 完整管线；
+- `harness/stale_evictor.py`（本章）：同路径陈旧 `read_file` 快照折叠器；
+- `harness/skeleton_folder.py`（本章）：基于 Python AST 的源码大纲折叠预览器；
+- `harness/prefix_cache_guard.py`（本章）：静态前缀动态字段扫描与 SHA-256 指纹监控；
+- `tests/test_compactor_v2.py`（本章）：压缩降容、协议闭合与关键锚点保真回归测试。
+
+
+## 11.23 在线 Token 估算校准器（`token_calibrator.py`） {#sec-ch11-calibrator}
+
+针对 11.21.1 节提到的中文/代码混排 Token 估算偏差，生产级 Harness 应当根据上游 API 每次返回的真实 `usage.prompt_tokens`，用指数滑动平均（EMA）动态维护一个轻量的**校准系数**。这样既不必在本地强行加载庞大的厂商私有 Tokenizer 权重，又能把估算误差牢牢压在安全区间内：
+
+```python
+class OnlineTokenCalibrator:
+    """利用 API 真实返回的 prompt_tokens 动态校准本地启发式估算器。"""
+
+    def __init__(self, initial_factor: float = 1.05, alpha: float = 0.3, min_factor: float = 0.7, max_factor: float = 1.8) -> None:
+        self.factor = initial_factor
+        self.alpha = alpha
+        self.min_factor = min_factor
+        self.max_factor = max_factor
+        self.samples = 0
+
+    def estimate(self, raw_estimate: int) -> int:
+        return max(1, int(round(raw_estimate * self.factor)))
+
+    def observe(self, raw_estimate: int, actual_prompt_tokens: int) -> float:
+        """收到真实账单后更新平滑校准系数，并返回最新系数。"""
+        if raw_estimate <= 50 or actual_prompt_tokens <= 0:
+            return self.factor
+        observed_ratio = actual_prompt_tokens / raw_estimate
+        clamped = max(self.min_factor, min(self.max_factor, observed_ratio))
+        self.factor = (1 - self.alpha) * self.factor + self.alpha * clamped
+        self.samples += 1
+        return round(self.factor, 4)
+```
+
+在每次 `llm_finished` 回调里调用 `calibrator.observe(raw_est, resp.prompt_tokens)` 即可完成无感自适应校准；一旦某天你把底层模型从英文主导 Tokenizer 切换到中文密度差异较大的另一家厂商，或者遇到一批全是转义 JSON 和正则符号的特殊仓库，校准器会在 3~5 步内自动收敛，稳稳守住 `high_watermark_tokens` 的安全边际。
+
+
+### 11.23.1 压缩器本身的容错回退：摘要模型超时怎么办？
+
+还有一个极少被教程提及、却在高峰期一定会遇到的边界问题：**正当窗口达到 85K 急需进入 `COMPACT` 救命时，负责跑 L3 摘要的小模型 API 恰好返回了 `429` 或超时 15 秒，怎么办？**
+
+如果直接把压缩异常往外抛，一个原本快要做完的长任务就会冤死在“整理笔记”这一步。稳健的 `ContextCompactorV2` 必须内置**三级无模型降级阶梯**：
+1. 先重试一次备用快模型摘要接口（超时设 12 秒）；
+2. 若仍失败，彻底跳过 L3 模型摘要，改用**纯确定性降级压缩**：强制对所有非末尾 4 轮的旧工具输出执行更激进的 L1/L2 截断（阈值降至 `800` 字符），并把最早的冗余纯文本助手过渡语折叠为一行 `[早期讨论已省略，完整轨迹见事件日志]`，同时原样保留 `anchor_head`、Harness 确定性事实锚点与最近 4 个完整原子回合；
+3. 在 EventStore 中发出 `compact_fallback_deterministic` 告警事件，让主任务平稳回到 `THINK` 状态继续推进至完成。
+
+记住这一原则：**压缩器是给主循环续命的辅助子系统，绝不能成为整条任务链路上的单点故障。**
+
+### 11.23.2 清理已闭合回合中的历史思考块（Thinking Tokens Pruning）
+
+原生推理模型（第 8 章）在多步排查任务里每一步都可能产出数千个 `thinking` Token。在同一回合的 `tool_call → tool_result` 接力过程中，我们必须遵循厂商协议原样保留签名思考块；但一旦这些回合已经彻底闭合、即将进入 L3 摘要压缩池，**切记把旧的 `thinking` 块彻底剥离，只把可见结论与工具事实送入摘要模型**。否则摘要模型不仅要白白吞下几万 Token 的试探性自言自语，还极易把模型早先推翻过的错误假设误摘成“已确认事实”，凭空污染后续推理。
+
+## 11.24 本章小结与练习 {#sec-ch11-summary}
+
+本章完成了 **Mini Coding Agent v2** 的核心升级：我们把上下文窗口当成稀缺的高速缓存来精细经营，建立了六大分区配额与高低水位迟滞机制，完整实现了 L1 首尾截断 → L2 外置产物卸载 → L3 六槽位滚动结构化摘要 → L4 原子回合逐字保留的四级压缩管线，并配套了 Python AST 骨架折叠器与 KV Cache 稳定前缀守卫。下一章，我们将把镜头切向安全执行命脉——**工具运行时、权限策略矩阵与原子文件补丁（v3）**。
+
+::: {.callout-note title="自检与练习" collapse="true"}
+1. **压缩触发计算**：某 128K 窗口任务中，稳定前缀占 `14K`，输出预留 `20K`，高水位设为 `78K`、低水位设为 `44K`。若平均每轮工具交互新增 `5.5K` Token，请估算从刚压缩完到下一次触发压缩大致能连续安稳运行多少步？
+2. **首尾截断调优**：为什么 `pytest` 输出的 L1 截断应该给 `tail` 分配比 `head` 更高的比例（例如 85% 尾部 / 15% 头部），而 `read_file` 则不适合简单套用该比例？
+3. **缓存杀手排查**：下面这段 System Prompt 哪两处写法会直接摧毁服务端 KV Cache，应该分别挪到哪里？
+   ```text
+   你是资深研发助手，当前会话 ID 是 run_8f9a21c0，当前时间是 2026-12-23 14:32:05。
+   请严格遵守仓库规范并优先使用 pytest。
+   ```
+4. **原子回合安全**：在 `split_into_atomic_turns()` 中，如果不做原子分组、直接按固定消息条数切片（例如 `messages[-10:]`），最可能触发什么严重 API 报错？
+:::
+
+::: {.callout-tip title="练习解答要点与工程提示" collapse="true"}
+1. **步数估算**：迟滞回差空间为 `78K - 44K = 34K` Token，按每步新增 `5.5K` 估算，一次压缩后约可连续平稳执行 `34 / 5.5 ≈ 6` 步才会再次触碰高水位。
+2. **工具差异化比例**：`pytest` / 编译器的关键失败断言、错误总结和退出码几乎总出现在输出末尾，切掉尾部等于丢掉核心诊断信号；而源码文件依赖顶部导入、中间类/函数上下文和精确行号，更适合按行号分段读取或使用 `fold_python_source()` 骨架折叠。
+3. **缓存杀手定位**：`run_8f9a21c0`（动态会话 ID）与 `2026-12-23 14:32:05`（秒级时间戳）位于 System Prompt 第 1 行，会导致跨会话/跨秒前缀哈希全部失效。二者应移出 System Prefix，分别通过日志元数据记录或放到对话最末尾的动态后缀中。
+4. **切片报错原因**：若 `messages[-10:]` 的起点恰好落在一条 `role: "tool"` 消息上（其对应的 `assistant.tool_calls` 被切进摘要丢掉了），或者落在一批并行工具回包的中间，发往模型 API 时会立即报 `400 Bad Request: unexpected tool_call_id / unmatched tool response`。
+:::

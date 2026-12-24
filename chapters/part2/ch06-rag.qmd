@@ -1,0 +1,858 @@
+# 第6章 检索增强生成（RAG） {#sec-rag}
+
+::: {.callout-tip title="本章学习目标"}
+学完本章后，你将能够：
+
+1. 准确说明为什么大语言模型在长尾私有知识与实时事实场景下必须依赖 RAG 而非仅靠微调或塞满长窗口；
+2. 搭建从多格式文档解析清洗、层次与语义切分到双引擎索引落盘的完整数据摄入管线；
+3. 实现融合稠密向量与 BM25 稀疏词法的混合检索（Hybrid Search + RRF），并理解重排序（Rerank）、查询改写与 HyDE 的收益与延迟代价；
+4. 分层评估检索层（Recall@K、MRR、NDCG）与生成层（忠实度、答案相关性），并实现可自主拆解与多跳补检的企业知识库 Agentic RAG 模块。
+:::
+
+前两章打通了模型“规范输出”与“调用工具”两项基础能力。但在企业级应用里，光会调几个业务 API 远远不够——大量核心知识仍然沉淀在成千上万份 PDF 手册、Wiki 页面、架构设计文档（RFC）、合同附件和历史故障复盘报告里。**检索增强生成（Retrieval-Augmented Generation, RAG）**就是把这些非结构化私有知识以低成本、可溯源、可随时更新的方式接入 Agent 决策闭环的核心桥梁。
+
+## 6.1 为什么 Agent 需要 RAG {#sec-why-rag}
+
+面对“如何让大模型掌握企业内部知识”这个问题，工程团队经常在三条路线之间摇摆：**微调（Fine-tuning）**、**直接塞入长上下文（Long Context）** 和 **RAG**。如果只看技术新闻，很容易被“百万上下文窗口”或“低成本 LoRA 微调”吸引而走弯路。@tbl-rag-vs-alternatives 从五个硬性生产指标对比了三条路线。
+
+| 对比维度 | 微调（Fine-tuning） | 纯长上下文（Long Context） | RAG（检索增强生成） |
+| :--- | :--- | :--- | :--- |
+| **知识更新延迟** | 慢（需重新准备数据与训练发版） | 快（替换输入文本即可） | **极快（增量更新索引，秒至分钟级）** |
+| **来源溯源与引用** | 极难（知识混入权重参数） | 易（可引用上下文行号） | **强（每条切片自带文档 ID/页码/版本）** |
+| **权限隔离（ACL）** | 极难（不同部门需维护多份权重） | 中（需每次请求前过滤拼装） | **原生支持（检索阶段按元数据硬过滤）** |
+| **单次请求成本** | 推理低，但训练与维护成本高 | **极高（每回合重放整库 Token）** | **低（仅把 Top-5~Top-8 切片送入窗口）** |
+| **核心适用职责** | 调整说话风格、格式与窄域推理习惯 | 一次性精读少量（1~5 份）核心长文档 | **海量动态私有知识库的精准查证与溯源** |
+
+在实际系统里，三条路线并非非此即彼，而是各司其职：**微调管行为与风格，长上下文管单份文档深读，RAG 管海量知识的实时、受权、可溯源召回。** 对于任何包含权限控制（例如普通员工不能检索高管薪酬文档）或每周都在更新规章制度的企业 Agent，RAG 几乎是不可替代的基础设施。
+
+### 6.1.1 RAG 并非“塞几段文本”那么简单
+
+许多团队搭起第一版 RAG Demo 只需要半小时：把几份 PDF 读出来，按 500 字一刀切，调 Embedding 存进向量库，提问时搜 Top-3 拼给模型。然而一旦文档量跨过 500 份、真实用户开始提出跨章节、含专有缩写或带表格数字的问题时，回答准确率往往会断崖式跌破 50%。业界常把这种现象总结为 **“Garbage In, Garbage Out”**：检索层漏召回了关键段落，后面接再强的旗舰模型也只能对着残缺证据硬猜。因此，本章将沿着真实生产流水线的顺序，逐环拆解把 RAG 从 Demo 推进到企业级水准的每一个关键工程决策。
+
+## 6.2 文档解析与清洗 {#sec-doc-parsing}
+
+整个 RAG 系统的质量上限，往往在文档还没切分、还没向量化之前就已经被**解析阶段**锁定了。@fig-rag-ingestion 展示了一条完整的企业级文档摄入管线。
+
+![多源文档解析、切分与双引擎索引管线](../../figures/ch06/fig-06-01-ingestion-pipeline.jpg){#fig-rag-ingestion width=94%}
+
+### 6.2.1 不同文档格式的解析痛点与对策
+
+| 文档类型 | 最常见的解析灾难 | 工程推荐对策 |
+| :--- | :--- | :--- |
+| **扫描版 / 双栏 PDF** | 按字符流顺序读取导致左右两栏文字横着串行拼接 | 使用支持版面分析（Layout Analysis）的解析器或视觉 OCR 模型，先还原阅读顺序 |
+| **跨页复杂表格** | 表格被拆成零散数字，丢失表头与行列对应关系 | 还原为 **Markdown 或 HTML 表格**，并为跨页续表补齐重复表头 |
+| **PPT / 架构幻灯片** | 仅抽取出孤立词组，丢失箭头关系与备注说明 | 逐页提取标题 + 正文 + 演讲者备注，含复杂架构图时调用视觉模型生成语义摘要 |
+| **HTML / Confluence Wiki** | 导航栏、侧边目录、页脚版权声明淹没正文 | 抽取主内容 DOM 容器（如 `<article>`），剥离脚本、样式与高频重复页眉页脚 |
+| **Markdown / 代码文档** | 直接按字符切碎代码块或打断标题层级 | 优先基于 AST 或标题语法树（`#` / `##` / `###`）切分，保留完整代码围栏 |
+
+### 6.2.2 清洗的四个必做动作
+
+解析得到初步文本后，不要急着向量化，先做四项低成本高回报的清洗：
+
+1. **Unicode 归一化与乱码剔除**：统一全角/半角标点（保留中文排版自然度）、移除 PDF 常见的软连字符（`\u00ad`）和不可见控制字符。
+2. **修复断行与连字符**：英文 PDF 行末常把单词拆成 `optimiza-\ntion`，应合并回 `optimization`；中文段落内被硬换行劈开的句子应恢复连续语义。
+3. **去重与版本过滤**：企业知识库里经常同时躺着《报销制度_v2.pdf》《报销制度_v3_final.pdf》和《报销制度_v3_最终版.pdf》。摄入阶段必须提取文档哈希（去完全重复）并标注生效日期与 `is_latest` 状态字段，否则检索时新旧版本同时召回会让模型无所适从。
+4. **提取结构化元数据**：在切片之前先抓取标题路径（`breadcrumb`）、作者、部门、更新时间、文档类型以及访问控制列表（`acl_roles` / `tenant_id`）。这些元数据是后续混合过滤与权限隔离的命脉。
+
+## 6.3 文本切分策略 {#sec-chunking}
+
+切分（Chunking）的核心矛盾在于**语义完整性**与**检索信噪比**之间的权衡：
+
+- **切片过大（例如 3,000 字）**：一个向量同时揉杂了五六个不同主题，语义被严重平均化，导致检索精度下降；同时召回 5 块就吃掉 15,000 字窗口。
+- **切片过小（例如 100 字）**：句子缺少主语、前提条件或上下文指代（例如“**该方案**在并发超过 500 时需启用降级”），模型拿到碎片后根本不知道“该方案”是谁。
+
+### 6.3.1 四种主流切分策略对比
+
+1. **固定长度切分 + 重叠（Fixed-size + Overlap）**：最基础的基线方案。例如按 512 Token 切分，相邻块保留 10%–15%（约 50–80 Token）的重叠区，避免关键句子恰好卡在边界被腰斩。缺点是可能硬生生劈开表格或代码块。
+2. **递归字符 / 结构感知切分（Recursive / Markdown Header Split）**：按语义边界优先级逐级切分——先按二级标题 `##`，太长再按段落 `\n\n`，再按句号 `。` / `.`，最后才兜底按字符长度截断。**这是绝大多数技术文档与企业制度的首选基线**。
+3. **父子块切分（Parent-Child / Small-to-Big）**：索引阶段把文档切分成粒度较细的**子块（例如 200 Token）**做向量匹配，提高定位精准度；一旦某个子块命中，真正返回给 LLM 阅读的是它所属的完整**父块（例如 800–1,200 Token，或整节内容）**。这种“小块检索、大块生成”的设计同时兼顾了高召回精度与完整上下文。
+4. **语义切分（Semantic Chunking）**：逐句计算 Embedding，在相邻句子余弦相似度骤降（语义主题切换）的位置落刀。优点是主题边界自然，缺点是摄入阶段计算开销较大且受文档风格波动影响，通常用于无明显标题结构的大段访谈纪要或长篇文字稿。
+
+### 6.3.2 上下文前缀注入（Contextual Chunking）
+
+即便切出了漂亮的父子块，单独看某个子块仍然可能丢失归属信息——例如切片内容只写了“违约金按日万分之五计算，最高不超过合同总额的 20%”，但看不出这属于《华东区供应商采购框架协议》还是《SaaS 订阅补充协议》。
+
+解决这一顽疾的极简高性价比技巧是**在向量化与 BM25 建索引之前，把文档标题路径拼接进每个切片头部**：
+
+```text
+[来源: 华东区供应商采购框架协议 (2026版) > 第4章 履约与违约责任 > 4.2 逾期交付]
+违约金按日万分之五计算，最高不超过合同总额的 20%。
+```
+
+仅这一行元数据前缀，在真实企业基准测试中就能把跨文档混淆的误召回率大幅压低，且几乎为零额外推理成本。
+
+## 6.4 Embedding 模型与向量数据库 {#sec-embeddings-vectordb}
+
+切片准备完毕后，需要通过 **Embedding 模型** 将文本映射到高维稠密向量空间 $\mathbf{e} \in \mathbb{R}^d$，并存入支持近似最近邻（ANN）检索的索引中。
+
+### 6.4.1 Embedding 选型的四个关键指标
+
+- **中文与多语言领域表现**：通用英文榜第一的模型，在包含大量中文缩写、代码标识符与行业术语（如医疗、金融、芯片）的语料上未必最优。务必在自己业务的 50–100 条真实查询上做小样本 `Recall@10` 实测。
+- **向量维度与存储成本**：假设有 100 万个切片，每个维度采用 `float32`（4 字节），`1024` 维向量仅裸数据就需要约 `1,000,000 × 1,024 × 4 ≈ 4.1 GB` 内存；若采用 `3072` 维则膨胀到 `12.3 GB`。支持 **Matryoshka（套娃向量）** 或 `int8`/二进制量化的模型可以在召回率几乎不掉的前提下把存储与内存开销砍掉一半以上。
+- **最大输入长度**：如果切分策略的父/子块上限是 800 Token，而选用的 Embedding 模型最大只支持 512 Token，尾部 300 Token 会被静默截断，检索永远命中不了。
+- **版本锁定与重算策略**：**不同 Embedding 模型的向量空间完全不可混用！** 一旦决定更换 Embedding 模型或升级主版本，必须为整个索引建立新集合（Collection）全量重算，校验通过后再原子切换别名（Alias），绝不能新旧向量混写在同一个索引里。
+
+### 6.4.2 向量存储选型：不要盲目上重型分布式集群
+
+| 规模量级（切片数） | 推荐存储形态 | 代表选项 | 工程理由 |
+| :--- | :--- | :--- | :--- |
+| **< 10 万** | 嵌入式 / 内存或本地文件 | SQLite-vec / Chroma / FAISS | 零运维，单机毫秒级响应，极适合原型与工具插件 |
+| **10 万 ~ 500 万** | **复用现有关系库或轻量服务** | **PostgreSQL (`pgvector`) / Qdrant** | 原生事务一致、支持强 SQL/ACL 过滤、运维成熟 |
+| **> 500 万（高并发）** | 专用分布式向量引擎 | Milvus / Elasticsearch / Weaviate | 支持分片扩缩容、冷热分层与高 QPS 混合索引 |
+
+尤其值得强调：**对于绝大多数中小企业和内部 Agent 项目，`PostgreSQL + pgvector`（配合内置全文检索或 BM25 插件）往往是综合运维成本最低的务实选择**——你不需要额外维护一套独立向量库与关系库的双写一致性，权限表、文档元数据表与向量索引天然在同一个 ACID 事务里。
+
+## 6.5 检索方式：稠密、稀疏与混合检索 {#sec-hybrid-retrieval}
+
+只靠向量语义相似度（稠密检索）是初学者 RAG 效果上不去的第二大元凶。在真实技术与企业查询中，两类检索各有所长、彼此互补。
+
+![混合检索、RRF 融合与 Cross-Encoder 重排序架构](../../figures/ch06/fig-06-02-hybrid-rerank.jpg){#fig-hybrid-rerank width=94%}
+
+- **稠密检索（Dense Retrieval / Embedding）**：擅长理解**语义改写与同义表达**。用户问“公司报销打车费有什么要求”，哪怕文档写的是“因公市内交通费用补贴标准”，稠密向量依然能高分命中。但它的致命短板是对**精确专有名词、错误码、工号、型号与代码函数名**极不敏感（例如 `ERR_CONN_4092` 与 `ERR_CONN_4098` 在向量空间里几乎重合）。
+- **稀疏检索（Sparse Retrieval / BM25）**：基于词频、逆文档频率（IDF）与文档长度归一化的经典词法打分算法：
+
+$$
+\operatorname{BM25}(q, d) = \sum_{t \in q} \operatorname{IDF}(t) \cdot \frac{f(t, d) \cdot (k_1 + 1)}{f(t, d) + k_1 \cdot \left(1 - b + b \cdot \frac{|d|}{\text{avgdl}}\right)}
+$$
+
+其中 $f(t, d)$ 为词项 $t$ 在文档 $d$ 中的词频，$|d|$ 为文档长度，$\text{avgdl}$ 为平均文档长度，常用经验参数为 $k_1 \in [1.2, 2.0]$、$b \approx 0.75$。BM25 对精确关键词、报错码、函数符号和产品 SKU 拥有无可匹敌的命中率，但面对同义替换则束手无策。
+
+### 6.5.1 RRF 倒数排名融合
+
+把稠密检索和 BM25 的原始分数直接相加是错误的，因为两者量纲完全不同（余弦相似度在 $[-1, 1]$ 之间，而 BM25 分数可能是 $[0, 35]$ 之间的无界正数）。工业界最稳健、无需调参的融合算法是 **RRF（Reciprocal Rank Fusion，倒数排名融合）**：
+
+$$
+\operatorname{RRF}(d) = \sum_{r \in \mathcal{R}} \frac{1}{k + \operatorname{rank}_r(d)}
+$$
+
+其中 $\mathcal{R}$ 是各路检索器返回的排序列表集合，$\operatorname{rank}_r(d)$ 是文档 $d$ 在第 $r$ 路列表中的排名（从 1 开始），平滑常数 $k$ 通常取 **`60`**。RRF 只关心名次不关心绝对分值，对异常高分极度鲁棒——**凡是在向量和 BM25 两路都排进前列的切片，会自动获得显著的协同加权**。
+
+## 6.6 重排序、查询改写与 HyDE {#sec-rerank-rewrite}
+
+如 @fig-hybrid-rerank 所示，混合检索完成“粗排”（召回 Top-30～Top-50 候选）后，在正式把切片喂给昂贵的大模型之前，还有三把提升精准度的利器。
+
+### 6.6.1 Cross-Encoder 重排序（Rerank）
+
+双塔（Bi-encoder）Embedding 之所以快，是因为文档向量提前离线算好，查询时只做向量点积；代价是查询与文档之间没有逐 Token 的交叉注意力交互。**Cross-Encoder 重排序模型**则把 `(query, chunk)` 拼接在一起做联合前向编码，对粗排阶段捞出来的 30 条候选逐一精细打分，再挑出最相关的 **Top-5～Top-8** 送给生成模型。
+
+**工程收益与权衡**：在绝大多数企业知识库上，加一层轻量 Rerank（如 BGE-Reranker 或云端 Rerank API）通常只需增加 **80–250 毫秒**延迟，却能把 `Hit@5` / `MRR` 显著拉高 10–20 个百分点，同时因为送入生成模型的无关切片更少，反而大幅降低了主模型的生成幻觉与输入 Token 成本。
+
+### 6.6.2 查询改写（Query Rewriting）与 HyDE
+
+用户在实际多轮对话中的提问往往是模糊、残缺甚至带指代的——例如第 3 轮用户问：“那它的超时时间呢？”如果直接拿这 8 个字去搜向量库，检索结果一定一团糟。
+
+- **多轮指代消解与查询改写**：在检索前用极便宜的小模型结合上一轮对话，把问题改写为自包含、适合检索的独立查询（例如 `"API 网关重试机制的默认超时时间配置"`）。
+- **多查询扩展（Multi-Query）**：把一个宽泛问题拆成 2–3 个不同角度的子查询并发检索，再用 RRF 合并去重，显著提升复杂问题的覆盖面。
+- **HyDE（Hypothetical Document Embeddings）**：针对“问题表述与答案文档表述风格差异巨大”的场景，先让模型凭空生成一段**假设性的理想答案段落**，再用这段假设段落的向量去检索真实文档。因为假设答案与真实文档共享相似的陈述句式和术语分布，有时能打通常规查询打不通的语义鸿沟。但要警惕两个代价：多了一次 LLM 调用延迟；若问题涉及极生僻的私有代号，假设答案可能跑偏把检索带歪——因此 **HyDE 应当作为按需开关，而不是所有查询的默认必经路径**。
+
+## 6.7 上下文组装与来源溯源 {#sec-context-assembly-rag}
+
+捞到精排后的 Top-6 切片后，怎么把它们摆进 LLM 的上下文窗口，同样大有讲究：
+
+1. **首尾重排（防“中间迷失”）**：多项长上下文实验表明，模型对上下文开头与结尾区域的注意力显著强于正中间。可将得分最高的切片放在首位与末位，得分次高的居中排列。
+2. **显式隔离与结构化编号**：使用 XML 标签清晰标注每条证据的唯一编号、文档名、页码与更新时间，方便模型精确引用：
+
+```xml
+<evidence id="E1" source="发布规范_v3.md" section="3.2 回滚流程" updated="2026-11-12">
+若灰度发布后 10 分钟内 P99 延迟高于基线 50% 或 5xx 错误率超过 1%，须立即执行回滚。
+</evidence>
+```
+
+3. **强约束引用溯源**：在系统提示词中要求每一项关键事实结论后紧跟对应证据编号（如 `[E1]`），并在输出后用确定性正则脚本核查引用编号是否真实存在于本回合提供的证据列表中，以及答案未覆盖时是否老实回答“现有知识库未检索到依据”。
+
+## 6.8 RAG 效果评估 {#sec-rag-eval}
+
+如果不做分层评估，RAG 调优就会陷入“改了切片长度、换了 Embedding、加了 Rerank，最后还是靠感觉猜有没有变好”的盲人摸象状态。@fig-rag-eval 展示了必须严格拆开评估的两大维度。
+
+![RAG 检索层与生成层分层评估维度](../../figures/ch06/fig-06-03-rag-eval.jpg){#fig-rag-eval width=94%}
+
+### 6.8.1 检索层指标（无需 LLM 即可秒级确定性计算）
+
+给定一份人工标注的 `(query, relevant_doc_ids)` 评测集，我们可以精确计算三项经典信息检索指标：
+
+- **$\text{Recall@K}$**：前 $K$ 条召回结果中命中了多少比例的标准答案文档。如果 `Recall@20` 都很低，说明问题出在解析、切分或检索召回，后面怎么改生成提示词都无济于事。
+- **MRR（Mean Reciprocal Rank，平均倒数排名）**：
+
+$$
+\operatorname{MRR} = \frac{1}{|Q|} \sum_{i=1}^{|Q|} \frac{1}{\operatorname{rank}_i}
+$$
+
+其中 $\operatorname{rank}_i$ 是第 $i$ 个查询的第一个相关文档所处排名。它精准衡量了“**最关键的那份证据到底排在第 1 位还是第 9 位**”。
+- **NDCG@K（归一化折损累计增益）**：在多条文档相关度分等级（如完全相关=2、部分相关=1、无关=0）的场景下综合评估排序质量。
+
+### 6.8.2 生成层指标与错位诊断
+
+在检索证据确定后，再用第 20 章详述的 `LLM-as-a-Judge` 评估两项核心指标：
+
+- **忠实度（Faithfulness / Groundedness）**：生成答案中的每一条事实陈述，是否都能在本次提供的 `<evidence>` 切片中找到支撑？（用于捕捉模型是否擅自编造了文档里没写的数字。）
+- **答案相关性（Answer Relevance）**：最终回答是否直接、完整地解决了用户的原始问题？（防止模型虽然句句有据，却避重就轻答非所问。）
+
+将两层指标交叉组合，就能立刻完成精准诊断：**高召回 + 低忠实度** → 收紧生成提示词与引用约束；**低召回 + 任何生成分** → 回到文档解析、切分、BM25 混合或查询改写层修根因。
+
+## 6.9 Agentic RAG {#sec-agentic-rag}
+
+传统的单轮 RAG（Retrieve → Generate）是一条开环流水线：无论问题多复杂、第一次搜出来的结果有多糟糕，它都只有一次机会。而 **Agentic RAG** 把检索封装为第 5 章意义上的标准工具，交由 Agent 的闭环推理引擎自主调度（@fig-agentic-rag）。
+
+![Agentic RAG 闭环决策与多跳补检流程](../../figures/ch06/fig-06-04-agentic-rag.jpg){#fig-agentic-rag width=94%}
+
+相比传统单轮 RAG，Agentic RAG 多出了四项质变能力：
+
+1. **复杂问题拆解**：把“对比 A、B 两个产品在 2025 与 2026 年的定价政策变化”拆成 4 个子查询分别检索，不再指望一次 Top-5 能同时装下全部材料。
+2. **证据充分性自评（Self-grading）**：读完第一轮切片后主动判断“当前只找到了 2025 年政策，缺少 2026 年补充通知”，随即发起第二跳补检。
+3. **动态路由多源工具**：需要查最新数字时调 SQL 工具，需要查制度条文时调向量库，需要查实时变更时调内部 Wiki API，而非把所有结构化数据都硬塞进向量库。
+4. **硬性回合上限保护**：设定 `max_hops = 3`（最多补检 3 跳），防止模型在知识库根本不存在某条信息时陷入无限改写循环。
+
+当然，Agentic RAG 并非全面替代单轮 RAG。对于 80% 简单明确的事实查询，**单轮混合检索 + Rerank** 延迟更低（< 1.5s）、成本更省；只有面对确实需要多跳推理、跨源核对的复杂分析任务时，才值得切换或路由至 Agentic RAG。
+
+## 6.10 实战：可插拔的企业知识库检索模块 {#sec-ch06-practice}
+
+下面实现本章三个可复用的核心 Python 文件：结构感知切分器（`chunker.py`）、BM25 + 稠密向量混合检索与 RRF 融合器（`hybrid_retriever.py`），以及带多跳补检与溯源校验的 `agentic_rag.py`。全部代码均不依赖重型外部框架，可在本地零配置验证核心算法。
+
+### 6.10.1 结构感知与上下文前缀切分器（`chunker.py`）
+
+```python
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class DocChunk:
+    chunk_id: str
+    doc_id: str
+    title: str
+    section_path: str
+    text: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def indexed_text(self) -> str:
+        """为向量化与 BM25 索引拼接结构化归属前缀，减少跨文档混淆。"""
+        return f"[来源: {self.title} > {self.section_path}]\n{self.text}"
+
+
+def split_markdown_with_overlap(
+    doc_id: str,
+    title: str,
+    markdown_text: str,
+    max_chars: int = 800,
+    overlap_chars: int = 100,
+    metadata: dict[str, Any] | None = None,
+) -> list[DocChunk]:
+    """按 Markdown 标题层级切分，超长小节按段落递归拆解并保留字符重叠。"""
+    base_meta = dict(metadata or {})
+    heading_pattern = re.compile(r"^(#{1,3})\s+(.+?)\s*$", re.M)
+    sections: list[tuple[str, str]] = []
+
+    matches = list(heading_pattern.finditer(markdown_text))
+    if not matches:
+        sections.append(("正文", markdown_text.strip()))
+    else:
+        header_stack: dict[int, str] = {}
+        for idx, m in enumerate(matches):
+            level = len(m.group(1))
+            name = m.group(2).strip()
+            header_stack[level] = name
+            for lv in list(header_stack):
+                if lv > level:
+                    del header_stack[lv]
+            path = " > ".join(header_stack[k] for k in sorted(header_stack))
+            start = m.end()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(markdown_text)
+            body = markdown_text[start:end].strip()
+            if body:
+                sections.append((path, body))
+
+    chunks: list[DocChunk] = []
+    seq = 1
+    for sec_path, body in sections:
+        if len(body) <= max_chars:
+            chunks.append(
+                DocChunk(
+                    chunk_id=f"{doc_id}#c{seq:03d}",
+                    doc_id=doc_id,
+                    title=title,
+                    section_path=sec_path,
+                    text=body,
+                    metadata=base_meta,
+                )
+            )
+            seq += 1
+            continue
+
+        start = 0
+        while start < len(body):
+            end = min(len(body), start + max_chars)
+            piece = body[start:end].strip()
+            if piece:
+                chunks.append(
+                    DocChunk(
+                        chunk_id=f"{doc_id}#c{seq:03d}",
+                        doc_id=doc_id,
+                        title=title,
+                        section_path=sec_path,
+                        text=piece,
+                        metadata=base_meta,
+                    )
+                )
+                seq += 1
+            if end == len(body):
+                break
+            start = max(start + 1, end - overlap_chars)
+
+    return chunks
+```
+
+### 6.10.2 纯 Python BM25 + 向量混合检索与 RRF 融合（`hybrid_retriever.py`）
+
+```python
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter
+from typing import Callable
+from chunker import DocChunk
+
+
+def _tokenize_zh_en(text: str) -> list[str]:
+    """轻量中英文混合分词：英文/数字按词，连续汉字按二元切片（bigram）。"""
+    tokens: list[str] = []
+    for part in re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]+", text.lower()):
+        if re.match(r"^[a-z0-9_]+$", part):
+            tokens.append(part)
+        elif len(part) == 1:
+            tokens.append(part)
+        else:
+            tokens.extend(part[i : i + 2] for i in range(len(part) - 1))
+    return tokens
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+class HybridRetriever:
+    def __init__(
+        self,
+        chunks: list[DocChunk],
+        embed_fn: Callable[[list[str]], list[list[float]]] | None = None,
+        k1: float = 1.5,
+        b: float = 0.75,
+        rrf_k: int = 60,
+    ) -> None:
+        self.chunks = chunks
+        self.embed_fn = embed_fn
+        self.k1 = k1
+        self.b = b
+        self.rrf_k = rrf_k
+
+        self.doc_tokens = [_tokenize_zh_en(c.indexed_text) for c in chunks]
+        self.doc_lens = [len(t) for t in self.doc_tokens]
+        self.avgdl = sum(self.doc_lens) / max(len(self.doc_lens), 1)
+        self.term_freqs = [Counter(t) for t in self.doc_tokens]
+
+        df: Counter[str] = Counter()
+        for tfs in self.term_freqs:
+            for term in tfs:
+                df[term] += 1
+        n_docs = len(chunks)
+        self.idf = {
+            term: math.log(1.0 + (n_docs - freq + 0.5) / (freq + 0.5))
+            for term, freq in df.items()
+        }
+        self.vectors = embed_fn([c.indexed_text for c in chunks]) if embed_fn else []
+
+    def _bm25_scores(self, query: str) -> list[tuple[int, float]]:
+        q_tokens = _tokenize_zh_en(query)
+        scores: list[tuple[int, float]] = []
+        for idx, tfs in enumerate(self.term_freqs):
+            dl = self.doc_lens[idx]
+            s = 0.0
+            for t in q_tokens:
+                tf = tfs.get(t, 0)
+                if tf == 0:
+                    continue
+                denom = tf + self.k1 * (1.0 - self.b + self.b * dl / max(self.avgdl, 1.0))
+                s += self.idf.get(t, 0.0) * (tf * (self.k1 + 1.0) / denom)
+            if s > 0:
+                scores.append((idx, s))
+        return sorted(scores, key=lambda x: x[1], reverse=True)
+
+    def _dense_scores(self, query: str) -> list[tuple[int, float]]:
+        if not self.embed_fn or not self.vectors:
+            return []
+        q_vec = self.embed_fn([query])[0]
+        scored = [(idx, _cosine(q_vec, vec)) for idx, vec in enumerate(self.vectors)]
+        return sorted(scored, key=lambda x: x[1], reverse=True)
+
+    def search(
+        self,
+        query: str,
+        top_k: int = 5,
+        acl_role: str | None = None,
+    ) -> list[tuple[DocChunk, float]]:
+        allowed_indices = {
+            i
+            for i, c in enumerate(self.chunks)
+            if acl_role is None
+            or not c.metadata.get("acl_roles")
+            or acl_role in c.metadata["acl_roles"]
+        }
+
+        bm25_ranked = [i for i, _ in self._bm25_scores(query) if i in allowed_indices][:30]
+        dense_ranked = [i for i, _ in self._dense_scores(query) if i in allowed_indices][:30]
+
+        rrf_scores: dict[int, float] = {}
+        for rank_list in (bm25_ranked, dense_ranked):
+            for rank, idx in enumerate(rank_list, start=1):
+                rrf_scores[idx] = rrf_scores.get(idx, 0.0) + 1.0 / (self.rrf_k + rank)
+
+        top = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)[:top_k]
+        return [(self.chunks[idx], round(score, 5)) for idx, score in top]
+```
+
+这段实现专门把 **`acl_role` 权限过滤放在了排序融合前**，从根源上杜绝“无权限文档先被搜出来再被丢弃，或不小心漏进模型提示词”的常见安全漏洞。
+
+### 6.10.3 Agentic RAG 检索工具封装与引用校验（`agentic_rag.py`）
+
+```python
+from __future__ import annotations
+
+import re
+from typing import Any
+from hybrid_retriever import HybridRetriever
+
+
+def format_evidence_block(results: list[tuple[Any, float]]) -> tuple[str, set[str]]:
+    """组装带编号的 XML 证据块，并返回合法引用 ID 集合供后置核验。"""
+    lines: list[str] = []
+    valid_ids: set[str] = set()
+    for idx, (chunk, score) in enumerate(results, start=1):
+        eid = f"E{idx}"
+        valid_ids.add(eid)
+        lines.append(
+            f'<evidence id="{eid}" doc="{chunk.doc_id}" '
+            f'section="{chunk.section_path}" score="{score}">\n'
+            f"{chunk.text}\n"
+            f"</evidence>"
+        )
+    return "\n\n".join(lines), valid_ids
+
+
+def verify_citations(answer_text: str, valid_ids: set[str]) -> dict[str, Any]:
+    """确定性校验回答中出现的 [E1] 类引用是否真实存在于本回合证据池。"""
+    cited = set(re.findall(r"\[(E\d+)\]", answer_text))
+    invalid = sorted(cited - valid_ids)
+    return {
+        "cited": sorted(cited),
+        "invalid": invalid,
+        "all_valid": len(invalid) == 0,
+    }
+
+
+def make_rag_search_fn(retriever: HybridRetriever, current_role: str | None = None):
+    def search_knowledge_base(query: str, top_k: int = 5) -> str:
+        top_k = max(1, min(top_k, 8))
+        hits = retriever.search(query=query, top_k=top_k, acl_role=current_role)
+        if not hits:
+            return "未在当前权限范围内的知识库中检索到相关切片，请尝试改写关键词或换用更宽泛的术语。"
+        block, _ = format_evidence_block(hits)
+        return block
+
+    return search_knowledge_base
+```
+
+## 6.11 企业级 RAG 常见故障诊断与调优实录 {#sec-ch06-troubleshooting}
+
+真正上线过企业知识库系统的工程师都知道，RAG 很少一次性就调到 90% 准确率。下面汇总四个最典型、最让人抓狂的真实故障案例及其排查闭环。
+
+### 6.11.1 案例一：问“具体数字”总是答错，原来是表格解析串行
+
+某制造业团队将设备维修手册 PDF 导入 RAG 后，员工询问“X200 型伺服电机在 45°C 环境下的额定扭矩是多少”。检索确实召回了正确的第 42 页，但模型却回答了一个属于 X150 型号的数值。检查原始切片文本后发现，PDF 中的多列参数表被基础文本提取器按“先读完第一列、再读第二列”的顺序打散，型号与扭矩数值彻底脱钩。改用结构化表格解析还原为 Markdown 表格并把表头冗余进每个行组后，该类参数问答准确率直接从 `52%` 跃升至 `91%`。
+
+### 6.11.2 案例二：新政策已经上传，助手还在引用去年旧制度
+
+人力资源部门更新了年度差旅报销标准，把一线城市住宿上限从 600 元上调到 800 元。员工提问时，助手却依然斩钉截铁地引用“600 元”，并且还带上了看起来非常正规的引用标注！排查发现旧版 PDF 并未从向量库下线，且两个版本正文有 90% 的文字完全相同，向量余弦相似度几乎一样，旧版因为文件名排在前面而恰好挤进了 `Top-3`。**根治手段**：摄入管线必须维护文档逻辑 ID、版本号与 `is_latest` 标志；更新制度时将旧版本标记为 `status="archived"` 并在默认检索过滤器中硬性剔除归档版本。
+
+### 6.11.3 案例三：精确错误码与函数名检索失灵
+
+研发助手在接入内部排障文档后，面对“如何处理 `OAUTH_ERR_1043`”总是召回一堆泛泛的“OAuth 2.0 基础概念介绍”。原因是当时团队只部署了稠密向量检索，该私有错误码从未出现在 Embedding 模型的训练词表里，被切碎成无意义子词后向量完全失焦。引入 6.5 节的 **BM25 + 向量混合检索 + RRF 融合** 后，BM25 凭借精确词法匹配直接将包含 `OAUTH_ERR_1043` 的唯一故障卡顶到了第 1 名。
+
+### 6.11.4 案例四：权限越界泄露的隐蔽路径
+
+某公司早期把 ACL（访问控制）过滤写在了“后置判断”里——先从向量库搜出 Top-10，再在 Python 里剔除用户无权查看的文档。结果在一次测试中，普通员工只剩 1 条无关切片进入窗口，模型回答“未找到具体数字，但根据检索上下文推断……”，更严重的是若开发者不小心把未过滤前的结果写进了调试日志或摘要缓存，敏感信息就会被悄悄旁路泄露。因此本书坚持铁律：**ACL 权限过滤必须下沉到检索查询的 `WHERE` 条件中（前置硬过滤）**，无权限的切片绝不能离开存储引擎。
+
+### 6.11.5 RAG 系统调优优先级顺序
+
+当准确率不达标时，请严格按性价比从高到低依次排查，不要一上来就盲目更换更大的生成模型：
+
+1. **检查原始切片文本**（肉眼抽查 20 条失败 Query 对应的真实入库文本，修复解析乱码与断表）；
+2. **引入 BM25 + RRF 混合检索**（立竿见影修复专有名词与编码漏召回）；
+3. **补齐元数据前缀与版本状态过滤**（解决跨文档混淆与新旧制度打架）；
+4. **启用父子块切分（Small-to-Big）**（兼顾检索颗粒度与生成完整度）；
+5. **增加 Cross-Encoder Rerank**（精排 Top-30 → Top-6，压制无关噪声）；
+6. **引入查询改写与 Agentic RAG 多跳补检**（攻克多轮指代与跨文档综合分析）。
+
+## 6.12 向量索引底层参数与运维细节 {#sec-ch06-ops}
+
+当知识库从几千篇膨胀到数十万甚至数百万切片时，工程师还需要关注向量索引的底层参数与增量同步机制。
+
+### 6.12.1 HNSW 核心参数权衡
+
+目前 `pgvector`、Qdrant、Milvus 默认采用的主流 ANN 索引算法是 **HNSW（Hierarchical Navigable Small World）**。调整它时只需紧盯三个参数：
+
+- **`M`（每节点最大邻居边数，常用 `16 ~ 32`）**：`M` 越大图连通性越好、召回率越高，但内存占用与建索引耗时同步上升。
+- **`ef_construction`（建图搜索宽度，常用 `100 ~ 200`）**：决定离线索引质量；值越大建索引越慢，但查询召回率更稳。
+- **`ef_search`（查询搜索宽度，常用 `40 ~ 128`）**：**最实用的在线调优旋钮**。如果上线后发现近似搜索漏掉了少量原本存在的高分文档，无需重建索引，直接调高查询时的 `ef_search` 即可用少量毫秒延迟换回更高召回率。
+
+### 6.12.2 增量同步与“幽灵切片”清理
+
+知识库不是建完一次就一劳永逸的静态快照。真实企业文档每天都会发生新增、修改与删除。如果同步脚本只管 `upsert` 新增切片、不管删除被编辑掉的旧切片，库里很快会堆积大量“幽灵切片”（Ghost Chunks）。稳健的增量同步协议应按文档级原子更新：计算新文档内容哈希 → 若与库内记录一致则跳过（省 Embedding 费用）→ 若发生变化则**先按 `doc_id` 清理旧切片，再批量写入新切片**，并在单个事务或双缓冲批次内完成切换。
+
+### 6.12.3 检索缓存与冷热分层
+
+对于高频重复的企业政策提问（例如每逢月底就有上千员工问“报销截止日是哪天”），可以在检索层前面挂一层轻量级 **Query 结果缓存**（TTL 设 10–30 分钟，文档更新时按 `doc_id` 或版本号主动失效）。这不仅能把重复查询的延迟压到 10 毫秒以内，还能为高峰期省下大量 Embedding 与 Rerank 调用成本。
+
+## 6.13 企业级权限过滤（ACL）与多租户隔离架构 {#sec-ch06-acl}
+
+在消费级演示项目里，所有用户共享同一份公开知识库，检索器只需要回答一个问题：“哪几段文本和当前查询最相关？”一旦进入企业内部环境，检索器必须同时回答第二个同样硬性的问题：“当前发起请求的用户，究竟有没有权限看到这些文本？”在实际生产事故中，因为权限过滤缺位或实现顺序错误导致的越权泄露，往往比“模型答错一道题”的后果严重得多——后者只是体验缺陷，前者直接触发法务合规审查与数据安全红线。
+
+### 6.13.1 后置过滤（Post-filtering）为何是高危反模式
+
+不少团队在给现有 RAG 系统补加权限控制时，第一反应是“先从向量库里按相似度取出 Top-20，再在应用层用 `if user_id in chunk.acl` 过滤一遍”。这个方案看似改造成本最低，却同时埋下了两颗定时炸弹。
+
+第一颗炸弹是**召回塌陷（Recall Collapse）**。假设公司财务部有一份仅高管可见的《年度薪酬包调整细则》，而普通员工能看的《常规报销制度》恰好在同一个向量簇附近。如果普通员工检索“年度差旅补贴标准”，相似度排在前 20 位的切片里可能有 18 条属于高管文档，经过后置过滤后只剩下 2 条低分候选，甚至直接为空。用户会误以为知识库里根本没有这项制度，而系统明明存着合规答案，只是在 Top-20 截断时被高密度的无权限文档挤掉了。
+
+第二颗炸弹是**侧信道探测（Side-Channel Inference）**。当系统对高管提问返回 5 条引用、对普通员工返回空结果或明显不同的兜底话术，甚至响应延迟出现稳定差异时，攻击者可以通过批量构造探测词，反推出“某份受限文档里包含哪些关键词”。在金融、政企与研发代码库场景下，仅仅泄露“存在一份关于某并购项目的文档”本身就是严重失密。
+
+### 6.13.2 前置过滤（Pre-filtering）与索引分区的工程权衡
+
+解决召回塌陷与越权风险的根本办法，是在索引检索阶段就执行**前置过滤（Pre-filtering）**——也就是说，只有当前调用方有权访问的切片集合，才有资格参与距离计算和 BM25 倒排打分。然而，在 HNSW 这类近似最近邻图索引上直接做前置过滤，会带来一个新的图连通性难题。
+
+当某个用户的可见文档只占全库 1% 以下（高选择性过滤，High Selectivity）时，HNSW 底层导航图上的大多数邻接节点都会被权限掩码标记为不可达。搜索指针从入口节点出发，沿着图边跳跃时很容易在“不可达海洋”里陷入局部死胡同，导致返回结果不足 `k` 条，或者为了凑够 `k` 条被迫大幅拉高 `efSearch`，拖慢 P99 延迟。
+
+| 权限隔离方案 | 召回稳定性 | 安全性与泄露面 | 运维与索引成本 | 适用规模与场景 |
+|---|---|---|---|---|
+| **应用层后置过滤** | 差（易召回塌陷） | 差（存在侧信道与漏检风险） | 极低 | 仅限内部原型验证，禁止上生产 |
+| **共享索引 + Pre-filtering（Bitset / Roaring Bitmap）** | 中到良（依赖过滤率） | 良（需严格校验 ACL 标签） | 低（单套索引） | 租户数多、单租户文档少的中大型 SaaS |
+| **逻辑分区（Collection / Partition Per Tenant）** | 优（图内全连通） | 优（物理集合隔离） | 中（集合元数据膨胀） | 企业级多租户（数十至数千租户） |
+| **物理集群隔离** | 优 | 最高（网络与磁盘隔离） | 高 | 金融、政务、涉密核心客户 |
+| **混合策略（大租户独立分区 + 小租户共享池）** | 优 | 良到优 | 中 | 头部客户体量悬殊的商业化平台 |
+
+在工程实践中，还有一条极易被忽略的**权限同步延迟问题**。如果某位员工今天下午两点刚从核心项目组调离，源系统（如 Confluence、飞书文档或 GitLab）在 14:00 撤销了他的读权限，而向量库的权限元数据要等到凌晨两点的批处理才同步，那么这 12 小时内就存在实打实的越权窗口。成熟的方案通常采用“**写时打标 + 实时复核**”双保险：索引层维护 `dept_ids`、`project_ids`、`visibility_level` 等粗粒度标签用于高速前置过滤，在把最终 Top-5 切片送入 LLM 之前，再调用源系统的批量 ACL 校验接口（带 30~60 秒短 TTL 内存缓存）做一次细粒度实时确认。只有通过复核的切片，才能进入 Prompt 组装环节。
+
+::: {.callout-warning title="绝不要依赖 Prompt 提醒 LLM“不要泄露无权限内容”"}
+把无权限切片放进上下文窗口，再在系统提示词里写上“如果用户不是 HR，请不要复述这段薪资数据”，是彻底无效的安全设计。提示词注入、角色扮演乃至简单的多轮追问都能轻易绕过这种软约束。权限控制必须发生在**检索器的代码边界之外、大模型推理之前**。
+:::
+
+## 6.14 多跳推理与 GraphRAG：什么时候值得引入知识图谱检索 {#sec-ch06-graphrag}
+
+传统的基于切片（Chunk）的 RAG 擅长回答**局部定位型问题（Local Factoid Queries）**，例如“v2.3 接口的超时默认值是多少毫秒”或“差旅报销是否需要粘贴电子发票”。但面对下面两类典型问题时，单纯把文档切成 512 Token 的片段做向量检索，往往会全面失灵：
+
+1. **全局汇总型问题（Global Sensemaking Queries）**：“纵观过去一年的 40 份客户投诉工单和售后复盘报告，引发系统宕机的前三大共性根因是什么？”这种问题的答案分散在几十个互不相邻的切片里，没有任何一个单独的切片包含完整统计结论，只取 Top-5 必然导致“盲人摸象”。
+2. **多跳关系型问题（Multi-hop Relational Queries）**：“负责支付网关升级的架构师，在上一季度还主导过哪些影响线上 SLA 的变更？”回答它需要先把“支付网关升级”映射到“架构师 A”，再从“架构师 A”跳到“上一季度的变更清单”，最后过滤出“影响线上 SLA”的条目。如果这三段信息分属组织架构表、变更审批单和故障复盘文档，单次向量检索几乎不可能同时命中。
+
+### 6.14.1 实体关系抽取与社区摘要的双层机制
+
+GraphRAG 的核心思路，是在离线摄取阶段多做一层结构化抽象：不仅保存原始文本切片，还利用 LLM 从切片中抽取实体（Entity，如服务名、模块、负责人、故障码、制度条款）、关系（Relation，如 `DEPENDS_ON`、`OWNED_BY`、`SUPERSEDES`、`CAUSED_BY`）以及对应的证据来源指针（`chunk_id`）。接着，使用图社区发现算法（例如 Leiden 算法）将联系紧密的实体节点聚类为多层级的“社区（Community）”，预先为每个社区生成一段浓缩的摘要报告。
+
+在线查询时，系统根据问题类型走两条不同的路径：
+- **Local Search（局部搜索）**：先通过向量检索或关键词匹配找到与问题直接相关的起点实体，沿图边向外扩展 1~2 跳邻居，收集关联实体属性、边描述以及回链的原始文本切片，最后拼装成高密度证据上下文。它非常适合多跳追问和影响面分析。
+- **Global Search（全局搜索）**：绕开原始切片，直接将同一层级上的社区摘要分批送入 LLM 做 Map-Reduce 式并行归纳——每个批次回传局部要点与置信度评分，再由汇总节点合并去重，产出全局排序答案。
+
+### 6.14.2 成本算账：为什么大多数团队不该默认上全量 GraphRAG
+
+GraphRAG 论文和演示效果非常惊艳，但很多工程团队上线试跑一周后就被账单和延迟劝退。原因在于，**离线建图开销是普通 RAG 的 10 倍至 50 倍**。假设企业知识库有 10 万个文本切片（每个约 500 Token，合计 5,000 万 Token）：
+
+| 离线摄取环节 | 普通混合 RAG 成本估算（示意） | 全量 GraphRAG 成本估算（示意） | 核心耗时瓶颈 |
+|---|---|---|---|
+| **文本切分与清洗** | 本地 CPU，几乎为零 | 本地 CPU，几乎为零 | PDF/表格版面解析 |
+| **向量化（Embedding）** | 5,000 万 Token 一次前向 | 5,000 万 Token 一次前向 | GPU/API 并发限流 |
+| **实体与关系抽取（LLM）** | 无需执行 | 需逐切片调用 LLM（输入+输出约 8,000 万~1.2 亿 Token） | 极高 Token 费与吞吐瓶颈 |
+| **社区发现与摘要生成** | 无需执行 | 多轮递归摘要，额外 1,000 万~3,000 万 Token | 批次依赖串行等待 |
+| **增量更新复杂度** | 单切片删除/重嵌，秒级完成 | 实体消歧与受影响社区重算，分钟至小时级 | 图结构一致性维护 |
+
+注：上述 Token 消耗量级基于 10 万切片 × 500 Token/切片的典型企业知识库推演，实际费用随所选模型单价与是否启用批处理 API（Batch API）而浮动。
+
+因此，本书推荐一条务实的**轻量渐进路线**：第一阶段始终先用“结构感知切分 + BM25/稠密混合检索 + Rerank + 上下文前缀”吃掉 80% 的业务需求；只有当评测集里确实出现大量跨文档多跳问题且普通 Agentic RAG 多轮查询依然无法解决时，才对**核心实体密集的高价值子集**（例如微服务依赖文档、规章废止链、合同主体条款）引入轻量级图索引——底层甚至不需要专门部署分布式图数据库，在 PostgreSQL 或 SQLite 里建一张 `entities` 表和一张带 `valid_from / valid_to` 的 `edges` 表（配合第 7 章的轻量双时态图记忆模式），就足以支撑 1~2 跳的毫秒级 SQL CTE 递归查询。
+
+## 6.15 多源异构知识库的增量索引与“零停机”重建流水线 {#sec-ch06-pipeline}
+
+写好一次性的离线导入脚本（`python ingest.py`）只需半天，但要把知识库维护成“每天新增上千篇文档、每周修改几百份制度、偶尔还要全量更换 Embedding 模型而不中断线上服务”的稳定系统，就需要一套严谨的数据流水线工程规范。
+
+### 6.15.1 内容哈希幂等与四态变更检测
+
+增量同步最怕两件事：一是重复导入导致向量库里堆满一模一样的重复切片，白白稀释召回名额；二是文档删掉或改版后，旧切片依然留在索引里变成“幽灵证据”。工程上的标准做法是为每篇文档建立一份同步状态表（Manifest Table），记录以下关键字段：
+
+- `doc_id`：源系统中的全局稳定主键（如 `confluence:123456` 或相对文件路径），与文件名解耦；
+- `content_hash`：经过清洗标准化后的正文 SHA-256 哈希；
+- `metadata_hash`：标题、部门、权限标签、生效日期等结构化元数据的 SHA-256 哈希；
+- `index_version`：当前使用的切分器版本 + Embedding 模型标识（例如 `chunk_v3_bge_m3`）；
+- `chunk_ids`：这篇文档当前在向量库和 BM25 索引中生成的所有切片 ID 列表；
+- `status`：`ACTIVE`、`TOMBSTONE`（软删除标记）或 `FAILED`。
+
+每次增量同步任务启动时，针对每篇源文档执行四态判定：
+1. **未变化（Skip）**：`content_hash` 与 `metadata_hash` 均一致，且 `index_version` 等于当前目标版本，直接跳过，零 API 消耗。
+2. **仅元数据变化（Metadata Patch）**：正文没动，只是文档换了归属部门、更新了访问权限或修改了标签。此时绝不要浪费钱重新切分和重算 Embedding，只需在索引层原地更新元数据字段即可。
+3. **正文变化（Atomic Replace）**：先为新正文完成解析、切分和向量化，写入带新版本号的切片批次；**仅当全部新切片确认落盘成功后**，才删除旧 `chunk_ids` 对应的条目并更新 Manifest 表。这能保证即便中途网络抖动或 Embedding API 超时，线上也不会出现“旧切片删了、新切片没写进去”的知识空窗期。
+4. **源文档已删除（Tombstone & Purge）**：在 Manifest 表中标记 `TOMBSTONE`，立即从线上可检索集合剔除（同时清理 BM25 倒排项与向量记录），保留审计日志 30 天后再物理清除。
+
+### 6.15.2 蓝绿别名切换：安全升级 Embedding 模型
+
+Embedding 模型并非永久不变。每隔 6~12 个月，更强的开源或闭源向量模型就会出现，召回率可能显著提升；或者你需要调整切片粒度（比如从 512 Token 改为 768 Token）。由于不同 Embedding 模型的向量空间完全不可比，你**绝对不能**把新模型的向量直接追加写入旧模型的索引里。
+
+正确的升级姿势是采用数据库迁移里经典的**蓝绿别名切换（Blue-Green Alias Switching）**：
+
+1. 在线检索服务永远只连接一个逻辑别名（例如 `kb_prod_active`），而不硬编码物理集合名。
+2. 当需要升级时，新建物理集合 `kb_2026q4_v2`，后台离线作业以限速并发全量构建新索引，过程中旧集合 `kb_2026q3_v1` 继续平稳承载线上流量。
+3. 新集合构建完毕后，先跑一遍**离线 Golden Set 回归评测**（对比 `Recall@10`、`MRR@10`、`nDCG@10` 与 P95 延迟），确保新索引在核心指标上没有回退；同时抽样 200 条真实线上匿名查询做影子对比（Shadow Traffic）。
+4. 验收通过后，通过原子操作将别名 `kb_prod_active` 从 `v1` 切向 `v2`。如果上线后发现某类长尾业务问题表现异常，只需 1 秒钟把别名切回 `v1` 即可完成无损回滚。旧集合通常保留 3~7 天确认稳定后再下线回收磁盘空间。
+
+```python
+import hashlib
+import json
+from dataclasses import dataclass, field
+from typing import Dict, List, Literal, Optional
+
+
+@dataclass
+class DocManifest:
+    """文档增量同步清单记录。"""
+    doc_id: str
+    content_hash: str
+    metadata_hash: str
+    index_version: str
+    chunk_ids: List[str] = field(default_factory=list)
+    status: Literal["ACTIVE", "TOMBSTONE", "FAILED"] = "ACTIVE"
+
+
+def compute_sha256(payload: str) -> str:
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def decide_sync_action(
+    doc_id: str,
+    normalized_text: str,
+    metadata: Dict[str, object],
+    target_version: str,
+    manifest_store: Dict[str, DocManifest],
+) -> tuple[Literal["SKIP", "PATCH_METADATA", "REINDEX"], str, str]:
+    """根据内容哈希、元数据哈希与索引版本决定最小化同步动作。"""
+    c_hash = compute_sha256(normalized_text)
+    m_hash = compute_sha256(json.dumps(metadata, sort_keys=True, ensure_ascii=False))
+    existing: Optional[DocManifest] = manifest_store.get(doc_id)
+
+    if existing is None or existing.status != "ACTIVE":
+        return "REINDEX", c_hash, m_hash
+    if existing.index_version != target_version or existing.content_hash != c_hash:
+        return "REINDEX", c_hash, m_hash
+    if existing.metadata_hash != m_hash:
+        return "PATCH_METADATA", c_hash, m_hash
+    return "SKIP", c_hash, m_hash
+```
+
+## 6.16 生产级 RAG 的延迟预算拆解与缓存设计 {#sec-ch06-latency}
+
+当一个 RAG 系统接入多轮 Agent 循环后，延迟不再是用户只感知一次的“首字等待”，而是可能在一个任务里叠加 3~5 次。如果单次检索链路耗掉 1,800 ms，Agent 连续查 4 轮就光在等检索结果上白白花掉 7.2 秒。要压降延迟，首先要把黑盒拆成可量化的预算表。
+
+| 流水线阶段 | 未优化基线 P95 延迟（示意） | 工程优化目标 P95 延迟（示意） | 主要优化手段 |
+|---|---|---|---|
+| **查询改写 / 意图识别（LLM）** | 650 ms | 0 ~ 180 ms | 简单单轮直通跳过改写；复杂改写换小模型或流式并行 |
+| **Query Embedding** | 120 ms | 25 ~ 60 ms | 开启高频查询向量 LRU/Redis 缓存；本地 ONNX/TensorRT 部署 |
+| **BM25 + 向量混合召回** | 90 ms | 25 ~ 50 ms | 两路 `asyncio.gather` 真并行；合理控制 `efSearch` 与预过滤索引 |
+| **Cross-Encoder 重排（Rerank）** | 480 ms | 90 ~ 160 ms | 截断送入 Rerank 的候选数（Top-100 降至 Top-30）；开启 FP16/INT8 量化 |
+| **权限实时复核与上下文拼装** | 60 ms | 10 ~ 25 ms | ACL 批处理接口 + 短 TTL 本地缓存 |
+| **检索链路总计（不含最终生成）** | **~1,400 ms** | **~150 ~ 375 ms** | 将重排与改写变成预算内的可降级组件 |
+
+### 6.16.1 三层缓存架构与语义缓存的边界警示
+
+针对 RAG 场景，通常有三个不同粒度的缓存层可以组合使用，收益和风险各不相同：
+
+1. **Embedding 向量缓存（低风险、高性价比）**：用 `model_name + ":" + normalized_query` 作为键，把文本对应的浮点向量缓存在 Redis 里（TTL 可设 7~30 天）。它完全不涉及答案时效性或权限问题，只要查询字符串规范化（去除首尾空白、统一大小写与全半角标点）后命中，就能稳定省掉一次外部 API 调用与几十毫秒网络往返。
+2. **检索切片列表缓存（中风险、需绑定权限与索引版本）**：键必须同时包含 `index_version`、归一化查询以及**调用方的权限集合指纹（`acl_group_hash`）**。一旦索引发生增量更新或别名切换，通过递增 `index_version` 即可让旧缓存自然失效，避免把已删除或已变更的切片继续返回给用户。
+3. **语义缓存（Semantic Cache，高风险、慎用）**：把历史问答对按问题向量存起来，当新问题余弦相似度大于 0.95 时直接返回旧答案。这种做法在静态 FAQ 客服场景能省下巨额 LLM 费用，但在需要精确条件的业务查询里极易**张冠李戴**——例如“v1.2 接口超时怎么配”和“v2.2 接口超时怎么配”在大多数 Embedding 模型里的相似度高达 0.97，一旦语义缓存误命中，就会直接把旧版本配置当成正确答案端给用户。因此，**凡是含版本号、日期、金额、专有 ID 或员工姓名的查询，必须绕过语义缓存，或在缓存前叠加硬性的实体词槽一致性校验**。
+
+### 6.16.2 超时熔断与优雅降级（Graceful Degradation）
+
+在生产环境中，Rerank 服务抖动或稀疏检索节点临时重启是迟早会发生的事。一个成熟的 `Retriever` 不应该因为 Rerank 超时 2 秒就把整个 Agent 任务拖死，而应该内置清晰的**降级阶梯**：
+- **正常态**：并行执行向量 + BM25 → RRF 融合 Top-30 → Cross-Encoder 重排 → 返回 Top-6。
+- **降级态 L1（Rerank 超时/5xx）**：跳过重排，直接返回 RRF 融合结果的 Top-6，并在返回的 trace 元数据里标记 `degraded_reason="rerank_timeout"` 供监控告警统计。
+- **降级态 L2（向量库或 Embedding API 不可用）**：退化为纯 BM25 关键词检索，保证用户查错误码、文档标题和精确术语时依然有结果可用。
+- **降级态 L3（全部检索后端故障）**：明确向 LLM 返回结构化的错误工具输出（例如 `{"status": "unavailable", "message": "知识库检索服务暂时不可用，请如实告知用户无法核实内部文档，切勿猜测"}`），而不是静默返回空列表让 LLM 误以为“知识库里没写”。
+
+### 6.16.3 RAG 离线 Golden Set 的持续集成（CI）回归流水线
+
+很多团队把 RAG 评测当成“上线前手工跑一次的报告”，结果上线两个月后，业务方陆续上传了三千份扫描 PDF，研发同学顺手把切片长度从 512 改成了 1024，召回率悄悄从 0.89 掉到了 0.68，直到用户群里开始大规模吐槽才被发现。要把 RAG 质量锁住，就必须把它接进 CI/CD 回归流水线。
+
+一份合格的 Golden Set（黄金评测集）至少应覆盖四类典型样本，总量建议从 100 条起步并随线上 Bad Case 持续扩充：
+- **精确事实与参数查询（约 35%）**：如接口字段名、报错码、报销上限金额、制度条款号，重点检验 BM25 权重和表格解析完整性；
+- **语义改写与口语化提问（约 30%）**：用户用完全不同于文档标题的大白话提问，重点检验 Embedding 模型与查询改写；
+- **跨段落 / 跨文档多跳问题（约 20%）**：需要同时召回 2 份以上文档或上下相邻切片才能拼出完整答案，重点检验上下文前缀与 Agentic RAG 多轮追问；
+- **无答案拒答样本（约 15%）**：知识库里**确实没有**覆盖的问题，用于验证系统不会“硬编”或强行引用无关切片。
+
+每次调整切分策略、Embedding 模型、混合检索权重或 Rerank 阈值时，自动化脚本都在 Golden Set 上计算 `Recall@5`、`Recall@10`、`MRR@10`、`nDCG@10` 与 `Faithfulness`（忠实度），并与主分支基准快照逐条比对。只有**关键指标不回退且新增 Bad Case 数不超过阈值**的变更，才允许合并进入生产部署分支。
+
+## 6.17 企业级 RAG 端到端架构复盘：两个真实落地案例 {#sec-ch06-cases-deep}
+
+在结束本章前，我们用两个不同行业背景的工程落地案例，把前面讲到的解析、切分、混合检索、权限隔离、增量同步和降级机制串起来看一遍。
+
+### 6.17.1 案例一：大型制造企业售后设备维修手册 RAG
+
+某装备制造企业拥有约 18,000 份设备维修 PDF 手册，每份手册动辄 200 页，包含大量**报警代码对照表、多级拆装流程图和扭矩参数附录**。现场工程师在车间里拿着平板电脑查询“报 E-4072 故障时应该先查哪颗继电器”，初版基于默认 `RecursiveCharacterTextSplitter` + 纯向量检索的系统准确率只有 41%。
+
+复盘后定位出三个致命根因：
+1. **报警码向量失真**：`E-4072` 与 `E-4073` 在通用 Embedding 模型里余弦相似度高达 0.96，纯向量检索经常把相邻报警码的维修步骤混为一谈。
+2. **跨页表格表头丢失**：PDF 第 34 页的表格延续到第 35 页时没有重复表头，切片后“24V / 15N·m / 2.5mm²”彻底失去列名语境。
+3. **机型版本混淆**：同一系列设备有 `V2`、`V3`、`V3-Pro` 三个型号，不同型号的继电器位置编号完全不同，但初版切片元数据里根本没有写入 `machine_model` 字段。
+
+最终的改造方案并没有换更贵的大模型，而是做了四项纯检索工程动作：引入版面分析工具将 PDF 表格还原为带完整表头的 Markdown 并为跨页续表补齐列名；为每份文档强制提取 `machine_model` 与 `firmware_range` 写入前置过滤元数据；启用 BM25 + 稠密向量 RRF 混合检索，并将报警码正则提取为精确加权字段；最后引入“症状→可能部件→检测步骤”的结构感知切分。改造完成后，相同基座模型下的端到端维修指导准确率从 41% 跃升至 87%，平均 P95 检索延迟稳定在 290 ms 以内。
+
+### 6.17.2 案例二：研发团队内部架构文档与故障复盘库 Agentic RAG
+
+某百人规模研发团队把 4,200 篇 Confluence 架构设计文档、1,600 份 GitLab README 以及 380 份线上故障复盘报告接入了内部研发助手。和静态 FAQ 不同，工程师提的问题往往极具开放性，例如“去年双十一以后我们是不是改过订单表的分库分表路由规则？为什么最近报表查询偶尔超时？”
+
+这个问题至少包含三层信息诉求：时间限定（去年双十一以后）、变更主题（订单表分库分表路由规则）以及故障关联（报表查询偶尔超时）。单次检索很难一把命中全部证据。团队将检索器封装为带有 `doc_type`、`updated_after`、`service_name` 过滤参数的 `search_internal_docs` 工具，让 Agent 在 ReAct 循环里自主执行多轮查询：
+
+- 第 1 轮查 `query="订单表 分库分表 路由 变更"`, `updated_after="2025-11-11"`，命中 1 篇 ADR 架构决策记录，得知路由键从 `user_id` 切换为了 `tenant_id`；
+- 第 2 轮根据 ADR 里提到的新表名 `order_shard_v2`，再查 `query="order_shard_v2 报表 超时"`, `doc_type="postmortem"`，命中 2 份故障复盘报告，定位到某只读副本缺少联合索引；
+- 第 3 轮基于两份交叉证据生成答案，并在每个结论后附上精确的 `[ADR-142]` 与 `[PM-2026-019]` 引用链接，同时明确指出“当前文档库未记录该只读副本索引是否已上线，建议在生产数据库执行 `SHOW INDEX` 复核”。
+
+通过把“检索”从一次性流水线升级为 Agent 可控的工具调用，并配合严格的引用溯源约束与无答案坦诚机制，该助手在研发团队内部的周留存率从初版的 19% 提升到了 64%。
+
+
+## 6.18 中文场景的分词、繁简异体与跨语言检索陷阱 {#sec-ch06-cjk}
+
+许多开源 RAG 教程直接拿英文语料做演示，套用到中文企业知识库时立刻水土不服。中文既没有天然的空格分词边界，又混杂着大量中英缩略语（如“发版”、“K8s集群”、“SLA违约”、“P0级故障”）、全角半角符号与繁简异体表达。如果不专门处理这些语言层差异，哪怕换上最贵的闭源 Embedding 模型，BM25 倒排索引和前置元数据过滤依然会漏掉大量本该命中的文档。
+
+### 6.18.1 混合分词：字符 N-gram 与业务词典的组合拳
+
+中文 BM25 的默认英文分词器（按空白符切分）会把整段中文句子当成一个超长 Token，导致关键词检索彻底失效。引入 `jieba` 等通用分词器能解决日常词汇，但在专业领域又会遇到**未登录词切碎**的问题——例如“微服务熔断器”被切成“微 / 服务 / 熔断 / 器”，“零信任网关”被切成“零 / 信任 / 网关”，而用户搜“报错码 ERR_CONN_RESET”时下划线又可能被误当成标点丢弃。
+
+在工程实践中，更稳健的中文稀疏检索分词流水线通常叠加三层策略：
+1. **正则保护层**：在进入分词器之前，先把版本号（`v2.3.1`）、报错码（`E-4072`、`HTTP_502`）、接口路径（`/api/v1/orders`）和代码标识符用受保护 Token 原样保留下来，不做拆解。
+2. **领域自定义词典**：从企业的术语表、Confluence 标签、微服务注册中心和产品 SKU 库里定期自动导出专有名词，加载为高优先级用户词典，确保“双十一大促”“分库分表”“多租户隔离”等短语作为完整 Token 建索引。
+3. **字符 Bigram / Trigram 兜底**：对正文额外补充双字切片（例如“分布式”补充“分布”、“布式”）。当遇到全新缩写或生僻产品名时，字符 Bigram 能显著降低“分词边界不一致导致零召回”的概率，代价是倒排索引体积增加约 1.5~2 倍，但对于十万级文档以内完全在内存可承受范围内。
+
+### 6.18.2 同义词归一化与中英混合查询
+
+企业文档里经常出现“同一个概念三种写法”：架构师在文档里写 `Kubernetes`，运维在周报里写 `K8s`，新人提问时打中文“容器编排”。通用多语言 Embedding 能弥合一部分语义鸿沟，但在 BM25 侧必须依靠轻量级同义词表（Alias Map）在建索引或查询改写时做显式展开——例如检索 `K8s` 时自动扩展为 `(K8s OR Kubernetes OR 容器编排)`。此外，应统一将全角英数字与标点转换为半角（Unicode NFKC 归一化），避免用户复制的 `２０２６` 或 `Ｖ３` 无法匹配半角索引。
+
+### 6.18.3 跨语言检索（Cross-lingual RAG）的工程策略
+
+跨国企业或研发团队经常面临“中文提问、英文文档”的混搜场景（例如用中文问某开源框架或英文 AWS 官方白皮书里的配置项）。此时有两个工程前提必须守住：
+- **Embedding 与 Rerank 必须原生支持多语言对齐**：如果误用了只针对中文或只针对英文微调的单语向量模型，跨语言相似度得分会整体崩塌，RRF 融合里更是只有向量一路有效、BM25 几乎必然归零。
+- **查询双语展开（Bilingual Query Expansion）**：在多语言混合库中，可以用低延迟小模型把中文查询翻译出一条精确的英文技术检索词，与原中文查询并行送入混合检索器，再统一经过多语言 Rerank 重排。这样既补齐了 BM25 在英文原文里的命中率，又避免把整篇英文文档预先机翻存两份带来的高昂维护成本。
+
+## 6.19 检索器可观测性、线上 A/B 实验与长尾查询治理 {#sec-ch06-observability}
+
+把 RAG 系统推向生产后，离线 Golden Set 只能保护“已知的好样本不回退”，真正决定系统上限的是**持续从线上真实流量里捕获长尾失败查询并闭环治理**。如果检索器的内部状态是个黑盒，排查问题时你只能看到“用户点了个踩”，却无从判断到底是切分切碎了、BM25 权重太低、Rerank 把正确切片压到第 9 名，还是根本就缺文档。
+
+### 6.19.1 每次检索必须落盘的结构化 Trace 字段
+
+建议为每一次检索调用（无论单轮 RAG 还是 Agentic RAG 中的工具调用）记录一条轻量的结构化 Trace 日志（注意对用户敏感信息做脱敏），核心字段如下：
+
+| 字段名称 | 类型与示例 | 诊断用途 |
+|---|---|---|
+| `trace_id` / `turn_id` | `str` (`tr_9f2a...`) | 与 Agent 对话轨迹、最终用户点赞/点踩关联 |
+| `raw_query` / `rewritten_query` | `str` | 发现查询改写是否把关键限定词（如版本号、时间）洗丢了 |
+| `acl_scope_hash` | `str` | 核查是否因权限过滤过严导致召回塌陷 |
+| `dense_top_k_ids` / `scores` | `list[dict]` | 独立评估稠密向量召回质量与分数分布 |
+| `bm25_top_k_ids` / `scores` | `list[dict]` | 独立评估精确词命中情况 |
+| `rerank_order_delta` | `list[dict]` | 观察 Rerank 把正确切片提升了多少名或误降了多少名 |
+| `degraded_reason` | `str \| None` | 监控 Rerank 超时、向量库熔断等降级发生率 |
+| `latency_breakdown_ms` | `dict[str, float]` | 定位 P95/P99 尾延迟究竟卡在哪个子阶段 |
+| `cited_chunk_ids` | `list[str]` | 计算**切片利用率**（送入 Prompt 的 6 条里究竟有几条真被引用） |
+
+其中，**“无结果率（Zero-Result Rate）”**和**“引用利用率（Citation Utilization Rate）”**是两个最灵敏的线上健康探针。如果某天无结果率突然从 2% 跳升到 15%，往往不是用户突然变奇怪了，而是某次增量同步误删了分区或 ACL 映射出了故障；如果某类问题的引用利用率长期低于 10%（塞了 6 段文本进 Prompt，模型只用其中 0~1 段），说明召回噪声极大，正在白白消耗上下文预算并诱发“中间迷失（Lost in the Middle）”。
+
+### 6.19.2 线上 A/B 实验与离线指标的背离处理
+
+工程上经常遇到一种令人困惑的现象：新的 Embedding 模型或 Rerank 方案在离线 `nDCG@10` 上提升了 4 个点，但灰度上线后用户点踩率反而微微上升。原因通常出在三处：
+1. **离线集偏向短查询，线上多为口语长难句**：补充真实线上脱敏负样本进 Golden Set，按问题类型分桶看指标，而不是只盯一个总平均分。
+2. **延迟上升抵消了精度收益**：如果新 Rerank 方案多花 450 ms，在实时对话助手里用户可能还没等结果出来就打断追问了。A/B 实验必须同时设置**质量护栏（引用准确率、人工盲评胜率）**与**体验护栏（P95 延迟、放弃率、单会话轮数）**。
+3. **切片长度膨胀带来生成端干扰**：更大的切片虽然让 `Recall@5` 变高了，但也把无关段落一起打包塞进了 LLM 上下文，稀释了关键事实的注意力权重。
+
+```python
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+
+@dataclass
+class RetrievalTrace:
+    """单次 RAG 检索链路的可观测性快照。"""
+    trace_id: str
+    raw_query: str
+    rewritten_query: str
+    index_version: str
+    acl_scope_hash: str
+    dense_hits: List[tuple[str, float]] = field(default_factory=list)
+    bm25_hits: List[tuple[str, float]] = field(default_factory=list)
+    final_chunk_ids: List[str] = field(default_factory=list)
+    cited_chunk_ids: List[str] = field(default_factory=list)
+    latency_ms: Dict[str, float] = field(default_factory=dict)
+    degraded_reason: Optional[str] = None
+
+    def citation_utilization(self) -> float:
+        """计算最终送入上下文的切片中，实际被答案引用的比例。"""
+        if not self.final_chunk_ids:
+            return 0.0
+        final_set = set(self.final_chunk_ids)
+        used = sum(1 for cid in set(self.cited_chunk_ids) if cid in final_set)
+        return round(used / len(final_set), 4)
+
+    def to_log_dict(self) -> Dict[str, object]:
+        """导出为适合写入结构化日志/分析仓库的字典。"""
+        return {
+            "trace_id": self.trace_id,
+            "raw_query": self.raw_query,
+            "rewritten_query": self.rewritten_query,
+            "index_version": self.index_version,
+            "acl_scope_hash": self.acl_scope_hash,
+            "zero_result": len(self.final_chunk_ids) == 0,
+            "final_count": len(self.final_chunk_ids),
+            "citation_utilization": self.citation_utilization(),
+            "total_latency_ms": round(sum(self.latency_ms.values()), 2),
+            "latency_ms": self.latency_ms,
+            "degraded_reason": self.degraded_reason,
+        }
+```
+
+### 6.19.3 长尾查询的四象限治理闭环
+
+每周从线上日志里抽样一批“点踩 / 零结果 / 高延迟 / 零引用”的失败查询，按照**“知识库是否真有答案 × 检索层是否成功召回”**可以清晰划分为四个象限，每个象限对应完全不同的团队职责：
+
+1. **库里有、没召回（检索缺陷）**：归算法与检索工程团队修复——补同义词、调混合权重、修 PDF 解析或优化切分上下文前缀，并把该 query 固化进 Golden Set。
+2. **库里有、也召回了、但模型答错（生成缺陷）**：归 Prompt 与模型层修复——优化上下文组装顺序、增加冲突消解指令、收紧“必须逐条核对数字”的引用约束，或针对推理类问题启用更高能力的模型。
+3. **库里根本没有（知识缺口）**：不要在检索参数上白费力气！按高频聚类生成“知识缺失工单”，交由业务运营或研发文档负责人补写源文档，同时检查助手是否正确触发了拒答而不是胡编。
+4. **问题本身歧义过大（交互缺陷）**：例如用户只打了两个字“权限”。此时最好的策略不是硬猜 6 段切片，而是触发主动澄清（“您是想查询代码仓库权限、数据看板权限，还是生产发布审批权限？”）。
+
+建立起这套周度治理节奏后，RAG 系统就不再是一锤子买卖，而会随着业务文档和用户真实问法的演进越用越准。
+
+
+## 6.20 本章小结与练习 {#sec-ch06-summary}
+
+本章沿着“数据摄入 → 混合召回 → 精排组装 → 分层评估 → 多跳闭环”的完整工程链路，拆解了企业级 RAG 系统的核心技术点。记住三条最硬的工程原则：**解析与切分决定召回上限；BM25 + 向量混合 + RRF + Rerank 是工业界性价比最高的默认基线；ACL 权限过滤必须前置到存储检索层，且评估必须拆分为检索层与生成层独立定位。**
+
+下一章，我们将把视角从“共享的企业公共知识库”转向“伴随个体用户演进的私人经验”——探讨 **Agent 记忆系统设计**。
+
+::: {.callout-note title="自检与练习" collapse="true"}
+1. **诊断定位**：某企业知识库 RAG 在 100 条黄金测试集上测得 `Recall@5 = 0.42`、`Recall@20 = 0.88`，且当手动把正确文档塞进 Prompt 时生成忠实度高达 `0.95`。请问该系统的瓶颈在哪里？投入产出比最高的下一步改造是什么？
+2. **公式计算**：假设一个文档 `d` 在稠密检索中排第 1 名，在 BM25 中排第 15 名；另一个文档 `d'` 在稠密检索中排第 4 名，在 BM25 中排第 4 名。使用 6.5.1 节的 RRF 公式（$k = 60$），哪一个文档的融合得分更高？这体现了 RRF 的什么直觉？
+3. **安全审查**：为什么“先把 Top-10 文档搜出来，再由模型提示词判断哪些用户无权查看并拒绝透露”是绝对不可接受的安全设计？
+4. **代码扩展**：基于 6.10.2 节的 `HybridRetriever`，试着在 `search()` 中增加一个 `only_latest: bool = True` 参数，过滤掉 `metadata["is_latest"] == False` 的历史归档制度切片。
+:::
+
+::: {.callout-tip title="练习解答要点与工程提示" collapse="true"}
+1. **瓶颈定位**：`Recall@20` 很高（0.88）而 `Recall@5` 很低（0.42），且给对文档时生成极准（0.95），说明**生成模型和基础召回都没大问题，核心瓶颈在于精排排序能力不足**。性价比最高的改造是直接接入 **Cross-Encoder Rerank**（将粗排 Top-20 精排为 Top-5），通常无需重算向量索引就能立竿见影地拉升端到端准确率。
+2. **RRF 计算**：$\operatorname{RRF}(d) = \frac{1}{61} + \frac{1}{75} \approx 0.01639 + 0.01333 = 0.02972$；$\operatorname{RRF}(d') = \frac{1}{64} + \frac{1}{64} = 0.03125$。**`d'` 得分更高**！这体现了 RRF 的核心直觉：两路检索器共同认可的稳健候选，优于某一路独占第 1 名但另一路排名靠后的偏科候选。
+3. **安全审查**：把无权限文档送入模型上下文后，一方面存在被间接提示词注入或套话诱导泄露的风险（模型可能复述部分关键数字或间接透露“确实有一份薪酬调整表”）；另一方面该敏感文本还会进入第三方 API 流量与本地 Trace 日志。正确做法是在检索 SQL/过滤条件中**前置硬过滤 ACL**。
+4. **过滤扩展思路**：只需在 `allowed_indices` 的集合推导式中添加条件：`and (not only_latest or c.metadata.get("is_latest", True))`，确保归档文档在 BM25、稠密检索与 RRF 融合之前即被完全排除。
+:::

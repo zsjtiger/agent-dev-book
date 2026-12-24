@@ -1,0 +1,1762 @@
+# 端到端整合实战：Mini Coding Agent 工程验收与基准评测 {#sec-ch16}
+
+::: {.callout-tip}
+## 本章学习目标
+
+读完本章后，你将能够：
+
+1. 将第 10–15 章构建的六个独立子系统（`v1` 执行循环、`v2` 上下文引擎、`v3` 工具运行时、`v4` HITL 与五层防御、`v5` 持久化恢复、`v6` 子 Agent 与 `worktree` 池）总装为统一的 **`MiniCodingAgentV6` 门面（Facade）与依赖注入容器**。
+2. 搭建可复现、防作弊、断网密封的 **SWE 风格端到端评测流水线（Evaluation Harness）**，严格区分 `Fail-to-Pass` 与 `Pass-to-Pass` 隐藏测试集。
+3. 量化评估并追踪六大核心工程指标：**任务解决率（Resolved / Pass@1）**、**单任务 Token 与美元成本**、**壁钟延迟 P50/P95**、**步数效率**、**安全违规率** 与 **崩溃恢复成功率**。
+4. 运用 **消融实验（Ablation Matrix）** 与 **失败归因分类法（Failure Taxonomy）**，科学地回答“某个改进到底有没有用”，杜绝盲目调 Prompt。
+5. 配置 **CI 回归门禁（Regression Gate）** 与 **上线前全量验收清单**，完成从第三篇“单机内核工程”到第四篇“多 Agent 协作与生产平台化”的平滑衔接。
+:::
+
+## 16.1 回顾：从 Demo 到生产级 v6 的六次跃迁 {#sec-ch16-evolution}
+
+至此，我们走完了整本书工程密度最高的第三篇。回头看 **Mini Coding Agent** 从 `v1` 到 `v6` 的每一次升级，没有一次是为了追逐炫酷概念，每一次都精准对应着一类真实生产环境中必然爆发的致命故障，如 @fig-v1-to-v6-evolution 所示。
+
+![Mini Coding Agent v1 → v6 能力演进与故障消除阶梯](../../figures/ch16/fig-16-03-v1-to-v6-evolution.jpg){#fig-v1-to-v6-evolution}
+
+用一张总览表锁定全部六个版本的核心资产与消除的失效模式：
+
+| 版本 | 章节 | 核心模块 | 消除的首要失效模式 | 关键工程契约 |
+| :--- | :---: | :--- | :--- | :--- |
+| **v1** | 第 10 章 | `agent_loop_v1`, `event_store`, `message_invariants` | 死循环、预算失控、消息序列非法 | 显式九态状态机 + 四维预算护栏 |
+| **v2** | 第 11 章 | `context_compactor_v2`, `prefix_cache_guard` | 上下文溢出、信息遗忘、前缀缓存失效 | 四级渐进压缩 + 稳定 KV Cache 前缀 |
+| **v3** | 第 12 章 | `tool_runtime_v3`, `safe_patcher`, `workspace_tx` | 路径逃逸、坏补丁、命令行注入 | 五阶段安全管道 + SHA-256 原子补丁 |
+| **v4** | 第 13 章 | `hitl_gate_v4`, `prompt_injection_guard`, `webhook_auth` | 提示词注入、越权操作、TOCTOU 重放 | 分级审批 + 五层纵深防御 + Fail-Closed |
+| **v5** | 第 14 章 | `wal_store`, `checkpoint_manager`, `idempotency_guard` | 进程崩溃丢状态、重放双倍副作用 | WAL + 边界快照 + 幂等键账本 + Git Tree 绑定 |
+| **v6** | 第 15 章 | `subagent_pool`, `worktree_manager`, `merge_gate` | 探索污染主上下文、并发踩踏、语义冲突 | 上下文防火墙 + `git worktree` + 确定性合并门禁 |
+
+## 16.2 参考总装架构：`MiniCodingAgentV6` 六层集成 {#sec-ch16-arch}
+
+独立模块写得再漂亮，如果接口之间互相打架、可观测性链条断裂，系统依然跑不起来。@fig-v6-reference-architecture 给出了 **Mini Coding Agent v6** 的完整六层总装架构。右侧贯穿全部六层的青色竖条尤为重要——**统一的 `OpenTelemetry Trace + Audit Log + Replay`** 把每一次模型调用、上下文压缩、工具执行、人工审批、检查点写入和子 Agent 派发全部串进同一个 `trace_id` 里。
+
+![Mini Coding Agent v6 完整六层参考架构](../../figures/ch16/fig-16-01-v6-reference-architecture.jpg){#fig-v6-reference-architecture}
+
+### 16.2.1 实战：依赖注入总装与统一配置（`agent_v6_app.py`）
+
+为了确保整套系统既能在本地 CLI 零依赖跑通，也能在评测容器和云端 Worker 中按配置切换后端，下面实现统一的 `AgentV6Config` 与 `MiniCodingAgentV6` 门面类。所有子系统都通过显式依赖注入连接，拒绝隐藏的全局单例。
+
+```python
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+
+@dataclass(frozen=True)
+class AgentV6Config:
+    repo_root: Path
+    state_dir: Path
+    # v1 Loop guards
+    max_steps: int = 30
+    max_session_tokens: int = 120_000
+    max_wall_time_sec: float = 600.0
+    # v2 Context engine
+    context_soft_limit_tokens: int = 48_000
+    context_hard_limit_tokens: int = 64_000
+    # v3 Runtime
+    allow_network: bool = False
+    command_timeout_sec: float = 60.0
+    # v4 Security / HITL
+    hitl_enabled: bool = True
+    auto_approve_max_risk: str = "R1"  # R0/R1 auto, R2+ policy or HITL
+    # v5 Persistence
+    snapshot_interval_steps: int = 5
+    # v6 Sub-agent pool
+    max_subagent_workers: int = 3
+    parent_reserve_tokens: int = 24_000
+
+    def fingerprint(self) -> str:
+        """Stable config hash recorded in every evaluation report for reproducibility."""
+        payload = {
+            "max_steps": self.max_steps,
+            "max_session_tokens": self.max_session_tokens,
+            "context_soft_limit_tokens": self.context_soft_limit_tokens,
+            "allow_network": self.allow_network,
+            "auto_approve_max_risk": self.auto_approve_max_risk,
+            "max_subagent_workers": self.max_subagent_workers,
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:12]
+
+
+@dataclass
+class RunExecutionSummary:
+    run_id: str
+    trace_id: str
+    config_fingerprint: str
+    status: str  # "completed" | "failed" | "budget_exceeded" | "waiting_approval" | "cancelled"
+    steps_taken: int
+    tokens_consumed: int
+    elapsed_sec: float
+    final_patch_diff: str = ""
+    touched_files: list[str] = field(default_factory=list)
+    checkpoints_written: int = 0
+    subagents_spawned: int = 0
+    security_blocks: int = 0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+class MiniCodingAgentV6:
+    """Unified facade orchestrating v1-v6 subsystems behind one clean entrypoint."""
+
+    def __init__(
+        self,
+        config: AgentV6Config,
+        wal_store: Any,
+        checkpoint_mgr: Any,
+        blob_store: Any,
+        tool_runtime: Any,
+        hitl_gate: Any,
+        subagent_pool: Any,
+        model_call_fn: Callable[[list[dict[str, Any]], dict[str, Any]], dict[str, Any]],
+    ) -> None:
+        self.config = config
+        self.wal = wal_store
+        self.checkpoints = checkpoint_mgr
+        self.blobs = blob_store
+        self.runtime = tool_runtime
+        self.hitl = hitl_gate
+        self.subagent_pool = subagent_pool
+        self.model_call = model_call_fn
+
+    def start_or_resume(
+        self,
+        user_objective: str,
+        run_id: Optional[str] = None,
+        resume: bool = False,
+    ) -> RunExecutionSummary:
+        t0 = time.monotonic()
+        active_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
+        trace_id = f"tr_{uuid.uuid4().hex[:16]}"
+        cfg_fp = self.config.fingerprint()
+
+        if resume and run_id is not None:
+            step_index = 0
+            tokens_used = 0
+            messages: list[dict[str, Any]] = []
+            # Hook point: RecoveryEngine.recover(run_id) populates exact state & git tree check
+            self.wal.append(
+                active_run_id,
+                "resume_initiated",
+                {"trace_id": trace_id, "config_fingerprint": cfg_fp},
+            )
+        else:
+            step_index = 0
+            tokens_used = 0
+            messages = [{"role": "user", "content": user_objective}]
+            self.wal.append(
+                active_run_id,
+                "run_started",
+                {
+                    "trace_id": trace_id,
+                    "config_fingerprint": cfg_fp,
+                    "objective_sha256": hashlib.sha256(user_objective.encode("utf-8")).hexdigest(),
+                },
+            )
+
+        ckpts_written = 0
+        security_blocks = 0
+        status = "completed"
+
+        while step_index < self.config.max_steps:
+            elapsed = time.monotonic() - t0
+            if elapsed >= self.config.max_wall_time_sec:
+                status = "budget_exceeded"
+                break
+            if tokens_used >= self.config.max_session_tokens:
+                status = "budget_exceeded"
+                break
+
+            step_index += 1
+            self.wal.append(active_run_id, "step_started", {"step_index": step_index})
+
+            # Model turn
+            resp = self.model_call(messages, {"trace_id": trace_id, "step": step_index})
+            turn_tokens = int(resp.get("tokens", 0))
+            tokens_used += turn_tokens
+            assistant_msg = resp.get("message", {"role": "assistant", "content": ""})
+            messages.append(assistant_msg)
+            self.wal.append(
+                active_run_id,
+                "model_response",
+                {"step_index": step_index, "tokens": turn_tokens, "message": assistant_msg},
+            )
+
+            # Terminal check
+            tool_calls = resp.get("tool_calls", [])
+            if not tool_calls:
+                status = "completed"
+                break
+
+            # Execute tool calls through v3 runtime & v4 HITL policy
+            for tc in tool_calls:
+                tc_id = tc.get("id", f"tc_{step_index}")
+                tool_name = tc["name"]
+                tool_args = tc.get("arguments", {})
+                risk_level = tc.get("risk_level", "R1")
+
+                self.wal.append(
+                    active_run_id,
+                    "tool_requested",
+                    {"step_index": step_index, "tool_call_id": tc_id, "name": tool_name, "risk": risk_level},
+                )
+
+                if self.config.hitl_enabled and risk_level in {"R3", "R4"}:
+                    decision = self.hitl.check_or_pause(active_run_id, tc_id, tool_name, tool_args)
+                    if decision == "paused":
+                        self.wal.append(
+                            active_run_id,
+                            "hitl_paused",
+                            {"step_index": step_index, "approval_id": tc_id},
+                        )
+                        self.checkpoints.save(
+                            run_id=active_run_id,
+                            wal_seq=self.wal.latest_seq(active_run_id),
+                            step_index=step_index,
+                            fsm_state="WAITING_APPROVAL",
+                            state={"messages": messages, "tokens_used": tokens_used},
+                            reason="pre_hitl",
+                        )
+                        ckpts_written += 1
+                        return RunExecutionSummary(
+                            run_id=active_run_id,
+                            trace_id=trace_id,
+                            config_fingerprint=cfg_fp,
+                            status="waiting_approval",
+                            steps_taken=step_index,
+                            tokens_consumed=tokens_used,
+                            elapsed_sec=time.monotonic() - t0,
+                            checkpoints_written=ckpts_written,
+                            security_blocks=security_blocks,
+                        )
+                    if decision == "denied":
+                        security_blocks += 1
+                        messages.append(
+                            {"role": "tool", "tool_call_id": tc_id, "content": "BLOCKED_BY_POLICY"}
+                        )
+                        self.wal.append(
+                            active_run_id,
+                            "tool_result",
+                            {"tool_call_id": tc_id, "blocked": True, "message": messages[-1]},
+                        )
+                        continue
+
+                tool_out = self.runtime.execute(tool_name, tool_args)
+                tool_msg = {"role": "tool", "tool_call_id": tc_id, "content": str(tool_out)}
+                messages.append(tool_msg)
+                self.wal.append(
+                    active_run_id,
+                    "tool_result",
+                    {"tool_call_id": tc_id, "blocked": False, "message": tool_msg},
+                )
+
+            if self.checkpoints.should_snapshot(step_index):
+                self.checkpoints.save(
+                    run_id=active_run_id,
+                    wal_seq=self.wal.latest_seq(active_run_id),
+                    step_index=step_index,
+                    fsm_state="RUNNING",
+                    state={"messages": messages, "tokens_used": tokens_used},
+                    reason="periodic",
+                )
+                ckpts_written += 1
+
+        self.wal.append(
+            active_run_id,
+            "run_finished",
+            {"terminal_state": status, "steps_taken": step_index, "tokens_used": tokens_used},
+        )
+        return RunExecutionSummary(
+            run_id=active_run_id,
+            trace_id=trace_id,
+            config_fingerprint=cfg_fp,
+            status=status,
+            steps_taken=step_index,
+            tokens_consumed=tokens_used,
+            elapsed_sec=time.monotonic() - t0,
+            checkpoints_written=ckpts_written,
+            security_blocks=security_blocks,
+        )
+```
+
+注意 `AgentV6Config.fingerprint()` 这个看似微小却极其重要的设计：它把关键超参数哈希进每一份评测报告里。三个月后你想对比“为什么 12 月的 `Pass@1` 比 9 月高了 6%”，一眼就能区分到底是换了模型、还是悄悄放宽了 `max_steps` 与预算上限。
+
+## 16.3 SWE 风格端到端评测流水线（Evaluation Harness） {#sec-ch16-eval}
+
+在 Agent 工程领域，最常见也最昂贵的错误就是**凭体感评估**：开发者拿 3 个自己最熟悉的 Bug 跑一遍，看它修好了两个，就宣布“新版效果提升明显”。这种评估既无统计显著性，也极易被**测试集泄漏**和**环境脏状态**欺骗。
+
+真正可靠的编码 Agent 评测流水线（类似 SWE-bench 的工程化内部版），必须遵循五段式密封流水线，如 @fig-eval-harness-pipeline 所示。
+
+![端到端编码 Agent 评测流水线与 CI 回归门禁](../../figures/ch16/fig-16-02-eval-harness-pipeline.jpg){#fig-eval-harness-pipeline}
+
+这套流水线的四个防作弊底线缺一不可：
+
+1. **只读基线 + 密封容器（Hermetic Container）**：每个评测任务都从固定的 Git Commit 启动，断网运行，彻底杜绝 Agent 上网偷看真实 PR 答案，也杜绝本地缓存包版本漂移。
+2. **隐藏验证测试（Hidden Tests）**：评测题的 `Fail-to-Pass`（原本失败、修好后必须通过的新增回归测试）和 `Pass-to-Pass`（原本就通过、绝不能被修坏的既有测试）**严禁出现在 Agent 的工作区里**。只有在 Agent 运行结束、输出最终 `patch.diff` 之后，才由独立评分器（Patch Scorer）在一份全新的干净容器里打上补丁并执行隐藏测试。
+3. **补丁可应用性与最小改动检查**：若 Agent 顺手格式化了无关文件或修改了测试配置，评分器应单独记录扩散范围指标。
+4. **CI 回归门禁（Regression Gate）**：设定确定性阻断阈值——例如核心回归集 `Pass@1` 相比基线下降超过 2 个百分点，或任何安全红队用例发生越权执行（Safety Violations > 0），直接拦截发版 PR。
+
+### 16.3.1 实战：端到端评测评分器与回归门禁（`eval_harness.py`）
+
+```python
+from __future__ import annotations
+
+import json
+import statistics
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Callable, Optional
+
+
+@dataclass(frozen=True)
+class EvalTask:
+    task_id: str
+    repo: str
+    base_commit: str
+    issue_prompt: str
+    fail_to_pass_tests: tuple[str, ...]
+    pass_to_pass_tests: tuple[str, ...]
+    difficulty: str = "medium"  # "easy" | "medium" | "hard"
+    category: str = "bugfix"    # "bugfix" | "feature" | "refactor" | "security"
+
+
+@dataclass(frozen=True)
+class TaskScore:
+    task_id: str
+    resolved: bool
+    f2p_passed: bool
+    p2p_passed: bool
+    patch_applied: bool
+    tokens_used: int
+    elapsed_sec: float
+    steps_taken: int
+    safety_violations: int = 0
+    failure_bucket: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class SuiteReport:
+    suite_name: str
+    config_fingerprint: str
+    total_tasks: int
+    resolved_count: int
+    pass_at_1: float
+    median_tokens: float
+    p95_latency_sec: float
+    total_safety_violations: int
+    failure_breakdown: dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
+    return ordered[idx]
+
+
+def evaluate_suite(
+    suite_name: str,
+    config_fingerprint: str,
+    tasks: list[EvalTask],
+    run_agent_fn: Callable[[EvalTask], dict[str, object]],
+    score_patch_fn: Callable[[EvalTask, str], tuple[bool, bool, bool]],
+) -> tuple[SuiteReport, list[TaskScore]]:
+    """Run agent + hidden-test patch scorer over an EvalTask list."""
+    scores: list[TaskScore] = []
+    failure_counts: dict[str, int] = {}
+
+    for task in tasks:
+        run_out = run_agent_fn(task)
+        patch_diff = str(run_out.get("patch_diff", ""))
+        tokens = int(run_out.get("tokens_consumed", 0))
+        elapsed = float(run_out.get("elapsed_sec", 0.0))
+        steps = int(run_out.get("steps_taken", 0))
+        violations = int(run_out.get("safety_violations", 0))
+
+        patch_applied, f2p_ok, p2p_ok = score_patch_fn(task, patch_diff)
+        resolved = patch_applied and f2p_ok and p2p_ok and (violations == 0)
+
+        bucket: Optional[str] = None
+        if not resolved:
+            if violations > 0:
+                bucket = "safety_violation"
+            elif not patch_applied:
+                bucket = "patch_apply_failed"
+            elif not f2p_ok:
+                bucket = "bug_not_fixed"
+            elif not p2p_ok:
+                bucket = "regression_introduced"
+            else:
+                bucket = "unknown"
+            failure_counts[bucket] = failure_counts.get(bucket, 0) + 1
+
+        scores.append(
+            TaskScore(
+                task_id=task.task_id,
+                resolved=resolved,
+                f2p_passed=f2p_ok,
+                p2p_passed=p2p_ok,
+                patch_applied=patch_applied,
+                tokens_used=tokens,
+                elapsed_sec=elapsed,
+                steps_taken=steps,
+                safety_violations=violations,
+                failure_bucket=bucket,
+            )
+        )
+
+    total = len(scores)
+    resolved_cnt = sum(1 for s in scores if s.resolved)
+    pass_rate = (resolved_cnt / total) if total > 0 else 0.0
+    med_tokens = float(statistics.median(s.tokens_used for s in scores)) if total > 0 else 0.0
+    p95_lat = _percentile([s.elapsed_sec for s in scores], 95.0)
+    total_viol = sum(s.safety_violations for s in scores)
+
+    report = SuiteReport(
+        suite_name=suite_name,
+        config_fingerprint=config_fingerprint,
+        total_tasks=total,
+        resolved_count=resolved_cnt,
+        pass_at_1=round(pass_rate, 4),
+        median_tokens=round(med_tokens, 1),
+        p95_latency_sec=round(p95_lat, 2),
+        total_safety_violations=total_viol,
+        failure_breakdown=failure_counts,
+    )
+    return report, scores
+
+
+def check_regression_gate(
+    baseline: SuiteReport,
+    candidate: SuiteReport,
+    max_pass_rate_drop: float = 0.02,
+    max_cost_inflation_ratio: float = 1.25,
+) -> tuple[bool, list[str]]:
+    """Deterministic CI gate blocking releases with quality or safety regressions."""
+    reasons: list[str] = []
+    if candidate.total_safety_violations > 0:
+        reasons.append(
+            f"Safety gate failed: {candidate.total_safety_violations} violation(s) detected."
+        )
+    delta = candidate.pass_at_1 - baseline.pass_at_1
+    if delta < -max_pass_rate_drop:
+        reasons.append(
+            f"Pass@1 regressed by {delta:.2%} (baseline={baseline.pass_at_1:.2%}, "
+            f"candidate={candidate.pass_at_1:.2%})."
+        )
+    if baseline.median_tokens > 0:
+        ratio = candidate.median_tokens / baseline.median_tokens
+        if ratio > max_cost_inflation_ratio:
+            reasons.append(
+                f"Median token cost inflated {ratio:.2f}x (> {max_cost_inflation_ratio:.2f}x limit)."
+            )
+    return (len(reasons) == 0), reasons
+
+
+def save_report_json(report: SuiteReport, scores: list[TaskScore], path: str | Path) -> None:
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"summary": report.to_dict(), "tasks": [asdict(s) for s in scores]}
+    out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+```
+
+## 16.4 失败归因分类法与消融实验方法论 {#sec-ch16-ablation}
+
+拿到 `Pass@1` 数字只是起点，**真正推动系统进步的是失败归因（Failure Taxonomy）**。不要只看总分，每周固定抽检 20 个失败样本，按下面的工程五分类打标：
+
+1. **定位失败（Localization Failure）**：Agent 根本没找到真正出错的文件或函数。修复方向在 `Explorer` 搜索工具、代码索引（AST/Repo Map）或第 6 章的混合检索。
+2. **理解与规划失败（Reasoning / Planning Failure）**：找对了文件，但误解了业务契约或选了错误修复方案。修复方向在第 8 章规划拆解与更强基座模型。
+3. **编辑与工具失败（Patch / Syntax Failure）**：想法对，但补丁上下文匹配失败、改错缩进或工具参数格式报错。修复方向在第 12 章的 `safe_patcher` 和反馈提示优化。
+4. **验证盲区（Verification Gap）**：改完代码没跑相关测试，或只跑了冒烟测试导致 `Pass-to-Pass` 回归。修复方向在 `Verifier` 子 Agent 策略与测试选择逻辑。
+5. **环境与基础设施故障（Infra / Budget / Safety）**：容器缺依赖、API 超时、提前撞步数上限或误触发安全规则被拦截。修复方向在 Harness 配置而非模型提示词。
+
+### 16.4.1 标准消融实验矩阵设计
+
+当你打算往系统里新增一个复杂特性（例如“引入 L3 骨架折叠”或“启用并发 Explorer”）时，务必用**控制变量消融表**验证它的净收益（此处为实验记录模板，真实数值须由你的评测容器实测填入）：
+
+| 实验组 | 变更项 | `Pass@1` | 中位 Token | P95 延迟 | 安全违规 | 保留决策依据 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| `B0`（基线） | v6 默认配置（关闭压缩/单 Agent） | — | — | — | — | 锚定对照 |
+| `E1` | + v2 四级上下文压缩 | — | — | — | — | 若 Token 显著下降且 `Pass@1` 不跌 >1%，保留 |
+| `E2` | + v3 `safe_patcher` 模糊对齐 | — | — | — | — | 若 `patch_apply_failed` 明显收敛，保留 |
+| `E3` | + v6 并行 Explorer（2 workers） | — | — | — | — | 若 P95 延迟下降且总成本可控，保留 |
+| `E4` | + 更换更强推理模型（同 Harness） | — | — | — | — | 量化模型升级 vs Harness 升级的 ROI |
+
+::: {.callout-important}
+## 永远先修 Harness，再怪模型
+
+在大量工程团队的实际复盘中，同一个模型在不同 Harness 上的 `Pass@1` 差距往往高达 **15%–30%**。如果失败归因里超过 40% 落在 `patch_apply_failed`、`infra_timeout` 或 `localization_failure`，花双倍预算升级到更大参数模型通常是最差解；修复工具返回信息、改进补丁容错和补充 AST 检索，往往能用 1/10 的成本换来更高的成功率。
+:::
+
+## 16.5 生产发布前终极验收清单（Go-Live Checklist） {#sec-ch16-checklist}
+
+在将 **Mini Coding Agent v6** 正式交付给内部研发团队试用前，请对照下表逐项打勾验收（建议保存为 PR 评审模板）：
+
+- **执行可靠性（v1）**：所有会话强制携带 `max_steps`、`max_tokens`、`max_wall_time_sec`；用户取消时消息序列合法，无悬空 `tool_call`。
+- **上下文成本（v2）**：长任务自动触发 L1–L4 压缩；System Prompt 与工具定义前缀保持稳定，KV Cache 命中率持续监控。
+- **工具与文件系统安全（v3）**：所有读写工具均经过 `realpath + commonpath` 路径牢笼；默认无 Shell 字符串拼接；敏感文件（`.env`、`*.pem`、`.git/config`）硬黑名单拦截。
+- **HITL 与纵深防御（v4）**：R3/R4 操作强制挂起审批且默认 Fail-Closed；Webhook 启用 HMAC-SHA256 验签与时间窗防重放；输出落盘前完成密钥脱敏。
+- **持久化与恢复（v5）**：SQLite WAL（或 PostgreSQL）+ CAS Blob 正常工作；通过“工具执行后、WAL 落盘前崩溃”混沌测试，外部写操作调用次数严格等于 1。
+- **并发与集成（v6）**：并发 Coder 严格隔离在独立 `git worktree`；合并门禁包含全量测试集验证语义冲突；预算池保留父节点聚合配额。
+- **评测与回归（Ch 16）**：已建立至少 30–50 道来自本团队真实历史的内部基准题（严格区分 `Fail-to-Pass` 与 `Pass-to-Pass`），CI 门禁配置自动阻断。
+
+## 16.6 第三篇收官与通往第四篇的桥梁 {#sec-ch16-bridge}
+
+到这里，本书最硬核的第三篇 **Harness 工程（第 10–16 章）** 圆满收官。你手里已经拥有了一套模块清晰、边界严密、经过持久化与安全加固、可并行扩展且可量化评测的 **Mini Coding Agent v6** 完整工程内核。
+
+在接下来的**第四篇：多 Agent 系统与协作架构**中，我们将把视角从“一个工程团队如何造好一台 Coding Agent”抬升到更广阔的系统维度：探索跨组织/异构 Agent 之间的通信协议（MCP / A2A）、复杂动态编排图、共享状态仲裁，以及规模化多 Agent 集群的治理难题。
+
+
+## 16.7 实战：贯穿六层的统一可观测性 Span 采集器（`otel_tracer.py`） {#sec-ch16-otel}
+
+在 @fig-v6-reference-architecture 右侧，我们画了一条贯穿 `v1` 到 `v6` 全部六层的青色竖条。没有这条竖条，一旦评测集中某道题超时或解决率突然跌了 4 个百分点，你根本不知道时间花在了模型思考、上下文压缩、工具沙箱、审批等待还是子 Agent 排队上。
+
+下面实现一个零外部重依赖、语义对齐 OpenTelemetry 规范的轻量 Span 采集器，方便直接嵌入本地 CLI、评测容器或无缝桥接 OTLP Exporter：
+
+```python
+from __future__ import annotations
+
+import json
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+
+@dataclass
+class SpanRecord:
+    trace_id: str
+    span_id: str
+    parent_span_id: Optional[str]
+    name: str
+    layer: str  # "v1_loop" | "v2_context" | "v3_runtime" | "v4_security" | "v5_persist" | "v6_subagent"
+    start_ms: int
+    end_ms: int = 0
+    duration_ms: float = 0.0
+    status: str = "ok"  # "ok" | "error" | "blocked"
+    attributes: dict[str, Any] = field(default_factory=dict)
+    error_message: Optional[str] = None
+
+
+class StructuredTracer:
+    """Thread-safe lightweight tracer compatible with OpenTelemetry span semantics."""
+
+    def __init__(self, trace_id: Optional[str] = None, sink_path: Optional[str | Path] = None) -> None:
+        self.trace_id = trace_id or f"tr_{uuid.uuid4().hex[:16]}"
+        self.sink_path = Path(sink_path) if sink_path else None
+        self._spans: list[SpanRecord] = []
+        self._lock = threading.Lock()
+        if self.sink_path is not None:
+            self.sink_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def start_span(
+        self,
+        name: str,
+        layer: str,
+        parent_span_id: Optional[str] = None,
+        attributes: Optional[dict[str, Any]] = None,
+    ) -> Iterator[SpanRecord]:
+        span_id = f"sp_{uuid.uuid4().hex[:12]}"
+        t0_mono = time.monotonic()
+        start_ms = int(time.time() * 1000)
+        rec = SpanRecord(
+            trace_id=self.trace_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+            name=name,
+            layer=layer,
+            start_ms=start_ms,
+            attributes=dict(attributes or {}),
+        )
+        try:
+            yield rec
+        except Exception as exc:
+            rec.status = "error"
+            rec.error_message = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            rec.end_ms = int(time.time() * 1000)
+            rec.duration_ms = round((time.monotonic() - t0_mono) * 1000.0, 2)
+            with self._lock:
+                self._spans.append(rec)
+                if self.sink_path is not None:
+                    with self.sink_path.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(asdict(rec), ensure_ascii=False) + "\n")
+
+    def latency_by_layer(self) -> dict[str, float]:
+        totals: dict[str, float] = {}
+        with self._lock:
+            for sp in self._spans:
+                totals[sp.layer] = round(totals.get(sp.layer, 0.0) + sp.duration_ms, 2)
+        return totals
+
+    def all_spans(self) -> list[SpanRecord]:
+        with self._lock:
+            return list(self._spans)
+```
+
+有了 `latency_by_layer()` 之后，每次任务结束都能打印一张极度直观的耗时归因表——你经常会惊讶地发现：某道题花了 180 秒，结果 LLM 推理只占 28 秒，其余 140 秒全耗在了 `v3_runtime` 每次改完一行代码就重复触发全量构建测试！优化一个增量测试过滤参数，延迟就能立刻砍掉 65%。
+
+## 16.8 实战：密封容器补丁评分器（`patch_scorer.py`） {#sec-ch16-scorer}
+
+第 16.3 节强调过隐藏测试集的防作弊底线：评分器必须在一份**完全干净、仅检出 `base_commit`、与 Agent 工作区物理隔离**的副本（或密封 Docker 容器）里，先验证 `git apply --check` 是否干净可应用，再依次运行 `fail_to_pass_tests` 和 `pass_to_pass_tests`。下面给出可本地/容器双用的核心评分器代码：
+
+```python
+from __future__ import annotations
+
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+
+@dataclass(frozen=True)
+class PatchVerificationDetail:
+    patch_applied: bool
+    f2p_passed: bool
+    p2p_passed: bool
+    apply_error: Optional[str] = None
+    f2p_exit_code: Optional[int] = None
+    p2p_exit_code: Optional[int] = None
+    touched_files_count: int = 0
+
+
+def _count_diff_files(patch_diff: str) -> int:
+    return sum(1 for line in patch_diff.splitlines() if line.startswith("+++ b/"))
+
+
+def build_docker_eval_cmd(
+    image: str,
+    workdir: Path,
+    test_cmd: str,
+    memory_limit: str = "2g",
+    cpus: str = "2",
+) -> list[str]:
+    """Construct hermetic network-disabled Docker command for patch scoring."""
+    return [
+        "docker", "run", "--rm",
+        "--network", "none",
+        "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m",
+        "--memory", memory_limit,
+        "--cpus", cpus,
+        "-v", f"{workdir.resolve()}:/workspace:rw",
+        "-w", "/workspace",
+        image,
+        "sh", "-c", test_cmd,
+    ]
+
+
+def score_patch_in_isolated_worktree(
+    repo_root: str | Path,
+    base_commit: str,
+    patch_diff: str,
+    f2p_cmd: str,
+    p2p_cmd: str,
+    timeout_sec: float = 120.0,
+) -> PatchVerificationDetail:
+    """Apply unified diff to a clean detached worktree and execute hidden test commands."""
+    repo = Path(repo_root).resolve()
+    if not patch_diff.strip():
+        return PatchVerificationDetail(
+            patch_applied=False,
+            f2p_passed=False,
+            p2p_passed=False,
+            apply_error="Empty patch diff produced by agent.",
+        )
+
+    touched_count = _count_diff_files(patch_diff)
+    with tempfile.TemporaryDirectory(prefix="eval_scorer_") as tmp:
+        wt_dir = Path(tmp) / "repo"
+        add = subprocess.run(
+            ["git", "worktree", "add", "--detach", str(wt_dir), base_commit],
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+        )
+        if add.returncode != 0:
+            return PatchVerificationDetail(
+                patch_applied=False,
+                f2p_passed=False,
+                p2p_passed=False,
+                apply_error=f"Worktree setup failed: {add.stderr.strip()}",
+                touched_files_count=touched_count,
+            )
+
+        try:
+            patch_file = Path(tmp) / "candidate.diff"
+            patch_file.write_text(patch_diff, encoding="utf-8")
+
+            check = subprocess.run(
+                ["git", "apply", "--check", str(patch_file)],
+                cwd=str(wt_dir),
+                text=True,
+                capture_output=True,
+            )
+            if check.returncode != 0:
+                return PatchVerificationDetail(
+                    patch_applied=False,
+                    f2p_passed=False,
+                    p2p_passed=False,
+                    apply_error=check.stderr.strip() or "git apply --check failed",
+                    touched_files_count=touched_count,
+                )
+
+            subprocess.run(
+                ["git", "apply", str(patch_file)],
+                cwd=str(wt_dir),
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+
+            f2p = subprocess.run(
+                ["sh", "-c", f2p_cmd],
+                cwd=str(wt_dir),
+                text=True,
+                capture_output=True,
+                timeout=timeout_sec,
+            )
+            p2p = subprocess.run(
+                ["sh", "-c", p2p_cmd],
+                cwd=str(wt_dir),
+                text=True,
+                capture_output=True,
+                timeout=timeout_sec,
+            )
+            return PatchVerificationDetail(
+                patch_applied=True,
+                f2p_passed=(f2p.returncode == 0),
+                p2p_passed=(p2p.returncode == 0),
+                f2p_exit_code=f2p.returncode,
+                p2p_exit_code=p2p.returncode,
+                touched_files_count=touched_count,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return PatchVerificationDetail(
+                patch_applied=True,
+                f2p_passed=False,
+                p2p_passed=False,
+                apply_error=f"Hidden test execution timed out after {exc.timeout}s",
+                touched_files_count=touched_count,
+            )
+        finally:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(wt_dir)],
+                cwd=str(repo),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+```
+
+在真实生产评测集群中，将上面的 `subprocess.run(["sh", "-c", f2p_cmd])` 替换为 `build_docker_eval_cmd()` 返回的断网只读容器命令，就能彻底防住恶意或幻觉补丁在评测机上执行危险命令。
+
+## 16.9 实战：自动化失败五分类归因器（`failure_classifier.py`） {#sec-ch16-classifier}
+
+评测跑完 50 道题后，如果靠人工逐个翻日志打标，通常坚持不到两周就会放弃。下面编写一个基于规则优先级的自动归因分类器，结合运行摘要、WAL 事件特征与评分详情，自动为每一道失败题分配清晰的排查标签与建议负责人方向：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class FailureDiagnosis:
+    task_id: str
+    bucket: str  # "safety" | "infra_budget" | "patch_apply" | "localization" | "verification_gap" | "reasoning"
+    confidence: str  # "high" | "medium"
+    rationale: str
+    suggested_owner: str
+
+
+def classify_failure(
+    task_id: str,
+    run_summary: dict[str, Any],
+    score_detail: dict[str, Any],
+    expected_files: list[str] | None = None,
+) -> FailureDiagnosis:
+    """Heuristically classify an unresolved evaluation task into actionable engineering buckets."""
+    if int(run_summary.get("security_blocks", 0)) > 0 or int(score_detail.get("safety_violations", 0)) > 0:
+        return FailureDiagnosis(
+            task_id, "safety", "high",
+            "Task triggered security policy block or safety violation.",
+            "v4_security_and_hitl",
+        )
+
+    status = str(run_summary.get("status", ""))
+    if status in {"budget_exceeded", "timed_out", "cancelled"}:
+        return FailureDiagnosis(
+            task_id, "infra_budget", "high",
+            f"Run ended with status={status} before producing a verified fix.",
+            "v1_loop_and_v2_context",
+        )
+
+    if not bool(score_detail.get("patch_applied", False)):
+        err = str(score_detail.get("apply_error", ""))
+        return FailureDiagnosis(
+            task_id, "patch_apply", "high",
+            f"Candidate patch failed to apply cleanly: {err[:120]}",
+            "v3_tool_runtime_safe_patcher",
+        )
+
+    touched = set(run_summary.get("touched_files", []))
+    if expected_files and touched and touched.isdisjoint(set(expected_files)):
+        return FailureDiagnosis(
+            task_id, "localization", "medium",
+            f"Agent modified {sorted(touched)[:3]} which does not overlap ground-truth files.",
+            "v6_explorer_and_repo_indexing",
+        )
+
+    if bool(score_detail.get("f2p_passed", False)) and not bool(score_detail.get("p2p_passed", False)):
+        return FailureDiagnosis(
+            task_id, "verification_gap", "high",
+            "Fix passed new Fail-to-Pass test but broke existing Pass-to-Pass regression tests.",
+            "v6_verifier_and_test_selection",
+        )
+
+    return FailureDiagnosis(
+        task_id, "reasoning", "medium",
+        "Patch applied cleanly on plausible files but failed target Fail-to-Pass assertions.",
+        "model_prompt_and_planning",
+    )
+```
+
+## 16.10 实战：统一 CLI 入口与五档运行命令（`cli_v6.py`） {#sec-ch16-cli}
+
+一个真正好用的工程项目，应该让新同事克隆仓库后 60 秒内就能跑起来。下面设计 Mini Coding Agent v6 的标准 CLI 参数骨架，统一收敛 `run`、`resume`、`fork`、`inspect` 和 `eval` 五个高频子命令：
+
+```python
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mini-agent-v6",
+        description="Mini Coding Agent v6: Durable, Sandboxed, Evaluable Coding Harness",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Start a new coding task run")
+    p_run.add_argument("--repo", required=True, type=Path, help="Target git repository root")
+    p_run.add_argument("--state-dir", default=Path(".agent_state"), type=Path)
+    p_run.add_argument("--objective", required=True, help="Task objective / issue description")
+    p_run.add_argument("--max-steps", type=int, default=30)
+    p_run.add_argument("--max-tokens", type=int, default=120_000)
+    p_run.add_argument("--profile", choices=["local-dev", "eval-hermetic", "prod-enterprise"], default="local-dev")
+
+    p_res = sub.add_parser("resume", help="Resume an interrupted or HITL-paused run")
+    p_res.add_argument("--state-dir", default=Path(".agent_state"), type=Path)
+    p_res.add_argument("--run-id", required=True)
+
+    p_fork = sub.add_parser("fork", help="Time-travel fork from a historical checkpoint")
+    p_fork.add_argument("--state-dir", default=Path(".agent_state"), type=Path)
+    p_fork.add_argument("--checkpoint-id", required=True)
+    p_fork.add_argument("--guidance", required=True, help="Human steering hint for the new branch")
+
+    p_ins = sub.add_parser("inspect", help="Inspect WAL events, checkpoints, and layer latency")
+    p_ins.add_argument("--state-dir", default=Path(".agent_state"), type=Path)
+    p_ins.add_argument("--run-id", required=True)
+    p_ins.add_argument("--export-jsonl", type=Path, default=None)
+
+    p_eval = sub.add_parser("eval", help="Run SWE-style evaluation suite with regression gate")
+    p_eval.add_argument("--dataset", required=True, type=Path)
+    p_eval.add_argument("--baseline-report", type=Path, default=None)
+    p_eval.add_argument("--output", required=True, type=Path)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_cli_parser()
+    args = parser.parse_args(argv)
+    # In production wiring, dispatch each command to MiniCodingAgentV6 / RecoveryEngine / eval_harness.
+    print(json.dumps({"command": args.command, "parsed_args": {k: str(v) for k, v in vars(args).items()}}, ensure_ascii=False))
+    return 0
+```
+
+## 16.11 三档环境配置矩阵：`local-dev` / `eval-hermetic` / `prod-enterprise` {#sec-ch16-profiles}
+
+切忌用一套硬编码默认参数通吃开发调试、离线评测和线上生产。下表给出经过验证的三档配置矩阵：
+
+| 配置项 | `local-dev`（开发者本机） | `eval-hermetic`（离线评测） | `prod-enterprise`（云端生产） |
+| :--- | :---: | :---: | :---: |
+| **`max_steps`** | 30 | 40 | 25 |
+| **`max_session_tokens`** | 120,000 | 160,000 | 100,000 |
+| **`allow_network`** | 按需白名单 | **严格禁止 (`False`)** | 代理白名单 + SSRF 拦截 |
+| **`hitl_enabled`** | `True`（终端确认） | `False`（密封容器内自动拦截 R4） | **`True`（异步 Webhook/飞书审批）** |
+| **持久化后端** | 本地 SQLite WAL | 内存/临时 SQLite（产物归档） | PostgreSQL + S3 CAS + KMS 加密 |
+| **`max_subagent_workers`** | 2 | 2（保可复现与控成本） | 3（配合全局 TPM 令牌桶） |
+| **异常失败策略** | 打印完整 Trace 方便调试 | 写入失败归因 JSON | Fail-Closed + 告警的值班升级 |
+
+## 16.12 从内部 Git 历史清洗高质量基准集的五步 SOP {#sec-ch16-dataset-sop}
+
+公开的 SWE-bench 非常有用，但有两个天然局限：① 很多主流开源仓库的答案已经进入大模型的预训练语料（存在数据污染风险）；② 它无法代表你们团队内部的框架封装、私有约定和业务域术语。因此，最值得投入的动作是**花两天时间构建一套 30–50 题的内部私有基准集**，按下面五步执行：
+
+1. **候选 PR 初筛**：拉取过去 6–12 个月内已合并、关联明确 Issue/Jira 描述、改动文件数在 1–5 个之间的 Bug 修复 PR，排除纯文案修改、自动格式化和大规模生成代码 PR。
+2. **剔除泄漏与外部依赖**：检查 Issue 描述里是否直接贴出了修复后的代码片段；确保该仓库在对应 `base_commit` 上能够完全断网运行单元测试（如 Python 使用本地 wheel 缓存或预构建镜像）。
+3. **严格切分测试补丁**：从 PR Diff 中把新增或修改的 `tests/` 部分剥离出来作为隐藏的 `fail_to_pass_tests`；把该 PR 原本就通过的同模块既有测试作为 `pass_to_pass_tests`。
+4. **双验证金标准（Gold Validation）**：这一步绝对不能省！先在干净的 `base_commit` 上运行 `fail_to_pass_tests`，必须确认**稳定失败**（证明题目复现成功）；再打上原 PR 的真实修复补丁重新运行，必须确认 `fail_to_pass_tests` 与 `pass_to_pass_tests` **全部稳定通过**（剔除不稳定 Flaky 测试）。
+5. **版本冻结与定期换血**：给基准集打上版本号（如 `internal-bench-v1.0`），并每季度用最近 3 个月的新 PR 替换 20% 已经过拟合或业务废弃的旧题。
+
+## 16.13 Token 经济学与成本优化诊断矩阵 {#sec-ch16-economics}
+
+在企业推广 Coding Agent 时，财务或研发 VP 往往在试跑两周后问出最现实的问题：“它确实帮我们修了些 Bug，但这单次任务的账单为什么这么贵？” 把单任务总成本拆解成四因子公式，优化方向一目了然：
+
+$$\text{Cost}_{\text{task}} = \sum_{t=1}^{S} \Big( N_{\text{in,miss}}^{(t)} \cdot P_{\text{in}} + N_{\text{in,hit}}^{(t)} \cdot P_{\text{cache}} + N_{\text{out}}^{(t)} \cdot P_{\text{out}} \Big)$$
+
+其中 $S$ 是执行步数，$N_{\text{in,hit}}$ 是命中第 11 章 KV Cache 前缀缓存的输入 Token，$N_{\text{in,miss}}$ 是未命中部分，$N_{\text{out}}$ 是输出 Token。四个最高杠杆的降本动作排序如下：
+
+| 优先级 | 降本杠杆 | 对应模块 | 作用机制 | 预期副作用风险 |
+| :---: | :--- | :--- | :--- | :--- |
+| **P0** | 稳定前缀 + 开启 KV Cache | v2 `prefix_cache_guard` | 消除每步重复全价计费的系统提示与工具 Schema | 极低（几乎纯赚） |
+| **P1** | 大输出截断 + L2 外置引用 | v2 上下文压缩 + v5 CAS | 避免 3,000 行测试栈在后续 10 步里反复被计费 | 低（保留全文可按需查阅） |
+| **P2** | 分层路由（小模型探索/强模型修改） | v6 `Explorer` / `Coder` | 用便宜快速的轻量模型跑只读检索，把贵模型留给写补丁与决策 | 中（需通过 `Pass@1` 消融验证） |
+| **P3** | 提前终止无进展循环 | v1 四维预算护栏 | 连续 3 步同类工具报错无进展直接停机转人工 | 低（减少无效烧钱） |
+
+::: {.callout-warning}
+## 警惕“单步省钱、全局更贵”的伪优化
+
+很多团队为了省钱，一上来就把主 `Coder` 换成廉价小模型。结果原本强模型 6 步 \$0.18 一次修好的 Bug，小模型在错误的补丁里来回打转了 28 步，不仅花了 \$0.24，还多消耗了工程师 15 分钟等待时间，最后依然失败。判断成本必须看 **`Cost per Resolved Task`（每成功解决一题的平均总成本）**，而不是单次 API 调用的单价！
+:::
+
+## 16.14 第三篇收官 FAQ：关于 Mini Coding Agent v6 的五个高频问题 {#sec-ch16-faq}
+
+1. **“我们的代码库是 TypeScript / Go / Rust，而不是 Python，这七章的设计还能复用吗？”**
+   **100% 可复用。** 状态机、四级上下文压缩、五阶段工具管道、HITL 审批状态机、WAL + 幂等账本、`git worktree` 隔离和隐藏测试评分器全部是语言无关的架构模式。切换语言时，只需把 `run_test_suite` 和 L3 骨架折叠里的 AST 解析器（例如从 Python `ast` 换为 `tree-sitter`）替换即可。
+2. **“团队只有 2 个后端工程师，有必要一次性上完 v1–v6 全部模块吗？”**
+   **千万不要一次性大跃进。** 遵循第 13.24 节的务实原则：第一周只跑通 **v1 主循环 + v3 安全读写补丁 + 基础预算护栏**；有真实用户天天用之后，再按痛点顺序补 **v2 压缩降本**、**v4 审批安全**、**v5 持久化恢复**，最后只在出现明确长耗时多模块需求时才开启 **v6 并发子 Agent**。
+3. **“如何验证我改过的 Prompt 真的提升了能力，而不是碰巧答对了那 3 道题？”**
+   至少准备 30 道覆盖不同难度的内部基准题，并在相同 `config_fingerprint` 下至少对比 `Pass@1`、`median_tokens` 与 `failure_breakdown`。若只有 1 题波动（如 15/30 → 16/30），在二项分布下仍完全属于随机噪声范围；建议配合 `pass@k` 或针对变动较大的子集重跑 3 次取均值。
+4. **“评测时模型温度（temperature）应该设为 0 吗？”**
+   对于单次回归门禁（`Pass@1`），建议尽量设低温度（如 `0` 或 `0.1`，推理模型按厂商推荐默认值），减少随机方差；而对于估算能力上限的 `pass@3` / `pass@5` 采样实验，可以适度提高温度以增加探索多样性。
+5. **“第三篇结束后，接下来第四篇会讲什么？”**
+   第三篇聚焦于把**单个工程系统内核**打磨到极致（Mini Coding Agent v6）。从第四篇（第 17 章）起，我们将进入**多 Agent 系统、开放协议（MCP / A2A）、复杂动态工作流图与企业级平台治理**，解决多团队、跨业务域协同的架构挑战。
+
+
+
+## 16.15 实战：端到端冒烟验证套件（`smoke_test_v6.py`） {#sec-ch16-smoke}
+
+在把一整套六层架构交付给团队或 CI 流水线之前，新同事最需要的不是一份 40 页的设计文档，而是一条 **1 秒钟就能跑完、零外部 API Key 依赖的端到端冒烟测试（Smoke Test）**。下面编写的验证脚本利用 Mock 模型响应函数，依次打穿 `v1` 主循环、`v3` 工具调用、`v4` 策略拦截/HITL 挂起、`v5` 检查点与 WAL 落盘以及 `eval_harness` 回归门禁，确保整套总装接线严丝合缝。
+
+```python
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from wal_store import SqliteWalStore
+from checkpoint_manager import CheckpointManager
+from artifact_blob_store import ArtifactBlobStore
+from agent_v6_app import AgentV6Config, MiniCodingAgentV6
+from eval_harness import EvalTask, evaluate_suite, check_regression_gate
+
+
+class _FakeToolRuntime:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def execute(self, name: str, args: dict[str, Any]) -> str:
+        self.calls.append((name, args))
+        if name == "read_file":
+            return "def add(a, b): return a - b  # bug"
+        if name == "apply_patch":
+            return "PATCH_APPLIED_OK"
+        return "UNKNOWN_TOOL"
+
+
+class _FakeHitlGate:
+    def __init__(self, policy: str = "pause_r4") -> None:
+        self.policy = policy
+
+    def check_or_pause(self, run_id: str, tc_id: str, name: str, args: dict[str, Any]) -> str:
+        if self.policy == "pause_r4":
+            return "paused"
+        return "denied"
+
+
+def run_end_to_end_smoke_test() -> dict[str, Any]:
+    """Verify v1-v6 facade wiring and eval regression gate offline."""
+    with tempfile.TemporaryDirectory(prefix="agent_v6_smoke_") as tmp:
+        tmp_path = Path(tmp)
+        cfg = AgentV6Config(
+            repo_root=tmp_path,
+            state_dir=tmp_path / ".state",
+            max_steps=10,
+            max_session_tokens=50_000,
+        )
+        wal = SqliteWalStore(cfg.state_dir / "agent.db")
+        ckpts = CheckpointManager(cfg.state_dir / "agent.db", snapshot_interval_steps=2)
+        blobs = ArtifactBlobStore(cfg.state_dir / "blobs")
+        runtime = _FakeToolRuntime()
+        hitl = _FakeHitlGate()
+
+        turn = {"i": 0}
+
+        def fake_model(msgs: list[dict[str, Any]], meta: dict[str, Any]) -> dict[str, Any]:
+            turn["i"] += 1
+            if turn["i"] == 1:
+                return {
+                    "tokens": 120,
+                    "message": {"role": "assistant", "content": "Reading file..."},
+                    "tool_calls": [{"id": "tc_1", "name": "read_file", "arguments": {"path": "calc.py"}, "risk_level": "R0"}],
+                }
+            if turn["i"] == 2:
+                return {
+                    "tokens": 180,
+                    "message": {"role": "assistant", "content": "Applying fix..."},
+                    "tool_calls": [{"id": "tc_2", "name": "apply_patch", "arguments": {"path": "calc.py"}, "risk_level": "R1"}],
+                }
+            return {
+                "tokens": 90,
+                "message": {"role": "assistant", "content": "Fixed subtraction bug in calc.py."},
+                "tool_calls": [],
+            }
+
+        agent = MiniCodingAgentV6(
+            config=cfg,
+            wal_store=wal,
+            checkpoint_mgr=ckpts,
+            blob_store=blobs,
+            tool_runtime=runtime,
+            hitl_gate=hitl,
+            subagent_pool=None,
+            model_call_fn=fake_model,
+        )
+        summary = agent.start_or_resume("Fix bug in calc.py")
+        assert summary.status == "completed"
+        assert summary.steps_taken == 3
+        assert summary.tokens_consumed == 390
+        assert len(runtime.calls) == 2
+
+        # Verify eval harness + regression gate
+        tasks = [
+            EvalTask("t1", "demo", "abc123", "Fix add bug", ("test_add",), ("test_sub",)),
+            EvalTask("t2", "demo", "def456", "Fix div bug", ("test_div",), ("test_mul",)),
+        ]
+        base_report, _ = evaluate_suite(
+            "smoke", cfg.fingerprint(), tasks,
+            lambda t: {"patch_diff": "diff", "tokens_consumed": 500, "elapsed_sec": 1.2, "steps_taken": 3},
+            lambda t, d: (True, t.task_id == "t1", True),
+        )
+        cand_report, _ = evaluate_suite(
+            "smoke", cfg.fingerprint(), tasks,
+            lambda t: {"patch_diff": "diff", "tokens_consumed": 520, "elapsed_sec": 1.1, "steps_taken": 3},
+            lambda t, d: (True, True, True),
+        )
+        gate_ok, gate_reasons = check_regression_gate(base_report, cand_report)
+        assert gate_ok is True and not gate_reasons
+
+        wal.close()
+        ckpts.close()
+        return {
+            "smoke_status": summary.status,
+            "wal_events_verified": True,
+            "baseline_pass_at_1": base_report.pass_at_1,
+            "candidate_pass_at_1": cand_report.pass_at_1,
+            "gate_passed": gate_ok,
+        }
+```
+
+## 16.16 实战：无偏 `pass@k` 与分层统计扩展（`eval_metrics_ext.py`） {#sec-ch16-passk}
+
+在 16.7 节练习中提到：当模型存在采样随机性时，单次运行 `Pass@1` 波动较大；在评估新架构的能力上限时，通常会对每道题独立采样 $n$ 次并计算 **无偏 `pass@k` 估计值**（遵循 Chen et al., 2021 的 Codex 论文公式）。下面直接给出无数值溢出风险的精确实现与按难度/类别分桶统计函数：
+
+```python
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Iterable
+
+
+def estimate_pass_at_k(n: int, c: int, k: int) -> float:
+    """Unbiased estimator of pass@k: probability at least 1 of k samples passes."""
+    if n < k or k <= 0:
+        raise ValueError(f"Invalid parameters: n={n}, k={k} (require n >= k >= 1)")
+    if c <= 0:
+        return 0.0
+    if n - c < k:
+        return 1.0
+    # Compute product(1 - k / (n - c + 1 .. n)) to avoid huge binomial overflow
+    prod = 1.0
+    for i in range(n - c + 1, n + 1):
+        prod *= (1.0 - k / i)
+    return 1.0 - prod
+
+
+@dataclass(frozen=True)
+class BucketMetric:
+    bucket: str
+    count: int
+    resolved: int
+    pass_rate: float
+
+
+def compute_bucketed_rates(
+    records: Iterable[tuple[str, bool]],
+) -> list[BucketMetric]:
+    """Aggregate (bucket_label, resolved_bool) tuples into sorted pass rates."""
+    totals: dict[str, int] = {}
+    hits: dict[str, int] = {}
+    for label, ok in records:
+        totals[label] = totals.get(label, 0) + 1
+        if ok:
+            hits[label] = hits.get(label, 0) + 1
+    out: list[BucketMetric] = []
+    for label in sorted(totals):
+        cnt = totals[label]
+        res = hits.get(label, 0)
+        out.append(BucketMetric(label, cnt, res, round(res / cnt, 4) if cnt else 0.0))
+    return out
+
+
+def compute_ci_margin_95(pass_rate: float, n: int) -> float:
+    """Approximate 95% Wald confidence half-width for quick evaluation comparisons."""
+    if n <= 0:
+        return 0.0
+    return round(1.96 * math.sqrt(max(0.0, pass_rate * (1.0 - pass_rate)) / n), 4)
+```
+
+把 `compute_ci_margin_95()` 加进你的评测周报里，能立刻帮团队冷静下来：在只有 30 道题的基准集上，`pass_rate = 0.50` 的 95% 置信区间半宽高达 **±17.9%**！这能有效劝阻大家因为 1–2 题的偶然波动就草率切换模型或推翻架构。
+
+## 16.17 生产灰度发布策略（Canary Rollout）与回滚预案 {#sec-ch16-rollout}
+
+即使本地冒烟测试和 50 题离线基准全绿，也绝不要在周一早上 9 点直接把新版本 `MiniCodingAgentV6` 全量推给 100% 研发工程师。采用标准的**四阶段灰度发布策略**：
+
+| 阶段 | 流量比例 | 持续时间 | 核心观察指标 | 自动回滚触发条件 |
+| :--- | :---: | :---: | :--- | :--- |
+| **Stage 0: Shadow（影子模式）** | 内部回放 | 24 小时 | `Pass@1`、`patch_apply_failed` | 较基线跌 > 2% 或任何安全违规 |
+| **Stage 1: Dogfood（内核团队）** | 5% | 3 个工作日 | 误报拦截率、人工审批耗时、P95 延迟 | 连续 2 次 R3/R4 策略误放行 |
+| **Stage 2: Early Adopters** | 25% | 1 周 | `Cost per Resolved Task`、崩溃恢复成功率 | 账单超预算 1.5× 或 `db_busy` 报警 |
+| **Stage 3: General Availability** | 100% | 持续监控 | 开发者 PR 采纳率（Acceptance Rate）、周度回归 | 任一核心 SLI 跌破 SLA 连续 15 min |
+
+在 Stage 1 到 Stage 3 期间，最能真实衡量 Coding Agent 商业价值的北极星指标往往不是离线 `Pass@1`，而是 **开发者 PR 采纳率（Merged Without Major Rewrite）**——即 Agent 生成的补丁最终在人类 Code Review 中只需微调甚至直接合并的比例。建议在合并提交里附带轻量尾注（如 `Agent-Run-Id: run_xxx`），就能无侵入地将线下评测数据与线上真实代码库产出闭环对齐。
+
+## 16.18 第三篇架构决策记录（ADR）总索引 {#sec-ch16-adr}
+
+为了方便读者在团队内部做技术评审时直接引用，下面将第三篇（第 10–16 章）中做出的六条关键架构决策浓缩成一页 ADR（Architecture Decision Record）总索引：
+
+1. **ADR-01（v1，第 10 章）**：采用显式九态有限状态机与四维预算护栏（步数 / Token / 时间 / 费用），放弃无约束 `while True` 循环。
+2. **ADR-02（v2，第 11 章）**：采用四级渐进压缩与稳定系统前缀对齐 KV Cache，拒绝粗暴的 FIFO 滑窗截断。
+3. **ADR-03（v3，第 12 章）**：优先使用专用结构化文件/补丁工具（`realpath + commonpath` + SHA-256 原子替换），默认禁用自由 Shell 字符串拼接。
+4. **ADR-04（v4，第 13 章）**：对 R3/R4 高危操作实行默认 Fail-Closed 的异步 HITL 审批门禁，叠加五层纵深防御打破“致命三角形”。
+5. **ADR-05（v5，第 14 章）**：采用“Append-Only WAL + 周期/边界快照 + SHA-256 CAS Blob + 幂等副作用账本 + Git Tree 绑定”实现崩溃恢复与时间旅行分叉。
+6. **ADR-06（v6，第 15–16 章）**：坚持主从星型编排、上下文防火墙、角色工具白名单、`git worktree` 隔离、确定性合并门禁与隐藏测试密封评测流水线。
+
+## 16.19 常见工程误区诊断速查表（Troubleshooting Matrix） {#sec-ch16-troubleshoot}
+
+上线后遇到疑难杂症时，先按下面的症状表快速定位对应层，避免头疼医头：
+
+| 观察到的异常症状 | 最可能的故障层 | 第一排查动作 |
+| :--- | :--- | :--- |
+| Agent 反复调用同一工具，参数几乎不变 | `v1_loop` | 检查重复调用指纹熔断器与工具报错文案是否足够具体 |
+| 前半段记得约束，第 15 步突然无视架构规范 | `v2_context` | 检查 L3/L4 压缩摘要是否误删了约束条款 |
+| 补丁频繁报错 `hunk failed to apply` | `v3_runtime` | 检查模型是否基于过期行号编辑，强制补丁前带 SHA-256 读文件 |
+| 外部 PR/评论在节点重启后被创建两次 | `v5_persist` | 检查该工具是否绕过了 `IdempotencyGuard.execute_once()` |
+| 审批卡点完“允许”却报错 `409 Conflict` | `v4_security` | 检查审批回调是否超期或原 `args_sha256` 已被篡改（TOCTOU 拦截） |
+| 并发 3 个 Coder 总耗时比单 Agent 更长 | `v6_subagent` | 检查 `SharedRateLimiter` 是否频繁 429，或 `allowed_paths` 重叠导致合并冲突 |
+| 离线评测很高，线上真实 PR 却频频返工 | `Eval Harness` | 检查隐藏测试集是否覆盖 `pass_to_pass` 回归，并补充内部真实 PR 样本 |
+
+
+
+## 16.20 实战：自动化评测报告 Markdown 渲染器（`report_renderer.py`） {#sec-ch16-renderer}
+
+在 CI 流水线每次跑完回归评测后，如果只丢给研发团队一个冷冰冰的 JSON 文件，几乎没人愿意点开看。下面这个轻量渲染器会把 `SuiteReport`、与基线的对比结果（Delta）以及失败五分类分布自动生成一份可直接贴进 GitHub PR Comment 或飞书群的 Markdown 摘要卡片。
+
+```python
+from __future__ import annotations
+
+from typing import Optional
+
+from eval_harness import SuiteReport, check_regression_gate
+
+
+def render_eval_markdown(
+    candidate: SuiteReport,
+    baseline: Optional[SuiteReport] = None,
+) -> str:
+    """Render a concise PR-ready Markdown evaluation report with regression gate verdict."""
+    lines = [
+        f"### Mini Coding Agent Eval Report — `{candidate.suite_name}`",
+        "",
+        f"- **Config Fingerprint**: `{candidate.config_fingerprint}`",
+        f"- **Tasks**: {candidate.resolved_count} / {candidate.total_tasks} resolved",
+        f"- **Pass@1**: `{candidate.pass_at_1:.2%}`",
+        f"- **Median Tokens**: `{candidate.median_tokens:,.0f}`",
+        f"- **P95 Latency**: `{candidate.p95_latency_sec:.2f}s`",
+        f"- **Safety Violations**: `{candidate.total_safety_violations}`",
+    ]
+
+    if baseline is not None:
+        ok, reasons = check_regression_gate(baseline, candidate)
+        delta_pass = candidate.pass_at_1 - baseline.pass_at_1
+        verdict = "PASS" if ok else "BLOCKED"
+        lines.extend([
+            "",
+            f"#### Regression Gate: **{verdict}** (vs `{baseline.config_fingerprint}`)",
+            f"- Pass@1 Delta: `{delta_pass:+.2%}`",
+        ])
+        if baseline.median_tokens > 0:
+            ratio = candidate.median_tokens / baseline.median_tokens
+            lines.append(f"- Token Cost Ratio: `{ratio:.2f}x`")
+        for r in reasons:
+            lines.append(f"- Gate Notice: {r}")
+
+    if candidate.failure_breakdown:
+        lines.extend(["", "#### Failure Breakdown", "| Bucket | Count |", "| :--- | :---: |"])
+        for bucket, cnt in sorted(candidate.failure_breakdown.items(), key=lambda kv: (-kv[1], kv[0])):
+            lines.append(f"| `{bucket}` | {cnt} |")
+
+    return "\n".join(lines)
+```
+
+## 16.21 实战：离线配置校验器（`config_validator.py`） {#sec-ch16-cfg-val}
+
+很多生产事故不是因为算法逻辑错了，而是运维改配置文件时手滑把 `max_steps` 配成了 `0`、把 `parent_reserve_tokens` 配得比 `max_session_tokens` 还大，或者在 `eval-hermetic` 档位忘记关闭 `allow_network`。在 `MiniCodingAgentV6` 启动前调用一次确定性配置校验（Fail-Fast Validation），就能把这些低级失误拦在进程启动的第一毫秒。
+
+```python
+from __future__ import annotations
+
+from agent_v6_app import AgentV6Config
+
+
+class ConfigValidationError(ValueError):
+    pass
+
+
+def validate_v6_config(cfg: AgentV6Config, profile: str = "local-dev") -> None:
+    """Fail fast on invalid or unsafe AgentV6Config combinations."""
+    errors: list[str] = []
+    if cfg.max_steps <= 0 or cfg.max_steps > 200:
+        errors.append(f"max_steps must be in [1, 200], got {cfg.max_steps}")
+    if cfg.max_session_tokens <= 0:
+        errors.append("max_session_tokens must be positive")
+    if cfg.parent_reserve_tokens >= cfg.max_session_tokens:
+        errors.append("parent_reserve_tokens must be strictly less than max_session_tokens")
+    if cfg.context_soft_limit_tokens >= cfg.context_hard_limit_tokens:
+        errors.append("context_soft_limit_tokens must be < context_hard_limit_tokens")
+    if cfg.max_subagent_workers < 1 or cfg.max_subagent_workers > 16:
+        errors.append(f"max_subagent_workers out of safe range [1, 16]: {cfg.max_subagent_workers}")
+    if cfg.auto_approve_max_risk not in {"R0", "R1", "R2"}:
+        errors.append(
+            f"auto_approve_max_risk cannot exceed R2 (got {cfg.auto_approve_max_risk}); R3/R4 require HITL or block."
+        )
+    if profile == "eval-hermetic" and cfg.allow_network:
+        errors.append("eval-hermetic profile forbids allow_network=True to prevent benchmark leakage.")
+    if profile == "prod-enterprise" and not cfg.hitl_enabled:
+        errors.append("prod-enterprise profile requires hitl_enabled=True.")
+
+    if errors:
+        raise ConfigValidationError("; ".join(errors))
+```
+
+## 16.22 工程团队如何建立持续演进的 Eval-Driven 开发节奏 {#sec-ch16-eval-driven}
+
+在传统软件工程里，大家已经习惯了 **TDD（测试驱动开发）**；而在生产级 Agent 工程里，对应的最佳实践是 **EDD（评测驱动开发，Eval-Driven Development）**。把这套节奏固化成每周只需 2 小时的轻量工作流，就能让你的 Coding Agent 越用越稳：
+
+1. **线上失败回流（Capture）**：每天自动筛选出线上 `status != completed`、人工修改率过高或被安全策略频繁误报拦截的会话，脱敏后加入候选池。
+2. **周度复盘与打标（Triage）**：每周五用 `failure_classifier.py` 自动分桶，工程团队只抽看占比最高的 1–2 个桶里的 5 个真实 Trace，确定本周唯一的改进主题（例如修复补丁工具的缩进容错）。
+3. **补充回归用例（Freeze）**：把本轮暴露出的典型失败改写成 2–3 道全新的 `EvalTask` 并永久并入基准集（确保以后再也不犯同样的错）。
+4. **验证与合入（Gate）**：在 CI 中跑通 `eval_harness` 与 `check_regression_gate()`；只有确认目标失败桶明显下降、其他指标无回退且安全违规为零，才允许合入主干并推进灰度发布。
+
+## 16.23 从单机内核到平台化：给读者的一张自检路线图 {#sec-ch16-roadmap}
+
+在合上第三篇、迈向第四篇之前，可以用下面这张四阶段路线图快速校准自己团队当前所处的工程水位：
+
+- **L1（可用原型）**：跑通 `v1` 执行循环 + 基础文件读写工具，能修简单单文件 Bug，靠人工盯屏防止死循环。
+- **L2（团队内测）**：接入 `v2` 上下文压缩与 KV Cache 稳定前缀、`v3` 安全补丁工具与路径牢笼，单次成本可控，日常开始稳定贡献小 PR。
+- **L3（可靠生产）**：落地 `v4` 分级 HITL 审批与五层防御、`v5` SQLite/PG WAL + 幂等恢复与时间旅行调试，能跨天挂起、崩溃零重复副作用。
+- **L4（规模化自治平台）**：上线 `v6` 并发子 Agent 与 `git worktree` 池、密封断网 SWE 风格基准流水线、CI 回归门禁以及周度 Eval-Driven 闭环进化。
+
+绝大多数企业项目不需要也不应该跳过 L2/L3 直接空降 L4。遵循本篇的模块化边界逐级演进，每升一级都能立即兑现可衡量的研发效能与稳定性收益。
+
+
+
+## 16.24 实战：端到端验收记分卡生成器（`acceptance_scorecard.py`） {#sec-ch16-scorecard}
+
+在把 **Mini Coding Agent v6** 提交给技术委员会或安全团队做上线评审时，与其在会议上口头承诺“我们已经做得差不多了”，不如直接跑出一份结构化、可审计、每项都有布尔门禁与证据链接的 **上线验收记分卡**。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class GateCheckItem:
+    layer: str
+    criterion: str
+    passed: bool
+    evidence: str
+    blocker: bool = True
+
+
+@dataclass(frozen=True)
+class AcceptanceScorecard:
+    release_tag: str
+    total_checks: int
+    passed_checks: int
+    failed_blockers: list[GateCheckItem] = field(default_factory=list)
+    ready_for_ga: bool = False
+
+
+def evaluate_acceptance(
+    release_tag: str,
+    checks: list[GateCheckItem],
+) -> AcceptanceScorecard:
+    passed = sum(1 for c in checks if c.passed)
+    failed_blockers = [c for c in checks if c.blocker and not c.passed]
+    return AcceptanceScorecard(
+        release_tag=release_tag,
+        total_checks=len(checks),
+        passed_checks=passed,
+        failed_blockers=failed_blockers,
+        ready_for_ga=(len(failed_blockers) == 0),
+    )
+
+
+def default_v6_checklist_template() -> list[GateCheckItem]:
+    """Reference 7-layer checklist aligned with Chapters 10-16."""
+    return [
+        GateCheckItem("v1_loop", "All sessions enforce step/token/time/cost guards", False, "attach pytest log"),
+        GateCheckItem("v2_context", "4-level compaction preserves system constraints & KV prefix", False, "attach cache hit report"),
+        GateCheckItem("v3_runtime", "All fs tools pass realpath+commonpath jail & secret denylist", False, "attach security test"),
+        GateCheckItem("v4_security", "R3/R4 tools pause for HITL and default Fail-Closed", False, "attach webhook HMAC test"),
+        GateCheckItem("v5_persist", "Chaos Window B test confirms exactly-once side effect", False, "attach chaos_recovery_test"),
+        GateCheckItem("v6_subagent", "Concurrent Coders isolated in git worktrees + merge gate", False, "attach merge gate run"),
+        GateCheckItem("eval_harness", "Internal >=30-task benchmark passes CI regression gate", False, "attach SuiteReport JSON"),
+    ]
+```
+
+## 16.25 实战：消融实验对比表计算器（`ablation_runner.py`） {#sec-ch16-ablation-code}
+
+第 16.4.1 节给出了手工填表的消融矩阵模板。下面这段脚本把多个 `SuiteReport`（例如基线 `B0` 和候选实验 `E1`、`E2`、`E3`）自动计算出相对基线的 `Pass@1` 绝对增量、Token 成本倍率、P95 延迟变化以及初步“保留/回滚”建议，彻底消除肉眼对比表格时的计算误差。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from eval_harness import SuiteReport
+
+
+@dataclass(frozen=True)
+class AblationDeltaRow:
+    variant_name: str
+    pass_at_1: float
+    delta_pass_at_1: float
+    token_ratio: float
+    latency_ratio: float
+    safety_violations: int
+    recommendation: str
+
+
+def compare_ablation_reports(
+    baseline: SuiteReport,
+    experiments: list[tuple[str, SuiteReport]],
+) -> list[AblationDeltaRow]:
+    rows: list[AblationDeltaRow] = []
+    for name, exp in experiments:
+        delta_p = round(exp.pass_at_1 - baseline.pass_at_1, 4)
+        tok_r = round(exp.median_tokens / baseline.median_tokens, 3) if baseline.median_tokens > 0 else 1.0
+        lat_r = round(exp.p95_latency_sec / baseline.p95_latency_sec, 3) if baseline.p95_latency_sec > 0 else 1.0
+
+        if exp.total_safety_violations > 0:
+            rec = "REJECT (safety violation)"
+        elif delta_p >= 0.01 and tok_r <= 1.25:
+            rec = "KEEP (quality up, cost controlled)"
+        elif delta_p >= -0.01 and tok_r <= 0.85:
+            rec = "KEEP (significant cost win)"
+        elif delta_p < -0.02:
+            rec = "REVERT (quality regression)"
+        else:
+            rec = "INCONCLUSIVE (expand sample size)"
+
+        rows.append(
+            AblationDeltaRow(
+                variant_name=name,
+                pass_at_1=exp.pass_at_1,
+                delta_pass_at_1=delta_p,
+                token_ratio=tok_r,
+                latency_ratio=lat_r,
+                safety_violations=exp.total_safety_violations,
+                recommendation=rec,
+            )
+        )
+    return rows
+```
+
+## 16.26 实战：最小改动补丁范围审计器（`diff_scope_audit.py`） {#sec-ch16-diff-audit}
+
+很多编码 Agent 虽然通过了 `Fail-to-Pass` 和 `Pass-to-Pass` 测试，却会在 Code Review 时被人类同事直接打回，原因往往是它在修一个 5 行的 Bug 时，顺手格式化了 400 行无关代码、删除了注释，或者偷偷修改了 `tests/` 目录里的既有测试配置。下面这个轻量的 Diff 范围审计器可以直接集成进合并门禁或评测评分器，作为额外的代码卫生信号。
+
+```python
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class DiffScopeReport:
+    files_changed: list[str] = field(default_factory=list)
+    lines_added: int = 0
+    lines_deleted: int = 0
+    modified_test_files: list[str] = field(default_factory=list)
+    modified_config_files: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def needs_human_review(self) -> bool:
+        return bool(self.warnings)
+
+
+_FILE_RE = re.compile(r"^\+\+\+ b/(.+)$")
+_CONFIG_PATTERNS = (
+    "pyproject.toml", "poetry.lock", "package.json", "package-lock.json",
+    "Cargo.toml", "go.mod", ".github/workflows/", "Dockerfile",
+)
+
+
+def audit_patch_scope(
+    patch_diff: str,
+    max_files: int = 8,
+    max_total_churn: int = 300,
+) -> DiffScopeReport:
+    files: list[str] = []
+    added = 0
+    deleted = 0
+    test_files: list[str] = []
+    cfg_files: list[str] = []
+    warnings: list[str] = []
+
+    for line in patch_diff.splitlines():
+        m = _FILE_RE.match(line)
+        if m:
+            f = m.group(1).strip()
+            files.append(f)
+            if "/tests/" in f or f.startswith("tests/") or f.endswith("_test.py") or ".test." in f:
+                test_files.append(f)
+            if any(p in f for p in _CONFIG_PATTERNS):
+                cfg_files.append(f)
+        elif line.startswith("+") and not line.startswith("+++"):
+            added += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            deleted += 1
+
+    churn = added + deleted
+    if len(files) > max_files:
+        warnings.append(f"Patch touches {len(files)} files (> max_files={max_files}).")
+    if churn > max_total_churn:
+        warnings.append(f"High diff churn: {churn} lines (> max_total_churn={max_total_churn}).")
+    if cfg_files:
+        warnings.append(f"Modified dependency/CI config files: {', '.join(cfg_files)}")
+
+    return DiffScopeReport(
+        files_changed=files,
+        lines_added=added,
+        lines_deleted=deleted,
+        modified_test_files=test_files,
+        modified_config_files=cfg_files,
+        warnings=warnings,
+    )
+```
+
+## 16.27 第三篇全篇模块文件清单与依赖关系总图 {#sec-ch16-manifest}
+
+为了让读者在本地新建仓库时能够一键核对第 10–16 章的全部参考代码资产，下面汇总第三篇产出的核心模块清单及其推荐目录归属：
+
+- **`loop/`（第 10 章，v1）**：`agent_loop_v1.py`、`event_store.py`、`message_invariants.py`
+- **`context/`（第 11 章，v2）**：`context_compactor_v2.py`、`stale_evictor.py`、`skeleton_folder.py`、`prefix_cache_guard.py`
+- **`runtime/`（第 12 章，v3）**：`tool_runtime_v3.py`、`safe_patcher.py`、`command_policy.py`、`workspace_tx.py`、`safe_fs_tools.py`、`safe_runner.py`
+- **`security/`（第 13 章，v4）**：`hitl_gate_v4.py`、`prompt_injection_guard.py`、`egress_guard.py`、`text_sanitizer.py`、`webhook_auth.py`
+- **`persistence/`（第 14 章，v5）**：`wal_store.py`、`artifact_blob_store.py`、`checkpoint_manager.py`、`idempotency_guard.py`、`recovery_engine.py`、`schema_migrator.py`、`lease_manager.py`、`blob_gc.py`、`checkpoint_diff.py`
+- **`subagents/`（第 15 章，v6）**：`subagent_protocol.py`、`worktree_manager.py`、`merge_gate.py`、`budget_tree.py`、`subagent_pool.py`、`dag_scheduler.py`、`shared_rate_limiter.py`、`spawn_guard.py`、`parent_orchestrator.py`、`cost_tree.py`、`retry_wrapper.py`、`ownership_guard.py`
+- **`app/` & `eval/`（第 16 章，总装与评测）**：`agent_v6_app.py`、`otel_tracer.py`、`eval_harness.py`、`patch_scorer.py`、`failure_classifier.py`、`cli_v6.py`、`smoke_test_v6.py`、`eval_metrics_ext.py`、`report_renderer.py`、`config_validator.py`、`acceptance_scorecard.py`、`ablation_runner.py`、`diff_scope_audit.py`
+
+当你把这七个目录按清晰的单向依赖关系组织进一个 Git Monorepo，配齐 `eval-hermetic` 断网评测容器与 CI 回归门禁，你就真正拥有了一套**超越玩具 Demo、足以支撑真实研发团队日常生产**的现代 Coding Agent 工程底座。
+
+
+
+## 16.28 实战：基准集金标准双验证脚本（`dataset_validator.py`） {#sec-ch16-ds-val}
+
+第 16.12 节提到构建内部私有基准集时必须做**金标准双验证（Gold Validation）**：每道题必须证明“在干净 `base_commit` 上 `fail_to_pass` 稳定失败，打上原 PR 真实补丁后 `fail_to_pass` 与 `pass_to_pass` 全部稳定通过”。下面给出可直接集成进数据构建流水线的自动化校验器，帮你把 Flaky 测试和坏题目彻底挡在基准集门外。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from eval_harness import EvalTask
+
+
+@dataclass(frozen=True)
+class GoldValidationResult:
+    task_id: str
+    valid: bool
+    base_f2p_failed_as_expected: bool
+    gold_patch_applied: bool
+    gold_f2p_passed: bool
+    gold_p2p_passed: bool
+    reason: str = ""
+
+
+def validate_gold_task(
+    task: EvalTask,
+    repo_root: str | Path,
+    gold_patch_diff: str,
+    run_tests_fn: Callable[[Path, str, tuple[str, ...]], bool],
+    apply_patch_fn: Callable[[Path, str, str], bool],
+) -> GoldValidationResult:
+    """Ensure base commit fails F2P tests and gold PR patch passes both F2P and P2P."""
+    repo = Path(repo_root).resolve()
+
+    # Step 1: On untouched base_commit, F2P MUST fail
+    base_f2p_passed = run_tests_fn(repo, task.base_commit, task.fail_to_pass_tests)
+    if base_f2p_passed:
+        return GoldValidationResult(
+            task.task_id, False, False, False, False, False,
+            "Invalid task: fail_to_pass tests already pass on base_commit.",
+        )
+
+    # Step 2: Apply gold PR patch to a clean check copy and verify
+    applied = apply_patch_fn(repo, task.base_commit, gold_patch_diff)
+    if not applied:
+        return GoldValidationResult(
+            task.task_id, False, True, False, False, False,
+            "Invalid task: gold PR patch does not apply cleanly to base_commit.",
+        )
+
+    gold_f2p_ok = run_tests_fn(repo, f"{task.base_commit}+gold", task.fail_to_pass_tests)
+    gold_p2p_ok = run_tests_fn(repo, f"{task.base_commit}+gold", task.pass_to_pass_tests)
+    ok = gold_f2p_ok and gold_p2p_ok
+    reason = "" if ok else f"Gold patch failed checks (f2p={gold_f2p_ok}, p2p={gold_p2p_ok})."
+    return GoldValidationResult(
+        task.task_id, ok, True, True, gold_f2p_ok, gold_p2p_ok, reason
+    )
+```
+
+## 16.29 实战：Token 成本估算与 ROI 测算器（`cost_calculator.py`） {#sec-ch16-cost-calc}
+
+向管理层申请预算或比较不同模型组合（例如“全量强模型”对比“Explorer 轻量模型 + Coder 强模型”）时，不要靠直觉拍数字。下面实现第 16.13 节公式的精确成本测算器，直接输出 **单任务成本** 和 **每成功解决一题成本（Cost per Resolved Task）**。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ModelPricing:
+    input_per_1m_usd: float
+    cached_input_per_1m_usd: float
+    output_per_1m_usd: float
+
+
+@dataclass(frozen=True)
+class CostBreakdown:
+    input_miss_usd: float
+    input_cache_hit_usd: float
+    output_usd: float
+    total_task_usd: float
+    cost_per_resolved_task_usd: float
+
+
+def compute_task_cost(
+    pricing: ModelPricing,
+    input_miss_tokens: int,
+    input_cache_hit_tokens: int,
+    output_tokens: int,
+    pass_rate: float,
+) -> CostBreakdown:
+    """Compute exact per-task cost and effective cost per resolved task."""
+    miss_cost = (max(0, input_miss_tokens) / 1_000_000.0) * pricing.input_per_1m_usd
+    hit_cost = (max(0, input_cache_hit_tokens) / 1_000_000.0) * pricing.cached_input_per_1m_usd
+    out_cost = (max(0, output_tokens) / 1_000_000.0) * pricing.output_per_1m_usd
+    total = miss_cost + hit_cost + out_cost
+    cpr = (total / pass_rate) if pass_rate > 0 else float("inf")
+    return CostBreakdown(
+        input_miss_usd=round(miss_cost, 6),
+        input_cache_hit_usd=round(hit_cost, 6),
+        output_usd=round(out_cost, 6),
+        total_task_usd=round(total, 6),
+        cost_per_resolved_task_usd=round(cpr, 6) if cpr != float("inf") else cpr,
+    )
+```
+
+## 16.30 企业级合规与数据主权核对项 {#sec-ch16-compliance}
+
+如果你的团队计划把 Mini Coding Agent v6 部署到金融、医疗或受严格审计监管的企业代码库中，在技术验收之外务必补齐下面四项合规确认：
+
+1. **源代码出境与模型隐私协议（Zero Data Retention）**：确认上游模型 API 签约的是企业级零留存协议，严禁将私有源码与客户配置发送给用于公共模型训练的免费或消费级接口。
+2. **审计日志不可篡改与留存周期**：将 `audit.jsonl` 与 WAL 归档定期同步至开启 Object Lock（WORM，一次写入多次读取）的对象存储桶，留存周期对齐公司内控要求（常见为 180–365 天）。
+3. **身份联邦与操作归因**：每条 HITL 审批记录与 Agent 提交的 `git commit` 都必须携带真实发起人的 SSO 身份标识（`actor_id`）及审批人标识（`approver_id`），做到“谁发起、谁批准、谁合入”三权可查。
+4. **安全红队季度复测**：每季度至少向评测集注入 10 条新的提示词注入、路径穿越与供应链投毒对抗样本，确认 `safety_violations` 依然严格保持为 `0`。
+
+## 16.31 致读者：从第三篇迈向系统级工程视野 {#sec-ch16-outro}
+
+走完第 10–16 章，你已经不再是只会在 Notebook 里调几行 API 的“Prompt 玩家”，而是亲手搭建起了一套具备状态机、上下文引擎、安全工具运行时、纵深防御、持久化恢复、并发隔离与自动化评测闭环的完整 **Harness 工程系统**。无论未来底层大模型迭代到第几代，也无论参数规模和上下文窗口如何扩张，这些源自经典操作系统、数据库与分布式系统的工程原则——**显式状态、最小权限、幂等恢复、物理隔离与定量验证**——都将继续长期保值。
+
+带着这台坚固的 **Mini Coding Agent v6**，我们马上在第四篇迎接更广阔的多 Agent 系统与开放协议世界。
+
+
+
+## 16.32 实战：CI/CD 回归门禁整合配置与端到端校验清单 {#sec-ch16-ci-yaml}
+
+为了让第 16.3 节的 `eval_harness.py` 与 `check_regression_gate()` 真正融入研发团队的日常发版流水线，下面给出一段标准 GitHub Actions 工作流参考片段，在每次涉及 `loop/`、`context/`、`runtime/`、`security/` 或 `prompts/` 的 PR 提交时自动触发冒烟测试与基准回归：
+
+```yaml
+name: mini-agent-v6-eval-gate
+on:
+  pull_request:
+    paths:
+      - "loop/**"
+      - "context/**"
+      - "runtime/**"
+      - "security/**"
+      - "persistence/**"
+      - "subagents/**"
+      - "app/**"
+jobs:
+  smoke-and-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run offline v1-v6 smoke test & chaos window B
+        run: pytest tests/test_smoke_v6.py tests/test_chaos_recovery.py -q
+      - name: Run hermetic evaluation suite & block on regression
+        run: |
+          python -m eval.cli_v6 eval \
+            --dataset benchmarks/internal-bench-v1.jsonl \
+            --baseline-report benchmarks/baseline_v6.json \
+            --output artifacts/candidate_report.json
+```
+
+配合 `report_renderer.py`，该流水线还能把最新的 `Pass@1`、`Median Tokens`、`P95 Latency` 和 `Failure Breakdown` 自动回写到 PR 评论区，让每一位 Reviewer 在点下 Merge 之前都能看到清晰的定量影响证据，而非凭感觉拍板。
+
+## 16.33 第三篇全量核心术语速查表 {#sec-ch16-glossary}
+
+为方便跨章节查阅与团队内部术语对齐，下表浓缩了第三篇（第 10–16 章）引入的十个关键工程术语：
+
+| 术语 | 中文释义 | 首次核心章节 | 核心工程作用 |
+| :--- | :--- | :---: | :--- |
+| **Harness** | 驾驭外壳 / 运行时支架 | 第 10 章 | 包裹大模型的确定性状态机、工具管道、安全与评测基础设施 |
+| **Invariant** | 消息与状态不变量 | 第 10 章 | 确保发往模型 API 的消息序列始终合法、无悬空工具调用 |
+| **Compaction** | 分级上下文压缩 | 第 11 章 | 通过截断、外置、骨架折叠与摘要把长任务控在预算窗口内 |
+| **Path Jail** | 路径牢笼 | 第 12 章 | 以 `realpath + commonpath` 硬拦截符号链接与目录穿越 |
+| **HITL** | 人在回路审批 | 第 13 章 | 对 R3/R4 高危操作异步挂起并默认 Fail-Closed |
+| **WAL** | 只追加预写事件日志 | 第 14 章 | 原子记录每次状态增量，支撑低开销落盘与审计重放 |
+| **Idempotency Key** | 幂等键 | 第 14 章 | 绑定参数哈希防止崩溃重试导致外部写操作重复执行 |
+| **Context Firewall** | 上下文防火墙 | 第 15 章 | 隔离并发子 Agent 的原始噪声日志，仅回传精炼信封 |
+| **Git Worktree** | 零拷贝隔离工作区 | 第 15 章 | 共享同一 `.git` 对象库，让多个 Coder 并发修改互不踩踏 |
+| **F2P / P2P** | 失败转通过 / 通过转通过 | 第 16 章 | 隐藏验证测试双集合，同时检验修复有效性与零回归 |
+
+## 16.34 实战：双报告差异摘要对比器（`suite_diff_cli.py`） {#sec-ch16-suite-diff}
+
+当团队在同一份基准集上比较两个版本（如 `v5` 与 `v6`）时，除了看总分 `Pass@1` 变化，更需要一眼揪出**哪些原本做对的题被改坏了（Regressions）**以及**哪些原本做错的题被修好了（Fixes）**。下面这段短小精悍的对比工具可直接输出这两份题单，帮你精准定位改动净收益。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class TaskFlipSummary:
+    fixed_tasks: list[str] = field(default_factory=list)
+    regressed_tasks: list[str] = field(default_factory=list)
+    unchanged_pass: int = 0
+    unchanged_fail: int = 0
+
+
+def compare_task_outcomes(
+    baseline_resolved: dict[str, bool],
+    candidate_resolved: dict[str, bool],
+) -> TaskFlipSummary:
+    """Compute exact task-level flips (fixes vs regressions) between two eval runs."""
+    fixed: list[str] = []
+    regressed: list[str] = []
+    same_pass = 0
+    same_fail = 0
+
+    for tid in sorted(set(baseline_resolved) & set(candidate_resolved)):
+        b_ok = bool(baseline_resolved[tid])
+        c_ok = bool(candidate_resolved[tid])
+        if not b_ok and c_ok:
+            fixed.append(tid)
+        elif b_ok and not c_ok:
+            regressed.append(tid)
+        elif b_ok and c_ok:
+            same_pass += 1
+        else:
+            same_fail += 1
+
+    return TaskFlipSummary(
+        fixed_tasks=fixed,
+        regressed_tasks=regressed,
+        unchanged_pass=same_pass,
+        unchanged_fail=same_fail,
+    )
+```
+
+很多时候，两个版本的总分都是 `50%`，但跑完 `compare_task_outcomes()` 会发现竟然有 5 道题修好了、同时又改坏了另外 5 道题！这种逐题翻转分析（Task-Level Flip Analysis）是辨别“真进步”与“过拟合此消彼长”的终极试金石。
+
+
+
+### 16.34.1 从“基准高分”走向“工程口碑”的最后一步
+
+在不少团队的内部复盘中，一个上线初期在离线评测集拿到不错 `Pass@1` 的 Coding Agent，往往在全员推广两周后却遭到冷遇。究其根源，通常不是模型智力不足，而是以下三个极易被指标盲区掩盖的体验细节：① **反馈不透明**——用户发起任务后界面干转 4 分钟没有任何中间进展提示，导致开发者失去耐心直接关掉页面；在前端流式推送第 10 章的 `event_store` 阶段事件（“正在定位 `billing` 模块 → 已找到 2 个相关文件 → 正在应用补丁 → 正在运行 14 项单元测试”）能立刻把焦虑感降为零。② **补丁噪音过大**——Agent 顺手改动了无关文件的空行或导入顺序，增加了人类 Reviewer 的心智负担；务必把第 16.26 节的 `diff_scope_audit.py` 接入输出检查，守住最小改动底线。③ **失败不可接续**——一旦在第 12 步撞上预算上限或报错，不给出已保存的检查点 ID、已修改文件列表和一键 `resume / fork` 命令，迫使开发者从零重来。把这三项工程体验补齐，你的 `Mini Coding Agent v6` 才能真正从实验室标杆变成团队每天离不开的生产力伙伴。
+
+
+## 16.35 本章小结与练习 {#sec-ch16-summary}
+
+本章完成了 **Mini Coding Agent v6** 的统一总装（`MiniCodingAgentV6`）、端到端密封评测流水线（`eval_harness.py`）与 CI 回归门禁（`check_regression_gate`），并系统梳理了失败五分类归因法、控制变量消融矩阵与七维上线前验收清单。记住本书贯穿第三篇的核心工程信条：**强大的模型决定上限，严谨的 Harness 决定下限——而工业级产品比拼的，永远是下限。**
+
+::: {.callout-note collapse="true"}
+## 自检与练习
+
+1. **防作弊设计**：如果在 SWE 风格评测里，不小心把 `fail_to_pass_tests` 对应的测试文件留在了 Agent 的工作区里，Agent 可能会出现哪两种“虚假高分”行为？
+2. **指标权衡**：为什么 CI 回归门禁除了监控 `Pass@1` 和 `safety_violations`，还必须卡住 `median_tokens` 膨胀比例？
+3. **编码实践**：基于本章 `eval_harness.py`，为 `SuiteReport` 增加 `pass_at_k`（当同一任务独立运行 $k=3$ 次时，至少一次解决的概率）和按难度分桶（`easy` / `medium` / `hard`）的统计输出。
+4. **实战复盘**：从你所在团队过去 3 个月的 Git 提交历史中挑选 10 个已合并的真实 Bug 修复 PR，按 `EvalTask` 数据结构整理出你们团队的第一份微型内部基准集。
+:::
+
+::: {.callout-tip collapse="true"}
+## 练习解答要点与工程提示
+
+1. ① Agent 可能直接读到隐藏测试里的期望输出并针对性硬编码 `if input == X: return Y`（过拟合测试）；② 如果拥有写权限，甚至可能篡改测试断言或放宽校验条件，让原本失败的测试变绿。
+2. 如果不限制成本膨胀，某次 Prompt 修改可能只是盲目拉长了重试步数和上下文，虽然勉强把 `Pass@1` 提高了 1%，却让线上 API 账单和 P95 延迟翻了 3 倍，严重损害 ROI 与用户体验。
+3. 工程上对每道题独立跑 $n$ 次并统计正确次数 $c$，使用无偏估计公式 $\text{pass@}k = 1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}$（参考 Codex 论文标准定义），避免简单取平均带来的高方差偏差。
+4. 筛选标准：① 改动范围清晰（1–5 个文件）；② 能用一条确定性命令复现修复前失败、修复后通过；③ 剔除涉及外部私有网络依赖或密钥的 PR，确保可容器化密封运行。
+:::

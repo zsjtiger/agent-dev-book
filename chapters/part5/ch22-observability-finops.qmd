@@ -1,0 +1,1780 @@
+# 可观测性、服务化与 FinOps 成本治理 {#sec-ch22}
+
+::: {.callout-tip title="本章学习目标"}
+读完本章后，你将能够：
+
+1. 围绕 OpenTelemetry 构建覆盖 Span 追踪、Token 指标与不可篡改审计日志的三位一体可观测性管道（@fig-observability-pipeline）。
+2. 为多步 Agent 定义可告警的黄金 SLO 指标（TTFT、端到端 P95、单任务成本、死循环率与任务解决率）。
+3. 落地分层 FinOps 成本优化漏斗：精确/语义缓存、前缀缓存与上下文压缩、复杂度自适应模型路由以及租户级单位经济学账本（@fig-finops-funnel）。
+4. 设计生产级 Agent 服务化与金丝雀灰度发布拓扑（@fig-canary-serving），实现自动化回滚与平滑滚动排水。
+:::
+
+## 22.1 为什么传统 APM 监控看不懂 Agent 故障 {#sec-ch22-why}
+
+在传统微服务体系里，只要盯紧 HTTP `5xx` 错误率、CPU 利用率和接口 P99 延迟，就能捕获八成以上的线上故障。但把同一套看板直接搬到 Agent 系统上，你会经常面对一种诡异的“全绿灯盲区”：
+
+- 仪表盘上 HTTP `200 OK` 率是 99.8%，CPU 使用率只有 12%，看起来健康极了。
+- 实际业务侧却投诉不断：某个 Agent 在循环里连续调用了 14 次无效检索、耗光了 90,000 Token、等了 42 秒最后礼貌地回答了一句“抱歉，我没找到相关信息”。
+
+![Agent 全链路可观测性管道：Span 追踪、时序指标与审计日志](../../figures/ch22/fig-22-01-observability-pipeline.jpg){#fig-observability-pipeline width="100%"}
+
+这是因为 Agent 的核心故障往往是**语义退化、循环震荡、预算透支与隐式超时**，而不是进程崩溃。如 @fig-observability-pipeline 所示，生产级 Agent 必须通过统一的 OpenTelemetry Collector 采集三类结构化信号，并在出口完成 PII 脱敏与采样：
+
+1. **分布式追踪（Distributed Traces）**：以 `agent.run` 为根 Span，逐层展开 `llm.call`、`tool.exec`、`rag.retrieve` 与 `hitl.wait` 子 Span，直观暴露耗时瀑布图和执行步数。
+2. **时序指标（Time-Series Metrics）**：低基数聚合指标，用于实时大盘与 SLO 告警（TTFT、Token 速率、错误分类、缓存命中率、单任务成本）。
+3. **不可篡改事件日志（Immutable Event Logs）**：用于事故复盘、评测样本回流与安全取证的脱敏输入/输出摘要与回放索引。
+
+## 22.2 Agent 生产黄金 SLO 指标体系 {#sec-ch22-slo}
+
+监控指标贵精不贵多。建议每个上线的 Agent 服务首先固化以下六项核心红线指标：
+
+| 指标维度 | 指标名称 | 定义 | 参考健康阈值 | 触发动作 |
+| :--- | :--- | :--- | :--- | :--- |
+| 体验延迟 | `ttft_p95_ms` | 首 Token 到达时间 P95 | `< 2,000 ms`（交互式） | 排查上游限流与前缀缓存命中率 |
+| 交付延迟 | `task_e2e_p95_sec` | 单任务端到端完成时间 P95 | `< 30 s`（常规任务） | 检查慢工具与循环步数分布 |
+| 循环健康 | `avg_steps_per_task` | 单任务平均执行轮数 | `2.0–5.0` 步 | 突增 50% 立即排查提示词震荡 |
+| 成本效率 | `cost_per_resolved_usd` | 每个**成功解决**任务的平均成本 | 按业务 SLA 设定基线 | 比单纯看 `$/token` 更具商业意义 |
+| 稳定性 | `tool_error_rate` | 工具调用非 `ok` 比率 | `< 3%` | 区分参数错误（模型侧）与 5xx（工具侧） |
+| 业务结果 | `resolution_rate` | 自动完成且未转人工/点踩的占比 | 持续跟踪周环比 | 下跌 > 3% 触发回滚评审 |
+
+::: {.callout-important title="FinOps 的第一性指标不是每百万 Token 单价"}
+一个单价便宜 5 倍的小模型，如果需要重试 4 轮、消耗 6 倍 Token 才能勉强完成任务（甚至最后失败），它的**单次成功交付成本（Cost per Resolved Task）**反而比强模型更贵。永远用端到端交付成本做架构决策。
+:::
+
+## 22.3 实战：Agent OpenTelemetry 轻量遥测收集器（`agent_telemetry.py`） {#sec-ch22-otel}
+
+下面的 `agent_telemetry.py` 提供了一套零外部重依赖的轻量结构化遥测记录器，严格遵循低基数标签设计（绝不把 `user_id`、`prompt_text` 或 `trace_id` 塞进时序指标的 Label 里，防止把 Prometheus 打爆），并内置 P50/P95/P99 分位数计算。
+
+```python
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class TelemetrySpan:
+    trace_id: str
+    span_id: str
+    name: str  # "agent.run" | "llm.call" | "tool.exec" | "rag.retrieve"
+    duration_ms: float
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    cost_usd: float = 0.0
+    status: str = "ok"
+    attributes: dict[str, Any] = field(default_factory=dict)
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
+    return round(ordered[idx], 2)
+
+
+class AgentTelemetryCollector:
+    """Collects structured Agent spans and aggregates low-cardinality SLO summaries."""
+
+    def __init__(self) -> None:
+        self._spans: list[TelemetrySpan] = []
+        self._latencies_by_op: dict[str, list[float]] = defaultdict(list)
+
+    def record(self, span: TelemetrySpan) -> None:
+        self._spans.append(span)
+        self._latencies_by_op[span.name].append(span.duration_ms)
+
+    def summarize_slo(self) -> dict[str, Any]:
+        if not self._spans:
+            return {"span_count": 0, "error_rate": 0.0, "total_cost_usd": 0.0}
+
+        total = len(self._spans)
+        errors = sum(1 for s in self._spans if s.status != "ok")
+        total_in = sum(s.input_tokens for s in self._spans)
+        total_out = sum(s.output_tokens for s in self._spans)
+        total_cached = sum(s.cached_tokens for s in self._spans)
+        total_cost = sum(s.cost_usd for s in self._spans)
+
+        op_stats: dict[str, dict[str, float]] = {}
+        for op, lats in self._latencies_by_op.items():
+            op_stats[op] = {
+                "count": float(len(lats)),
+                "p50_ms": _percentile(lats, 50),
+                "p95_ms": _percentile(lats, 95),
+                "p99_ms": _percentile(lats, 99),
+            }
+
+        cache_hit_ratio = (total_cached / total_in) if total_in > 0 else 0.0
+        return {
+            "span_count": total,
+            "error_rate": round(errors / total, 4),
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "prefix_cache_ratio": round(cache_hit_ratio, 4),
+            "total_cost_usd": round(total_cost, 6),
+            "by_operation": op_stats,
+        }
+
+
+class SpanTimer:
+    """Context manager measuring elapsed wall-clock latency in milliseconds."""
+
+    def __init__(self) -> None:
+        self._start = 0.0
+        self.duration_ms = 0.0
+
+    def __enter__(self) -> "SpanTimer":
+        self._start = time.perf_counter()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.duration_ms = round((time.perf_counter() - self._start) * 1000.0, 2)
+```
+
+在生产部署时，务必把 `prefix_cache_ratio`（前缀缓存命中率）放到显著位置：许多团队只是因为把动态时间戳 `current_time` 拼在了 System Prompt 最开头，就悄悄废掉了云端供应商高达 50%–90% 的前缀缓存折扣！
+
+## 22.4 实战：FinOps 分层成本优化漏斗与缓存器（`semantic_cache.py`） {#sec-ch22-cache}
+
+压降 Agent 账单最有效的方法不是到处抠提示词的几个字，而是搭建 @fig-finops-funnel 所示的**三层漏斗**：
+
+1. **第一层（精确 + 语义缓存）**：完全相同或意图高度近似的只读查询直接命中缓存，单次成本趋近于 0。
+2. **第二层（前缀缓存友好组装 + 上下文剪枝）**：把静态 System Prompt、工具定义与固定规范稳稳钉在消息头部，动态变量一律后置。
+3. **第三层（复杂度自适应模型路由）**：简单分类、摘要与常规 JSON 抽取交给廉价快模型；只有高难度多步推理与核心代码修复才放行到昂贵旗舰模型。
+
+![FinOps 分层成本优化漏斗与单位经济学账本](../../figures/ch22/fig-22-02-finops-funnel.jpg){#fig-finops-funnel width="100%"}
+
+下面给出带 TTL 过期与租户命名空间隔离的 `ScopedResponseCache`（避免出现 A 租户查询结果被错误缓存给 B 租户的严重安全事故）：
+
+```python
+from __future__ import annotations
+
+import hashlib
+import math
+import time
+from dataclasses import dataclass
+
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if len(a) != len(b) or not a:
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+@dataclass
+class CacheEntry:
+    tenant_id: str
+    query_hash: str
+    embedding: list[float] | None
+    response: str
+    expires_at: float
+    saved_cost_usd: float
+
+
+class ScopedResponseCache:
+    """Tenant-isolated exact + semantic cache with strict TTL expiration."""
+
+    def __init__(self, ttl_seconds: float = 900.0, similarity_threshold: float = 0.94) -> None:
+        self._ttl = ttl_seconds
+        self._threshold = similarity_threshold
+        self._entries: dict[str, list[CacheEntry]] = {}
+        self.hits = 0
+        self.misses = 0
+        self.total_saved_usd = 0.0
+
+    @staticmethod
+    def _hash_query(model_scope: str, normalized_query: str) -> str:
+        raw = f"{model_scope}::{normalized_query.strip().lower()}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def lookup(
+        self,
+        tenant_id: str,
+        model_scope: str,
+        query: str,
+        embedding: list[float] | None = None,
+    ) -> str | None:
+        now = time.monotonic()
+        bucket = [e for e in self._entries.get(tenant_id, []) if e.expires_at > now]
+        self._entries[tenant_id] = bucket
+
+        qhash = self._hash_query(model_scope, query)
+        for entry in bucket:
+            if entry.query_hash == qhash:
+                self.hits += 1
+                self.total_saved_usd += entry.saved_cost_usd
+                return entry.response
+
+        if embedding is not None:
+            best_sim = -1.0
+            best_entry: CacheEntry | None = None
+            for entry in bucket:
+                if entry.embedding is None:
+                    continue
+                sim = _cosine_similarity(embedding, entry.embedding)
+                if sim > best_sim:
+                    best_sim = sim
+                    best_entry = entry
+            if best_entry is not None and best_sim >= self._threshold:
+                self.hits += 1
+                self.total_saved_usd += best_entry.saved_cost_usd
+                return best_entry.response
+
+        self.misses += 1
+        return None
+
+    def store(
+        self,
+        tenant_id: str,
+        model_scope: str,
+        query: str,
+        response: str,
+        estimated_cost_usd: float,
+        embedding: list[float] | None = None,
+    ) -> None:
+        entry = CacheEntry(
+            tenant_id=tenant_id,
+            query_hash=self._hash_query(model_scope, query),
+            embedding=embedding,
+            response=response,
+            expires_at=time.monotonic() + self._ttl,
+            saved_cost_usd=max(0.0, estimated_cost_usd),
+        )
+        self._entries.setdefault(tenant_id, []).append(entry)
+```
+
+需要特别提醒一条缓存禁令：**带实时状态或强个人敏感上下文的查询（例如“我刚才那笔退款到账了吗？”）绝不能进入语义缓存**，并且 `similarity_threshold` 建议从 `0.94`–`0.97` 起步，宁可保守少命中一点，也绝不把近似但答案相反的问题混淆返回。
+
+## 22.5 实战：复杂度自适应模型路由器（`cost_router.py`） {#sec-ch22-router}
+
+企业级 Agent 流量中，通常有 60%–75% 的子步骤属于简单任务（意图识别、参数补全、字段抽取、短日志摘要），真正需要顶尖推理模型出手的复杂决策往往不到 20%。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ModelTier:
+    tier_name: str
+    model_id: str
+    input_cost_per_1k: float
+    output_cost_per_1k: float
+
+
+@dataclass(frozen=True)
+class RoutingRequest:
+    task_kind: str  # "classify" | "extract" | "summarize" | "tool_loop" | "deep_reasoning"
+    estimated_input_tokens: int
+    requires_strict_reasoning: bool = False
+    retry_attempt: int = 0
+
+
+SMALL_TIER = ModelTier("small", "fast-small-tier", 0.00015, 0.00060)
+MID_TIER = ModelTier("mid", "balanced-mid-tier", 0.00200, 0.00800)
+FRONTIER_TIER = ModelTier("frontier", "frontier-reasoning-tier", 0.01000, 0.04000)
+
+
+def route_model_tier(req: RoutingRequest) -> ModelTier:
+    """Route an Agent step to the cheapest model tier expected to satisfy quality SLA."""
+    if req.requires_strict_reasoning or req.task_kind == "deep_reasoning":
+        return FRONTIER_TIER
+
+    # Auto-escalate after repeated failures on cheaper tiers
+    if req.retry_attempt >= 2:
+        return FRONTIER_TIER
+    if req.retry_attempt == 1:
+        return MID_TIER
+
+    if req.task_kind in {"classify", "extract", "summarize"} and req.estimated_input_tokens <= 8_000:
+        return SMALL_TIER
+
+    return MID_TIER
+
+
+def estimate_step_cost(tier: ModelTier, input_tokens: int, output_tokens: int, cached_input_tokens: int = 0) -> float:
+    """Estimate USD cost for a single call accounting for prefix cache discount (assumed 50% off)."""
+    billable_uncached = max(0, input_tokens - cached_input_tokens)
+    in_cost = (billable_uncached / 1000.0) * tier.input_cost_per_1k
+    cache_cost = (cached_input_tokens / 1000.0) * tier.input_cost_per_1k * 0.5
+    out_cost = (output_tokens / 1000.0) * tier.output_cost_per_1k
+    return round(in_cost + cache_cost + out_cost, 6)
+```
+
+把这套**自动逐级升级（Escalation Routing）**跑起来后，大部分请求在 `small` 或 `mid` 层一次成功，只有真正卡壳的困难样本才会在重试时自动升档到 `frontier`，往往能在几乎不损失总解决率的前提下把月度 API 账单直接砍掉 40%–65%。
+
+## 22.6 实战：多租户单位经济学账本与预算告警（`unit_economics.py`） {#sec-ch22-ledger}
+
+当平台同时服务十几个内部部门或付费客户时，财务和架构师每月必问的一个问题是：“到底是哪个业务线、哪个工作流在烧钱，它的单次成功交付成本有没有在恶化？”
+
+```python
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TaskBillingEvent:
+    tenant_id: str
+    workflow_id: str
+    resolved: bool
+    cost_usd: float
+    tokens_total: int
+
+
+class UnitEconomicsLedger:
+    """Per-tenant and per-workflow cost attribution ledger for FinOps reporting."""
+
+    def __init__(self) -> None:
+        self._by_key: dict[tuple[str, str], list[TaskBillingEvent]] = defaultdict(list)
+
+    def record(self, event: TaskBillingEvent) -> None:
+        self._by_key[(event.tenant_id, event.workflow_id)].append(event)
+
+    def summary_report(self) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        for (tenant_id, workflow_id), events in sorted(self._by_key.items()):
+            total_tasks = len(events)
+            resolved_tasks = sum(1 for e in events if e.resolved)
+            total_cost = sum(e.cost_usd for e in events)
+            total_tokens = sum(e.tokens_total for e in events)
+            cost_per_resolved = (total_cost / resolved_tasks) if resolved_tasks > 0 else float("inf")
+            rows.append(
+                {
+                    "tenant_id": tenant_id,
+                    "workflow_id": workflow_id,
+                    "total_tasks": total_tasks,
+                    "resolved_tasks": resolved_tasks,
+                    "resolve_rate": round(resolved_tasks / total_tasks, 4),
+                    "total_tokens": total_tokens,
+                    "total_cost_usd": round(total_cost, 4),
+                    "cost_per_resolved_usd": round(cost_per_resolved, 4) if resolved_tasks > 0 else None,
+                }
+            )
+        return rows
+```
+
+## 22.7 生产级 Agent 服务化与金丝雀灰度发布拓扑 {#sec-ch22-serving}
+
+把命令行脚本变成 7×24 小时在线的 HTTP/SSE 服务时，架构上最大的挑战是**长连接流式响应与零中断发版**。如 @fig-canary-serving 所示，推荐把无状态 API 网关（负责鉴权、租户配额与 SSE 流式转发）与有状态任务执行解耦：
+
+- **流量切分器（Traffic Splitter）**：把 90% 流量导给稳定版 `Stable Fleet v1`，10% 导给候选版 `Canary Fleet v2`；注意要按 `session_id` 做一致性哈希粘性路由，避免同一个用户在多轮对话中途被来回切到不同版本。
+- **共享检查点与沙箱池**：无论哪版处理，状态快照与分布式租约都落在共享存储层，确保单实例重启后任务仍可无缝接续。
+- **自动回滚闸门（Automated Rollback Gate）**：实时比对 `v2` 与 `v1` 的任务成功率、P95 延迟和单任务成本，一旦超出预设阈值立即把流量切回 `100% v1`。
+
+![Agent 生产服务化与金丝雀灰度发布拓扑图](../../figures/ch22/fig-22-03-canary-serving.jpg){#fig-canary-serving width="100%"}
+
+## 22.8 实战：金丝雀自动回滚判定器（`canary_gate.py`） {#sec-ch22-canary}
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class FleetWindowMetrics:
+    error_rate: float
+    p95_latency_ms: float
+    cost_per_task_usd: float
+    resolve_rate: float
+    sample_size: int
+
+
+@dataclass(frozen=True)
+class CanaryVerdict:
+    action: str  # "PROMOTE" | "HOLD" | "ROLLBACK"
+    reasons: list[str]
+
+
+def evaluate_canary(
+    stable: FleetWindowMetrics,
+    canary: FleetWindowMetrics,
+    min_samples: int = 50,
+    max_error_increase: float = 0.02,
+    max_latency_ratio: float = 1.35,
+    max_cost_ratio: float = 1.30,
+    max_resolve_drop: float = 0.03,
+) -> CanaryVerdict:
+    """Compare canary fleet metrics against stable baseline to trigger safe promotion or rollback."""
+    if canary.sample_size < min_samples:
+        return CanaryVerdict("HOLD", [f"Insufficient canary samples: {canary.sample_size}/{min_samples}"])
+
+    reasons: list[str] = []
+    if canary.error_rate > stable.error_rate + max_error_increase:
+        reasons.append(f"Error rate regression: {canary.error_rate:.2%} vs {stable.error_rate:.2%}")
+    if stable.p95_latency_ms > 0 and canary.p95_latency_ms > stable.p95_latency_ms * max_latency_ratio:
+        reasons.append(f"Latency regression: {canary.p95_latency_ms:.0f}ms vs {stable.p95_latency_ms:.0f}ms")
+    if stable.cost_per_task_usd > 0 and canary.cost_per_task_usd > stable.cost_per_task_usd * max_cost_ratio:
+        reasons.append(f"Cost regression: ${canary.cost_per_task_usd:.4f} vs ${stable.cost_per_task_usd:.4f}")
+    if canary.resolve_rate < stable.resolve_rate - max_resolve_drop:
+        reasons.append(f"Resolve rate drop: {canary.resolve_rate:.2%} vs {stable.resolve_rate:.2%}")
+
+    if reasons:
+        return CanaryVerdict("ROLLBACK", reasons)
+    return CanaryVerdict("PROMOTE", ["All canary guardrails within acceptable thresholds"])
+```
+
+## 22.9 实战：多供应商 LLM 网关熔断与优雅降级（`llm_gateway.py`） {#sec-ch22-gateway}
+
+生产环境里没有任何一家云端模型厂商能承诺 100% 永不抖动。把所有推理调用收口到一层薄薄的 `LLMGateway`，按优先级维护主备模型队列并针对 `429`/`5xx`/超时做短窗口熔断，能在单一供应商故障时把用户侧中断压到最低。
+
+```python
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+
+@dataclass
+class ProviderHealth:
+    name: str
+    consecutive_failures: int = 0
+    open_until: float = 0.0
+
+
+class FailoverLLMGateway:
+    """Lightweight multi-provider gateway with circuit breaking and ordered failover."""
+
+    def __init__(self, provider_order: list[str], failure_threshold: int = 3, cooldown_sec: float = 30.0) -> None:
+        self._order = list(provider_order)
+        self._threshold = failure_threshold
+        self._cooldown = cooldown_sec
+        self._health: dict[str, ProviderHealth] = {p: ProviderHealth(name=p) for p in provider_order}
+
+    def call(self, invoke_fn: Callable[[str], str]) -> tuple[str, str]:
+        """Try healthy providers in order; return (provider_name, response)."""
+        now = time.monotonic()
+        last_error: Exception | None = None
+
+        for provider in self._order:
+            h = self._health[provider]
+            if h.open_until > now:
+                continue
+            try:
+                result = invoke_fn(provider)
+                h.consecutive_failures = 0
+                h.open_until = 0.0
+                return provider, result
+            except Exception as exc:
+                last_error = exc
+                h.consecutive_failures += 1
+                if h.consecutive_failures >= self._threshold:
+                    h.open_until = now + self._cooldown
+
+        raise RuntimeError(f"All LLM providers unavailable or tripped circuit breaker: {last_error}")
+```
+
+## 22.10 实战：Prefix Cache 友好型提示词组装自检器（`prefix_lint.py`） {#sec-ch22-prefix}
+
+很多团队纳闷“为什么云端控制台里提示词缓存命中率只有 5%？”一查代码，发现有人在 System Prompt 第一行写了 `Current timestamp: {datetime.now()}` 或 `Request ID: {uuid4()}`，导致每一次请求的前缀哈希全部失效。下面这段轻量 linter 可以直接放进 CI 里，防止动态变量污染静态前缀：
+
+```python
+from __future__ import annotations
+
+import re
+
+
+DYNAMIC_IN_PREFIX_PATTERNS = (
+    ("timestamp", re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")),
+    ("uuid", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)),
+    ("request_id", re.compile(r"(?i)request[_ -]?id\s*[:=]\s*\S+")),
+)
+
+
+def lint_static_prefix(system_prefix: str) -> list[str]:
+    """Flag dynamic tokens inside the static system prefix that break KV/prefix caching."""
+    warnings: list[str] = []
+    for label, pat in DYNAMIC_IN_PREFIX_PATTERNS:
+        if pat.search(system_prefix):
+            warnings.append(f"Dynamic '{label}' detected in static prefix; move to trailing user/metadata message.")
+    return warnings
+```
+
+只要把所有静态规则、角色定义、工具 Schema 固定在消息头部，把时间戳、用户 ID 和动态检索结果统一挪到尾部消息，前缀缓存命中率往往能在一周内从个位数飙升到 60%–85%。
+
+## 22.11 实战：SLO 错误预算消耗率（Burn Rate）告警器（`burn_rate.py`） {#sec-ch22-burn}
+
+与其在单分钟偶尔出现 2 个报错时就半夜发短信叫醒值班同学，不如沿用 Google SRE 经典的**错误预算消耗率（Error Budget Burn Rate）**算法：只有当短期窗口（如 1 小时）和长期窗口（如 6 小时）同时以高速率消耗月度错误预算时，才发出高优寻呼告警。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class BurnRateAlert:
+    severity: str  # "PAGE" | "TICKET" | "OK"
+    short_burn: float
+    long_burn: float
+    message: str
+
+
+def evaluate_burn_rate(
+    slo_target: float,
+    short_window_error_rate: float,
+    long_window_error_rate: float,
+) -> BurnRateAlert:
+    """Dual-window SLO error budget burn-rate check."""
+    error_budget = max(1e-6, 1.0 - slo_target)
+    short_burn = short_window_error_rate / error_budget
+    long_burn = long_window_error_rate / error_budget
+
+    if short_burn >= 14.4 and long_burn >= 6.0:
+        return BurnRateAlert(
+            severity="PAGE",
+            short_burn=round(short_burn, 2),
+            long_burn=round(long_burn, 2),
+            message="Fast error budget burn detected; page on-call immediately.",
+        )
+    if short_burn >= 3.0 and long_burn >= 2.0:
+        return BurnRateAlert(
+            severity="TICKET",
+            short_burn=round(short_burn, 2),
+            long_burn=round(long_burn, 2),
+            message="Elevated error budget burn; create follow-up engineering ticket.",
+        )
+    return BurnRateAlert(
+        severity="OK",
+        short_burn=round(short_burn, 2),
+        long_burn=round(long_burn, 2),
+        message="Error budget consumption within nominal bounds.",
+    )
+```
+
+## 22.12 实战：Token 异常尖峰检测与成本止损（`cost_anomaly.py`） {#sec-ch22-anomaly}
+
+```python
+from __future__ import annotations
+
+import math
+
+
+def detect_cost_spike(history_hourly_usd: list[float], current_hour_usd: float, z_threshold: float = 3.0) -> tuple[bool, float]:
+    """Simple Z-score anomaly detector for sudden hourly LLM spend spikes."""
+    if len(history_hourly_usd) < 6:
+        return False, 0.0
+    mean = sum(history_hourly_usd) / len(history_hourly_usd)
+    variance = sum((x - mean) ** 2 for x in history_hourly_usd) / len(history_hourly_usd)
+    std = math.sqrt(variance)
+    if std < 1e-6:
+        return (current_hour_usd > mean * 2.0), 0.0
+    z = (current_hour_usd - mean) / std
+    return (z >= z_threshold), round(z, 2)
+```
+
+## 22.13 实战：生产运维发布就绪度评分卡（Production Readiness Scorecard） {#sec-ch22-readiness}
+
+| 评估领域 | 必须满足的最低门槛 | 验证方式 |
+| :--- | :--- | :--- |
+| 可观测性 | 全链路 `trace_id` 贯通、6 项黄金 SLO 看板上线、低基数标签审查通过 | 压测流量回查单一 Trace |
+| 成本控制 | `prefix_lint.py` 零告警、租户级单位经济学账本启用、小时级尖峰告警就绪 | 模拟 3x 燃烧率告警演练 |
+| 高可用 | 多供应商主备熔断配置完成、SSE 流式心跳保活与优雅排水实测通过 | 人为断开主供应商 60 秒演练 |
+| 发布安全 | 10% 金丝雀 + 会话粘性路由 + 自动回滚闸门启用 | 故意注入高延迟触发回滚 |
+| 数据合规 | OpenTelemetry Collector 出口完成 PII 脱敏与留存 TTL 配置 | 抽检存储层样本零明文秘钥 |
+
+## 22.14 第五篇总结：从“能跑通”到“可验证、可防御、算得明账” {#sec-ch22-part5-wrap}
+
+第五篇（第 20–22 章）完整回答了工程负责人最关心的三个上线前灵魂拷问：
+
+1. **怎么证明这次改动真的变好了？（第 20 章）**：黄金数据集 + 轨迹断言 + 双序交换校准裁判 + 成对 Bootstrap 置信区间门禁。
+2. **怎么保证被攻击时不闯祸？（第 21 章）**：五层纵深防御 + 随机 Nonce Spotlighting + 会话污点追踪 + 容器/SSRF 硬边界 + 自动化红队 ASR 门禁。
+3. **怎么在线上看得清、控得住、花得值？（第 22 章）**：OpenTelemetry 三位一体遥测 + 前缀缓存/自适应路由/租户账本 + 金丝雀自动回滚。
+
+下一篇（第六篇，第 23–24 章）将完成全书收官：打磨 HITL 人机协作前端交互体验，并用一个完整的企业级智能研发助手上线复盘把全书所有模块串成闭环。
+
+## 22.15 实战：SSE 流式服务协议与断线续传帧编码（`sse_protocol.py`） {#sec-ch22-sse}
+
+将 Agent 封装成面向 Web 或 IDE 的在线服务时，一次复杂任务往往耗时 15–60 秒。如果使用传统同步 HTTP POST 傻等全部结果返回，用户界面会长时间空白，反向代理（Nginx / Cloud Load Balancer）也极易在 30 秒空闲超时后切断连接。
+
+生产级服务普遍采用 **SSE（Server-Sent Events）** 推送细粒度生命周期事件（`run_started`、`step_delta`、`tool_call`、`token_chunk`、`heartbeat`、`completed`、`error`），并配合单调递增的 `event id` 支持客户端在网络闪断后通过 `Last-Event-ID` 无缝补拉遗漏事件：
+
+```python
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class SseEvent:
+    event_id: int
+    event_type: str
+    data: dict[str, Any]
+    timestamp: float
+
+    def encode(self) -> str:
+        payload = json.dumps(self.data, ensure_ascii=False, separators=(",", ":"))
+        return f"id: {self.event_id}\nevent: {self.event_type}\ndata: {payload}\n\n"
+
+
+class SseReplayBuffer:
+    """Bounded per-run event buffer enabling Last-Event-ID reconnection for streaming Agents."""
+
+    def __init__(self, max_events: int = 500) -> None:
+        self._max = max_events
+        self._seq = 0
+        self._events: list[SseEvent] = []
+
+    def emit(self, event_type: str, data: dict[str, Any]) -> SseEvent:
+        self._seq += 1
+        evt = SseEvent(event_id=self._seq, event_type=event_type, data=dict(data), timestamp=time.time())
+        self._events.append(evt)
+        if len(self._events) > self._max:
+            self._events = self._events[-self._max :]
+        return evt
+
+    def events_after(self, last_event_id: int) -> list[SseEvent]:
+        return [e for e in self._events if e.event_id > last_event_id]
+
+    @staticmethod
+    def heartbeat_comment() -> str:
+        """Keep intermediate proxies from timing out during long tool executions."""
+        return ": keep-alive\n\n"
+```
+
+工程实践中记得同时设置三个 HTTP 响应头：`Content-Type: text/event-stream`、`Cache-Control: no-cache` 以及 `X-Accel-Buffering: no`（防止 Nginx 把流式输出攒满缓冲区才一次性吐给前端），并每隔 10–15 秒发一次 `: keep-alive` 注释心跳。
+
+## 22.16 实战：多租户令牌桶限流与突发保护（`token_rate_limiter.py`） {#sec-ch22-ratelimit}
+
+传统 API 网关只按 **QPS（每秒请求数）** 限流，但这在 Agent 场景里根本防不住“大户”：一个租户每秒只发 1 个请求，但每个请求都带着 100K 上下文并触发 8 轮工具循环，足以瞬间吃光整个集群的 TPM（Tokens Per Minute）配额。因此，Agent 网关必须同时对 **RPM（请求数）** 与 **TPM（估算/结算 Token 数）** 做令牌桶限制：
+
+```python
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+
+
+@dataclass
+class TokenBucket:
+    capacity: float
+    refill_per_sec: float
+    tokens: float
+    last_refill: float
+
+    def _refill(self, now: float) -> None:
+        elapsed = max(0.0, now - self.last_refill)
+        self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_per_sec)
+        self.last_refill = now
+
+    def try_consume(self, amount: float, now: float | None = None) -> bool:
+        ts = time.monotonic() if now is None else now
+        self._refill(ts)
+        if self.tokens >= amount:
+            self.tokens -= amount
+            return True
+        return False
+
+
+class DualQuotaLimiter:
+    """Enforces both RPM (request count) and TPM (token volume) per tenant."""
+
+    def __init__(self, rpm: int, tpm: int) -> None:
+        self._rpm = float(rpm)
+        self._tpm = float(tpm)
+        self._lock = threading.Lock()
+        self._req_buckets: dict[str, TokenBucket] = {}
+        self._tok_buckets: dict[str, TokenBucket] = {}
+
+    def _get_buckets(self, tenant_id: str, now: float) -> tuple[TokenBucket, TokenBucket]:
+        if tenant_id not in self._req_buckets:
+            self._req_buckets[tenant_id] = TokenBucket(self._rpm, self._rpm / 60.0, self._rpm, now)
+            self._tok_buckets[tenant_id] = TokenBucket(self._tpm, self._tpm / 60.0, self._tpm, now)
+        return self._req_buckets[tenant_id], self._tok_buckets[tenant_id]
+
+    def allow(self, tenant_id: str, estimated_tokens: int) -> tuple[bool, str]:
+        now = time.monotonic()
+        with self._lock:
+            rb, tb = self._get_buckets(tenant_id, now)
+            if not rb.try_consume(1.0, now):
+                return False, "RPM quota exceeded"
+            if not tb.try_consume(float(max(1, estimated_tokens)), now):
+                # Roll back request token so the tenant isn't double-penalized
+                rb.tokens = min(rb.capacity, rb.tokens + 1.0)
+                return False, "TPM quota exceeded"
+            return True, "ok"
+```
+
+在收到供应商返回的真实 `usage.total_tokens` 后，还可以做一次异步差额校准（多退少补），避免恶意客户端通过故意低报预估 Token 绕过配额。
+
+## 22.17 实战：上下文窗口预算分配与压缩收益账本（`context_budget_audit.py`） {#sec-ch22-ctx-audit}
+
+每当月度 LLM 账单超出预期时，FinOps 评审的第一步就是拆解“钱到底花在了上下文的哪一块？”通过给每次 `llm.call` 统计四大块 Token 占比——**系统规则（System）**、**工具定义（Tools）**、**历史对话与工具输出（History/Obs）**以及**模型生成（Output）**——往往一眼就能揪出真正的浪费大头：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ContextTokenBreakdown:
+    system_tokens: int
+    tool_schema_tokens: int
+    history_tokens: int
+    retrieval_tokens: int
+    output_tokens: int
+
+    @property
+    def total_input(self) -> int:
+        return self.system_tokens + self.tool_schema_tokens + self.history_tokens + self.retrieval_tokens
+
+
+def audit_context_waste(samples: list[ContextTokenBreakdown]) -> dict[str, object]:
+    """Identify the dominant cost driver inside Agent prompts across a batch of runs."""
+    if not samples:
+        return {"samples": 0}
+    n = len(samples)
+    avg_sys = sum(s.system_tokens for s in samples) / n
+    avg_tools = sum(s.tool_schema_tokens for s in samples) / n
+    avg_hist = sum(s.history_tokens for s in samples) / n
+    avg_ret = sum(s.retrieval_tokens for s in samples) / n
+    avg_out = sum(s.output_tokens for s in samples) / n
+    avg_in = max(1.0, avg_sys + avg_tools + avg_hist + avg_ret)
+
+    shares = {
+        "system_share": round(avg_sys / avg_in, 4),
+        "tool_schema_share": round(avg_tools / avg_in, 4),
+        "history_share": round(avg_hist / avg_in, 4),
+        "retrieval_share": round(avg_ret / avg_in, 4),
+    }
+    dominant = max(shares.items(), key=lambda kv: kv[1])[0]
+    recommendations = {
+        "system_share": "Trim verbose examples and enable Prefix Caching on static instructions.",
+        "tool_schema_share": "Switch to dynamic tool retrieval (Ch 17.13) instead of loading all schemas.",
+        "history_share": "Enable rolling summary compression and cap raw tool output lengths (Ch 11).",
+        "retrieval_share": "Lower top-k, add reranking cutoff, and strip boilerplate HTML before chunking.",
+    }
+    return {
+        "samples": n,
+        "avg_input_tokens": round(avg_in, 1),
+        "avg_output_tokens": round(avg_out, 1),
+        "shares": shares,
+        "dominant_driver": dominant,
+        "top_recommendation": recommendations[dominant],
+    }
+```
+
+## 22.18 实战：月度 Token 预测与容量预算模型（`finops_forecast.py`） {#sec-ch22-forecast}
+
+面对业务方“下季度推广给 5,000 名员工大概需要多少 API 预算？”的问题，不要拍脑袋猜一个数。用基于**日活 × 人均任务数 × 单任务平均成本（含失败重试损耗）× 安全冗余系数**的参数化模型，把假设全部摆在明面上：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CapacityAssumptions:
+    dau: int
+    tasks_per_user_per_day: float
+    avg_cost_per_task_usd: float
+    retry_overhead_factor: float = 1.15
+    cache_savings_factor: float = 0.75   # 0.75 means 25% saved by caching/routing
+    working_days_per_month: int = 22
+    safety_buffer: float = 1.20
+
+
+def forecast_monthly_spend(a: CapacityAssumptions) -> dict[str, float]:
+    """Parametric monthly FinOps spend forecast with transparent assumptions."""
+    monthly_tasks = a.dau * a.tasks_per_user_per_day * a.working_days_per_month
+    raw_cost = monthly_tasks * a.avg_cost_per_task_usd * a.retry_overhead_factor
+    optimized_cost = raw_cost * a.cache_savings_factor
+    budget_with_buffer = optimized_cost * a.safety_buffer
+    return {
+        "monthly_tasks": round(monthly_tasks, 0),
+        "raw_monthly_usd": round(raw_cost, 2),
+        "optimized_monthly_usd": round(optimized_cost, 2),
+        "recommended_budget_usd": round(budget_with_buffer, 2),
+        "cost_per_dau_month_usd": round(budget_with_buffer / max(1, a.dau), 2),
+    }
+```
+
+## 22.19 实战：优雅停机（Graceful Drain）与长任务保护（`service_drain.py`） {#sec-ch22-drain}
+
+Kubernetes 每次滚动发布都会向旧 Pod 发送 `SIGTERM`。如果服务收到信号后立刻硬退出，正在执行第 4 步工具调用的 SSE 长连接就会直接断开，用户看到的是半截残缺回答和一次莫名其妙的 502。正确的做法是实现**两阶段排水**：
+
+1. 收到 `SIGTERM` 后立即将 `/readyz` 切换为 `503`，停止接收任何新任务（`/livez` 仍保持 `200`，避免 K8s 误重启）。
+2. 等待正在运行的活跃任务自然完成（或到达 `drain_timeout_sec` 后落盘检查点并释放分布式租约），最后干净退出。
+
+```python
+from __future__ import annotations
+
+import threading
+
+
+class ServiceDrainController:
+    """Tracks inflight Agent runs to support zero-disruption rolling restarts."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._draining = False
+        self._inflight = 0
+        self._idle = threading.Event()
+        self._idle.set()
+
+    @property
+    def is_ready(self) -> bool:
+        with self._lock:
+            return not self._draining
+
+    def try_begin_task(self) -> bool:
+        with self._lock:
+            if self._draining:
+                return False
+            self._inflight += 1
+            self._idle.clear()
+            return True
+
+    def finish_task(self) -> None:
+        with self._lock:
+            self._inflight = max(0, self._inflight - 1)
+            if self._inflight == 0:
+                self._idle.set()
+
+    def begin_drain(self) -> None:
+        with self._lock:
+            self._draining = True
+
+    def wait_until_idle(self, timeout_sec: float = 45.0) -> bool:
+        """Wait for active tasks to finish; return False if checkpoint fallback is needed."""
+        return self._idle.wait(timeout=timeout_sec)
+```
+
+## 22.20 真实 FinOps 复盘：把内部研发助手单月成本从 \$18,400 压降到 \$5,900 {#sec-ch22-case}
+
+某百人研发团队将基于第三篇架构改造的 Coding Agent 推向全员后，第一个自然月的云端模型账单就飙升到了 **\$18,400**（远超预期的 \$6,000 预算）。接入 `context_budget_audit.py` 和 `unit_economics.py` 后，三个隐藏的“吞金兽”很快浮出水面：
+
+1. **System Prompt 头部混入动态日期与用户工号**：导致整个 12K 的静态规范 + 工具定义每次都重算输入 Token，前缀缓存命中率只有 **4%**。修复后命中率跃升至 **78%**，单月直接省下 **\$5,100**。
+2. **全量挂载 38 个 MCP 工具 Schema**：即便用户只是问“解释一下这个函数怎么用”，每轮也背着 14K 的工具说明跑。切换为第 17.13 节的动态工具检索（Top-6 注入）后，再省 **\$3,400**。
+3. **所有子步骤一刀切调用旗舰推理模型**：日志摘要、Commit Message 起草和意图路由占了总调用量的 68%，全部接入 `cost_router.py` 下沉到 `small/mid` 档位（失败自动升级），再省 **\$4,000**。
+
+最终账单稳定在 **\$5,900/月**（降幅 **67.9%**），同时因为上下文更精简、快模型响应更快，P95 延迟反而下降了 31%，黄金集任务解决率保持在 `±0.4%` 的统计无差异区间内。
+
+## 22.21 实战：多区域容灾与延迟感知路由权重器（`geo_router.py`） {#sec-ch22-geo}
+
+对于跨区域部署的模型服务或企业自有 vLLM/SGLang 推理集群，只按固定顺序主备切换往往会浪费备区的空闲算力。下面的轻量加权路由器结合**实测 P95 延迟**与**健康状态**动态挑选当前最健康的端点：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ModelEndpoint:
+    endpoint_id: str
+    region: str
+    healthy: bool
+    p95_latency_ms: float
+    error_rate: float
+    utilization: float  # 0.0..1.0
+
+
+def select_best_endpoint(endpoints: list[ModelEndpoint], preferred_region: str | None = None) -> ModelEndpoint | None:
+    """Select the lowest-cost-score healthy endpoint factoring latency, load, and locality."""
+    candidates = [e for e in endpoints if e.healthy and e.error_rate < 0.10]
+    if not candidates:
+        return None
+
+    def score(e: ModelEndpoint) -> float:
+        locality_bonus = 0.85 if (preferred_region and e.region == preferred_region) else 1.0
+        return (e.p95_latency_ms * (1.0 + e.utilization)) * locality_bonus
+
+    return min(candidates, key=score)
+```
+
+## 22.22 实战：OpenTelemetry Trace 采样率动态控制器（`trace_sampler.py`） {#sec-ch22-sampler}
+
+高并发上线后，如果把 100% 的成功普通请求 Span 全量写入追踪存储，观测平台自己的账单很快就会追上 LLM 账单。生产标准做法是**尾采样（Tail-Based Sampling）**：所有报错、高延迟、触发安全告警或高 Token 消耗的异常 Trace **100% 保留**，普通健康 Trace 只按固定小比例（如 5%）抽样留存：
+
+```python
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TraceSummaryForSampling:
+    trace_id: str
+    has_error: bool
+    has_security_flag: bool
+    total_tokens: int
+    duration_ms: float
+
+
+def should_keep_trace(
+    summary: TraceSummaryForSampling,
+    base_sample_rate: float = 0.05,
+    high_token_threshold: int = 25_000,
+    slow_latency_ms: float = 15_000.0,
+) -> tuple[bool, str]:
+    """Keep 100% of anomalous traces while sampling routine healthy traffic."""
+    if summary.has_error:
+        return True, "error"
+    if summary.has_security_flag:
+        return True, "security_flag"
+    if summary.total_tokens >= high_token_threshold:
+        return True, "token_outlier"
+    if summary.duration_ms >= slow_latency_ms:
+        return True, "slow_latency"
+
+    bucket = int(hashlib.sha256(summary.trace_id.encode("utf-8")).hexdigest()[:8], 16) / 0xFFFFFFFF
+    if bucket < base_sample_rate:
+        return True, "baseline_sample"
+    return False, "dropped"
+```
+
+## 22.23 可观测性与 FinOps 排障速查表 {#sec-ch22-debug}
+
+| 症状 | 优先检查模块 | 最常见根因 |
+| :--- | :--- | :--- |
+| Prefix Cache 命中率长期 `< 15%` | `prefix_lint.py` | System Prompt 头部混入时间、UUID 或租户动态信息 |
+| HTTP 200 但用户投诉频繁失败 | `agent_telemetry.py` | 工具返回软错误或死循环耗尽预算后返回兜底道歉 |
+| 时序监控数据库内存飙升 | Prometheus 标签审计 | 把 `user_id`/`trace_id` 等高基数键写进了 Metric Label |
+| 单日 API 费用突然暴涨 3 倍 | `cost_anomaly.py` + `unit_economics.py` | 某个租户触发异常重试环路或上线了未限步数的新工作流 |
+| 滚动发布期间 SSE 频繁中断 | `service_drain.py` + `sse_protocol.py` | Pod 收到 `SIGTERM` 后未切 `/readyz` 或缺少 `keep-alive` 心跳 |
+
+## 22.24 实战：批量异步任务与交互式流量的成本分流器（`batch_splitter.py`） {#sec-ch22-batch}
+
+并非所有 Agent 任务都要求 3 秒内首字响应。对于夜间仓库巡检、历史工单分类、周报汇总和离线评测，完全可以走模型厂商提供的 **Batch API** 或低优闲时队列，通常能直接拿到 **50% 左右的价格折扣**：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class WorkloadDescriptor:
+    task_id: str
+    interactive: bool
+    sla_seconds: float
+    estimated_tokens: int
+
+
+def classify_execution_lane(w: WorkloadDescriptor) -> str:
+    """Assign workloads to realtime, standard async, or discounted batch lanes."""
+    if w.interactive or w.sla_seconds <= 30.0:
+        return "realtime_priority"
+    if w.sla_seconds >= 3600.0:
+        return "batch_discounted"
+    return "async_standard"
+```
+
+## 22.25 实战：每任务 SLA 达标率与长尾分布统计（`sla_tracker.py`） {#sec-ch22-sla}
+
+平均值（Mean）在 Agent 工程里极具欺骗性——90% 的任务 3 秒结束，10% 的任务卡死 60 秒，平均值只有 8.7 秒，看起来似乎不错，但实际上十分之一的用户体验已经崩坏。下面实现一个简洁的 SLA 达标率统计器，直接汇报**达标占比（Compliance Rate）**与最慢 5% 的均值（CVaR / Tail Mean）：
+
+```python
+from __future__ import annotations
+
+
+def compute_sla_stats(latencies_ms: list[float], sla_budget_ms: float) -> dict[str, float]:
+    """Compute SLA compliance rate and tail-mean (slowest 5%) latency."""
+    if not latencies_ms:
+        return {"count": 0.0, "compliance_rate": 1.0, "tail_mean_ms": 0.0}
+    ordered = sorted(latencies_ms)
+    n = len(ordered)
+    compliant = sum(1 for x in ordered if x <= sla_budget_ms)
+    tail_start = max(0, int(n * 0.95))
+    tail_slice = ordered[tail_start:]
+    return {
+        "count": float(n),
+        "compliance_rate": round(compliant / n, 4),
+        "p50_ms": round(ordered[min(n - 1, int(n * 0.50))], 1),
+        "p95_ms": round(ordered[min(n - 1, int(n * 0.95))], 1),
+        "tail_mean_ms": round(sum(tail_slice) / len(tail_slice), 1),
+    }
+```
+
+## 22.26 实战：多租户成本配额硬熔断与超额降级通知（`budget_enforcer.py`） {#sec-ch22-budget-enf}
+
+月度预警发给负责人后，如果对方周末没看邮件，失控的自动化脚本依然可能在两天内烧掉整月预算。生产平台需要一套**阶梯式软硬熔断机制**：80% 发预警、100% 自动降级到 `small` 快模型、120% 硬拒绝非关键请求并返回明确 HTTP `429` 错误码：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class BudgetPolicyDecision:
+    action: str  # "ALLOW" | "WARN" | "DEGRADE_MODEL" | "HARD_STOP"
+    usage_ratio: float
+    message: str
+
+
+def enforce_tenant_monthly_budget(spent_usd: float, monthly_limit_usd: float) -> BudgetPolicyDecision:
+    """Apply tiered soft warning, model degradation, and hard stop against monthly spend."""
+    if monthly_limit_usd <= 0:
+        return BudgetPolicyDecision("HARD_STOP", 1.0, "Invalid or zero monthly budget limit")
+    ratio = spent_usd / monthly_limit_usd
+    if ratio >= 1.20:
+        return BudgetPolicyDecision("HARD_STOP", round(ratio, 3), "Exceeded 120% of monthly budget; non-critical traffic blocked.")
+    if ratio >= 1.00:
+        return BudgetPolicyDecision("DEGRADE_MODEL", round(ratio, 3), "Reached 100% budget; downgrading requests to small tier.")
+    if ratio >= 0.80:
+        return BudgetPolicyDecision("WARN", round(ratio, 3), "Reached 80% of monthly budget; notification sent to tenant owner.")
+    return BudgetPolicyDecision("ALLOW", round(ratio, 3), "Budget utilization nominal.")
+```
+
+## 22.27 生产可观测性与 FinOps 落地核对清单 {#sec-ch22-checklist}
+
+1. 所有 `llm.call` 与 `tool.exec` 均以统一 `trace_id` 串接并上报输入/输出/缓存 Token 数。
+2. 时序指标严格禁止高基数标签（用户 ID、原始 Query、堆栈文本）。
+3. `prefix_lint.py` 已接入 CI，保证静态 System Prompt 前缀稳定可缓存。
+4. 语义缓存严格按 `tenant_id` 隔离，并跳过实时状态与个人敏感查询。
+5. 入口路由支持 `small / mid / frontier` 分级调度与失败自动升档。
+6. 具备基于 `unit_economics.py` 的按租户/工作流 `Cost per Resolved Task` 周报。
+7. 告警遵循双窗口 Burn Rate（避免单分钟毛刺误报）与成本 Z-score 尖峰检测。
+8. SSE 流式接口开启 `keep-alive` 心跳、`Last-Event-ID` 断线补拉与 `SIGTERM` 两阶段排水。
+9. 具备 10% 金丝雀会话粘性路由与基于成功率/延迟/成本的自动回滚闸门。
+10. 观测平台自身通过尾采样控量（异常 100% 留存，正常流量 5% 抽样），避免监控账单失控。
+
+## 22.28 本章常见运维与 FinOps 问答（FAQ） {#sec-ch22-faq}
+
+1. **小团队初期没有部署完整的 Grafana/Tempo/Loki 栈怎么办？**
+   可以先用本节的 `agent_telemetry.py` 把脱敏后的结构化 JSONL 落到本地轮转文件或托管轻量观测平台，跑通 `trace_id` 串接和 `unit_economics.py` 周报后再逐步迁移到自建 OpenTelemetry 集群。
+2. **如何防止 LLM-as-Judge 或夜间评测把线上生产预算吃掉？**
+   在网关层强制要求所有调用携带 `env` 标签（`prod` / `staging` / `eval`），为 `eval` 单独设置月度预算上限和并发池，与生产流量物理隔离。
+3. **语义缓存会不会返回过期的业务知识？**
+   会的。因此必须做到两点：① 知识库或工具文档更新时，主动按命名空间失效相关缓存条目；② 把语义缓存限定在短 TTL（例如 15 分钟）且仅用于低时效性 FAQ 与静态规范解释。
+
+## 22.29 实战：Agent 请求级结构化 JSON 日志格式化器（`json_logger.py`） {#sec-ch22-jsonlog}
+
+把散乱的 `print()` 改成带固定 Schema 的单行 JSON 日志（Structured Logging），才能让 Loki、Elasticsearch 或 CloudWatch 按 `trace_id`、`tenant_tier`、`model_id` 和 `error_stage` 秒级检索定位问题。下面给出零依赖格式化器，并在写入前自动截断超长文本字段，避免单条 500 KB 的工具输出撑爆日志采集管道：
+
+```python
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+
+def format_agent_log(
+    level: str,
+    event: str,
+    trace_id: str,
+    fields: dict[str, Any] | None = None,
+    max_field_chars: int = 512,
+) -> str:
+    """Produce a compact single-line JSON log entry with bounded field sizes."""
+    record: dict[str, Any] = {
+        "ts": round(time.time(), 3),
+        "level": level.upper(),
+        "event": event,
+        "trace_id": trace_id,
+    }
+    if fields:
+        for key, value in fields.items():
+            if isinstance(value, str) and len(value) > max_field_chars:
+                record[key] = value[:max_field_chars] + "...[TRUNCATED]"
+            else:
+                record[key] = value
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+```
+
+## 22.30 实战：工具调用耗时分解与瓶颈归因器（`latency_breakdown.py`） {#sec-ch22-latency}
+
+当用户抱怨“这个 Agent 好慢，一次要等 25 秒”时，团队最容易凭直觉去换更快的模型；但实际排查后往往发现，LLM 推理只花了 6 秒，另外 19 秒全浪费在某个串行调用的慢数据库或重复冷启动的容器上。通过把单次运行的耗时拆解到 `llm`、`tool`、`rag`、`queue` 与 `overhead` 五个桶里，可以一眼看穿真正的头号瓶颈：
+
+```python
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TimedSegment:
+    category: str  # "llm" | "tool" | "rag" | "queue" | "overhead"
+    duration_ms: float
+    label: str = ""
+
+
+def breakdown_run_latency(segments: list[TimedSegment]) -> dict[str, object]:
+    """Compute share of wall-clock latency spent in each subsystem and highlight bottleneck."""
+    if not segments:
+        return {"total_ms": 0.0, "bottleneck": None, "shares": {}}
+    totals: dict[str, float] = defaultdict(float)
+    for seg in segments:
+        totals[seg.category] += max(0.0, seg.duration_ms)
+    total_ms = sum(totals.values())
+    if total_ms <= 0.0:
+        return {"total_ms": 0.0, "bottleneck": None, "shares": {}}
+
+    shares = {k: round(v / total_ms, 4) for k, v in sorted(totals.items(), key=lambda kv: -kv[1])}
+    top_cat = max(totals.items(), key=lambda kv: kv[1])[0]
+    return {
+        "total_ms": round(total_ms, 2),
+        "totals_ms": {k: round(v, 2) for k, v in totals.items()},
+        "shares": shares,
+        "bottleneck": top_cat,
+    }
+```
+
+## 22.31 实战：多模型价格表版本管理与历史账单重算（`pricing_catalog.py`） {#sec-ch22-pricing}
+
+模型厂商几乎每个季度都在调价，新老版本模型的缓存折扣率也不尽相同。把价格表抽成带生效日期（`effective_date`）的独立配置，既能避免业务代码里到处硬编码魔法数字，也能在财务对账时精准回答“如果上个月把 40% 流量切到新模型，能省多少钱？”（What-if 成本模拟）：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ModelPriceEntry:
+    model_id: str
+    effective_date: str  # YYYY-MM-DD
+    input_per_1m_usd: float
+    cached_input_per_1m_usd: float
+    output_per_1m_usd: float
+
+
+class PricingCatalog:
+    """Versioned model pricing table supporting accurate billing and what-if simulation."""
+
+    def __init__(self, entries: list[ModelPriceEntry]) -> None:
+        self._entries = sorted(entries, key=lambda e: (e.model_id, e.effective_date))
+
+    def get_price(self, model_id: str, as_of_date: str) -> ModelPriceEntry:
+        candidates = [e for e in self._entries if e.model_id == model_id and e.effective_date <= as_of_date]
+        if not candidates:
+            raise KeyError(f"No pricing entry found for model '{model_id}' on or before {as_of_date}")
+        return candidates[-1]
+
+    def calculate_usd(
+        self,
+        model_id: str,
+        as_of_date: str,
+        input_tokens: int,
+        cached_input_tokens: int,
+        output_tokens: int,
+    ) -> float:
+        p = self.get_price(model_id, as_of_date)
+        uncached = max(0, input_tokens - cached_input_tokens)
+        cost = (
+            (uncached / 1_000_000.0) * p.input_per_1m_usd
+            + (cached_input_tokens / 1_000_000.0) * p.cached_input_per_1m_usd
+            + (output_tokens / 1_000_000.0) * p.output_per_1m_usd
+        )
+        return round(cost, 6)
+```
+
+## 22.32 实战：生产配置中心热更新与版本校验（`config_snapshot.py`） {#sec-ch22-config}
+
+调整限流阈值、切换灰度流量比例、调整 `similarity_threshold` 或临时开启降级路由，都不应该需要重新构建镜像并滚动重启整个集群。通过带单调版本号与合法性校验的不可变配置快照（Config Snapshot），可以在秒级完成安全热更新，并在新配置非法时自动保留上一份健康快照：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    version: int
+    canary_ratio: float
+    cache_similarity_threshold: float
+    max_steps_per_run: int
+    enable_frontier_fallback: bool
+
+
+def validate_runtime_config(cfg: RuntimeConfig) -> list[str]:
+    """Validate hot-reloaded Agent runtime settings before swapping active snapshot."""
+    errors: list[str] = []
+    if cfg.version <= 0:
+        errors.append("version must be positive")
+    if not (0.0 <= cfg.canary_ratio <= 1.0):
+        errors.append("canary_ratio must be within [0.0, 1.0]")
+    if not (0.80 <= cfg.cache_similarity_threshold <= 0.995):
+        errors.append("cache_similarity_threshold must be within [0.80, 0.995]")
+    if not (1 <= cfg.max_steps_per_run <= 30):
+        errors.append("max_steps_per_run must be within [1, 30]")
+    return errors
+
+
+class ConfigManager:
+    """Atomic snapshot swapper refusing invalid or downgraded configurations."""
+
+    def __init__(self, initial: RuntimeConfig) -> None:
+        errs = validate_runtime_config(initial)
+        if errs:
+            raise ValueError(f"Invalid initial config: {errs}")
+        self._active = initial
+
+    @property
+    def active(self) -> RuntimeConfig:
+        return self._active
+
+    def try_reload(self, candidate: RuntimeConfig) -> tuple[bool, list[str]]:
+        if candidate.version <= self._active.version:
+            return False, [f"Ignored non-monotonic config version {candidate.version} <= {self._active.version}"]
+        errs = validate_runtime_config(candidate)
+        if errs:
+            return False, errs
+        self._active = candidate
+        return True, []
+```
+
+## 22.33 实战：缓存 ROI 净收益评估器（`cache_roi.py`） {#sec-ch22-cache-roi}
+
+引入语义缓存本身并非零成本——每次未命中都要多算一次 Embedding 向量并消耗 Redis/向量库存储开销。在决定要不要给某个工作流打开语义缓存之前，用盈亏平衡公式快速验算一下即可：只有当**节省下来的 LLM 调用费用大于 Embedding + 存储开销**时，这层缓存才真正划算。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CacheRoiInputs:
+    monthly_queries: int
+    hit_rate: float                  # 0.0..1.0
+    avg_llm_cost_per_query_usd: float
+    embedding_cost_per_query_usd: float
+    monthly_infra_usd: float
+
+
+def compute_semantic_cache_roi(inp: CacheRoiInputs) -> dict[str, float]:
+    """Calculate net monthly savings and break-even hit rate for semantic caching."""
+    saved_llm = inp.monthly_queries * inp.hit_rate * inp.avg_llm_cost_per_query_usd
+    overhead = (inp.monthly_queries * inp.embedding_cost_per_query_usd) + inp.monthly_infra_usd
+    net_savings = saved_llm - overhead
+    denom = inp.monthly_queries * inp.avg_llm_cost_per_query_usd
+    break_even_hit_rate = (overhead / denom) if denom > 0 else 1.0
+    return {
+        "gross_llm_saved_usd": round(saved_llm, 2),
+        "cache_overhead_usd": round(overhead, 2),
+        "net_savings_usd": round(net_savings, 2),
+        "break_even_hit_rate": round(break_even_hit_rate, 4),
+    }
+```
+
+## 22.34 实战：Kubernetes HPA 扩缩容指标与并发算力估算（`capacity_calc.py`） {#sec-ch22-capacity}
+
+传统微服务按 CPU 70% 配置 HPA 自动扩缩容就够了；但 Agent 编排服务大部分时间都在**异步等待远程 LLM 和工具响应（I/O 密集型）**，哪怕并发连接数已经逼近上限，CPU 使用率可能依然只有 18%！因此推荐把 HPA 指标改成**活跃在途任务数（`active_agent_runs`）**或**队列等待延迟（`queue_wait_p95_ms`）**。
+
+```python
+from __future__ import annotations
+
+import math
+
+
+def estimate_required_replicas(
+    peak_arrival_rps: float,
+    avg_run_duration_sec: float,
+    max_concurrency_per_pod: int,
+    headroom_ratio: float = 0.75,
+    min_replicas: int = 2,
+) -> int:
+    """Apply Little's Law (L = lambda * W) with headroom to size Agent API/worker replicas."""
+    if peak_arrival_rps <= 0 or avg_run_duration_sec <= 0 or max_concurrency_per_pod <= 0:
+        return min_replicas
+    avg_inflight = peak_arrival_rps * avg_run_duration_sec
+    safe_capacity_per_pod = max(1.0, max_concurrency_per_pod * headroom_ratio)
+    needed = math.ceil(avg_inflight / safe_capacity_per_pod)
+    return max(min_replicas, needed)
+```
+
+举例来说，若高峰期每秒到达 4 个新任务、平均耗时 18 秒（利特尔法则算出平均在途并发 `L = 72`），每个 Pod 最多稳妥承载 20 个并发 SSE 任务且预留 25% 余量（有效容量 15），那么至少需要 $\lceil 72 / 15 \rceil = 5$ 个副本。
+
+## 22.35 实战：服务化健康探针聚合器（`health_probe.py`） {#sec-ch22-health}
+
+区分 `/livez`（存活探针：进程没死锁就行，绝不检查外部依赖，防止下游抖动把所有正常 Pod 一起重启！）和 `/readyz`（就绪探针：是否正在排水、是否连得上核心检查点库与配置中心）：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class DependencyStatus:
+    name: str
+    healthy: bool
+    critical: bool
+
+
+def evaluate_readiness(draining: bool, deps: list[DependencyStatus]) -> tuple[int, dict[str, object]]:
+    """Return HTTP status (200/503) and structured readiness payload."""
+    if draining:
+        return 503, {"ready": False, "reason": "draining"}
+    failed_critical = [d.name for d in deps if d.critical and not d.healthy]
+    degraded_optional = [d.name for d in deps if (not d.critical) and not d.healthy]
+    if failed_critical:
+        return 503, {
+            "ready": False,
+            "failed_critical": failed_critical,
+            "degraded_optional": degraded_optional,
+        }
+    return 200, {
+        "ready": True,
+        "degraded_optional": degraded_optional,
+    }
+```
+
+## 22.36 深度对比：Agent 观测平台与自建方案选型矩阵 {#sec-ch22-obs-choice}
+
+| 方案类型 | 代表选项 | 优势 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| 轻量文件 + 自研脚本 | 本章 `agent_telemetry.py` + JSONL | 零依赖、易嵌入 CI、隐私完全可控 | 早期原型与单机工具 |
+| 开源 LLM 观测栈 | Langfuse / Arize Phoenix / OpenTelemetry | 原生支持 Trace 瀑布、Prompt 版本与标注回流 | 成长期团队、私有化部署 |
+| 通用企业 APM 扩展 | Datadog / Grafana Tempo + Prometheus | 与现有云基础设施、告警值班体系无缝融合 | 中大型企业统一 SRE 平台 |
+
+## 22.37 实战：月度 FinOps 成本治理复盘报告生成器（`finops_report.py`） {#sec-ch22-finops-report}
+
+每月初给技术负责人和业务方同步一页简明报告，核心永远只讲清楚三件事：**钱花哪了、单任务成本变便宜还是变贵了、下个月最大的省钱机会在哪里**：
+
+```python
+from __future__ import annotations
+
+
+def render_finops_executive_summary(
+    month: str,
+    total_spend_usd: float,
+    prev_spend_usd: float,
+    resolved_tasks: int,
+    prefix_cache_ratio: float,
+    top_saving_lever: str,
+) -> str:
+    """Format a concise monthly FinOps summary for engineering leadership."""
+    delta_pct = ((total_spend_usd - prev_spend_usd) / prev_spend_usd * 100.0) if prev_spend_usd > 0 else 0.0
+    cpr = (total_spend_usd / resolved_tasks) if resolved_tasks > 0 else 0.0
+    lines = [
+        f"### {month} Agent FinOps 月度简报",
+        "",
+        f"- **总支出**：${total_spend_usd:,.2f}（环比 {delta_pct:+.1f}%）",
+        f"- **成功交付任务数**：{resolved_tasks:,}",
+        f"- **单任务交付成本（Cost/Resolved）**：${cpr:.4f}",
+        f"- **前缀缓存命中率**：{prefix_cache_ratio:.1%}",
+        f"- **下月头号优化杠杆**：{top_saving_lever}",
+    ]
+    return "\n".join(lines)
+```
+
+## 22.38 实战：流式首字延迟（TTFT）与吞吐速率统计器（`stream_metrics.py`） {#sec-ch22-stream-metrics}
+
+对于面向人类用户的交互式 Agent，真正决定“觉得快不快”的往往不是总生成耗时，而是 **TTFT（Time to First Token，首字延迟）** 和 **TPS（Tokens Per Second，吐字速率）**。下面这段工具可以无缝挂在 SSE 回调里，每次流式结束自动记录两项核心体验指标：
+
+```python
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class StreamLatencyStats:
+    ttft_ms: float
+    total_ms: float
+    output_tokens: int
+    tokens_per_sec: float
+
+
+class StreamMetricsTimer:
+    """Measures TTFT and streaming output throughput (tokens/sec) for SSE Agent responses."""
+
+    def __init__(self) -> None:
+        self._start = time.perf_counter()
+        self._first_token_at: float | None = None
+        self._tokens = 0
+
+    def on_token_chunk(self, estimated_tokens: int = 1) -> None:
+        if self._first_token_at is None:
+            self._first_token_at = time.perf_counter()
+        self._tokens += max(0, estimated_tokens)
+
+    def finish(self) -> StreamLatencyStats:
+        end = time.perf_counter()
+        total_ms = max(0.01, (end - self._start) * 1000.0)
+        ttft_ms = ((self._first_token_at - self._start) * 1000.0) if self._first_token_at is not None else total_ms
+        decode_sec = max(0.001, (end - (self._first_token_at or self._start)))
+        tps = self._tokens / decode_sec if self._tokens > 0 else 0.0
+        return StreamLatencyStats(
+            ttft_ms=round(ttft_ms, 2),
+            total_ms=round(total_ms, 2),
+            output_tokens=self._tokens,
+            tokens_per_sec=round(tps, 2),
+        )
+```
+
+在产品体验调优中，如果总耗时不变但能把 `ttft_ms` 从 4,200 ms 压到 900 ms（例如通过前置路由精简上下文、关闭不必要的长思考前缀或启用前缀缓存），用户的主观流畅度评分往往会出现立竿见影的提升。
+
+## 22.39 实战：多供应商 API 错误码归一化与退避策略器（`retry_policy.py`） {#sec-ch22-retry}
+
+不同模型供应商返回的限流和服务端错误格式五花八门（有的返回 `429 + Retry-After`，有的返回 `529 Overloaded`，有的则在 `200 OK` 里塞一个流式中断事件）。把错误分类和退避计算统一收口到一份零依赖重试策略器里，可以彻底消除业务代码里到处散落的手写 `time.sleep(2)`：
+
+```python
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+
+RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
+
+
+@dataclass(frozen=True)
+class RetryDecision:
+    should_retry: bool
+    delay_sec: float
+    reason: str
+
+
+def decide_llm_retry(
+    status_code: int,
+    attempt: int,
+    max_attempts: int = 4,
+    base_delay_sec: float = 0.8,
+    max_delay_sec: float = 12.0,
+    retry_after_sec: float | None = None,
+    rng_seed: int | None = None,
+) -> RetryDecision:
+    """Compute jittered exponential backoff respecting Retry-After headers."""
+    if status_code not in RETRYABLE_STATUS_CODES:
+        return RetryDecision(False, 0.0, f"Non-retryable status code {status_code}")
+    if attempt >= max_attempts:
+        return RetryDecision(False, 0.0, f"Exhausted max attempts ({max_attempts})")
+    if retry_after_sec is not None and retry_after_sec > 0:
+        capped = min(retry_after_sec, max_delay_sec)
+        return RetryDecision(True, round(capped, 2), "Honoring server Retry-After")
+
+    rng = random.Random(rng_seed) if rng_seed is not None else random
+    raw = min(max_delay_sec, base_delay_sec * (2 ** max(0, attempt - 1)))
+    jittered = rng.uniform(raw * 0.5, raw)
+    return RetryDecision(True, round(jittered, 2), f"Exponential backoff attempt {attempt}")
+```
+
+## 22.40 实战：工具调用结果压缩与观测脱敏过滤器（`obs_scrubber.py`） {#sec-ch22-scrubber}
+
+把工具返回值送入 OpenTelemetry Span 属性前，直接塞入完整 JSON 不仅可能泄露用户密码或订单隐私，还会让每条 Trace 体积膨胀到数 MB。下面这段过滤器会按字段名自动脱敏敏感键，并把超长列表与字符串裁剪成摘要：
+
+```python
+from __future__ import annotations
+
+from typing import Any
+
+
+SENSITIVE_FIELD_NAMES = frozenset({
+    "password", "token", "secret", "api_key", "authorization", "cookie", "access_key", "private_key",
+})
+
+
+def scrub_for_telemetry(obj: Any, max_str: int = 200, max_items: int = 10, depth: int = 0) -> Any:
+    """Recursively redact sensitive keys and truncate large payloads for observability export."""
+    if depth > 4:
+        return "[MAX_DEPTH]"
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in list(obj.items())[:max_items]:
+            if str(k).lower() in SENSITIVE_FIELD_NAMES:
+                cleaned[str(k)] = "[REDACTED]"
+            else:
+                cleaned[str(k)] = scrub_for_telemetry(v, max_str, max_items, depth + 1)
+        if len(obj) > max_items:
+            cleaned["_truncated_keys"] = len(obj) - max_items
+        return cleaned
+    if isinstance(obj, list):
+        items = [scrub_for_telemetry(x, max_str, max_items, depth + 1) for x in obj[:max_items]]
+        if len(obj) > max_items:
+            items.append(f"[+{len(obj) - max_items} more items]")
+        return items
+    if isinstance(obj, str) and len(obj) > max_str:
+        return obj[:max_str] + f"...[len={len(obj)}]"
+    return obj
+```
+
+## 22.41 实战：模型降本实验 A/B 样本量快速估算器（`ab_power.py`） {#sec-ch22-ab}
+
+当你计划在生产流量里开一个 A/B 实验，验证“把 30% 的常规步骤切到更便宜的中档模型不会让任务解决率下跌超过 2%”时，跑太少样本容易误判。下面的轻量公式给出检测目标最小效应量（MDE）所需的近似每组样本量：
+
+```python
+from __future__ import annotations
+
+import math
+
+
+def estimate_ab_sample_size_per_variant(
+    baseline_rate: float,
+    min_detectable_diff: float,
+    z_alpha: float = 1.96,  # 95% two-sided
+    z_beta: float = 0.84,   # 80% power
+) -> int:
+    """Approximate per-variant sample size for a two-proportion A/B test."""
+    if not (0.0 < baseline_rate < 1.0) or min_detectable_diff <= 0:
+        raise ValueError("Invalid baseline_rate or min_detectable_diff")
+    p1 = baseline_rate
+    p2 = max(0.001, min(0.999, baseline_rate - min_detectable_diff))
+    p_bar = (p1 + p2) / 2.0
+    numerator = ((z_alpha * math.sqrt(2 * p_bar * (1 - p_bar))) + (z_beta * math.sqrt(p1 * (1 - p1) + p2 * (1 - p2)))) ** 2
+    denom = (p1 - p2) ** 2
+    return int(math.ceil(numerator / denom))
+```
+
+## 22.42 生产值班交接模板与 SLA 承诺边界 {#sec-ch22-oncall}
+
+| 告警等级 | 触发条件示例 | 响应 SLA | 第一动作 |
+| :--- | :--- | :--- | :--- |
+| P1（寻呼值班） | Burn Rate `>= 14.4x`、全供应商熔断、DLP 批量泄露 | 15 分钟内介入 | 开启降级路由或冻结异常租户止血 |
+| P2（工作群高优） | 单日成本 Z-score `>= 3.0`、P95 延迟翻倍、DLQ 积压 > 100 | 2 小时内响应 | 检查 `latency_breakdown` 与慢工具依赖 |
+| P3（工单跟进） | 前缀缓存命中率跌破 40%、某类工具 Schema 错误率 > 5% | 下个工作日处理 | 跑 `prefix_lint.py` 与工具描述修订 |
+
+这套分工把“值班半夜保命”“日常巡检优化”和“月度财务对账”三条线理得清清楚楚，让 Agent 平台真正具备与核心生产系统同等水平的运维确定性。
+
+## 22.43 实战：缓存命中率与路由分流占比趋势报告（`routing_audit.py`） {#sec-ch22-routing-audit}
+
+FinOps 优化不是一次性改完就高枕无忧的——随着新业务上线和提示词不断变长，原本 70% 走 `small/mid` 模型的流量可能在两个月后悄悄漂移回 60% 走昂贵的 `frontier` 模型。定期用脚本审计各层级的真实占比与成本贡献，能第一时间发现这种“静默涨价”：
+
+```python
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RouteEvent:
+    tier: str  # "cache" | "small" | "mid" | "frontier"
+    cost_usd: float
+    resolved: bool
+
+
+def summarize_routing_mix(events: list[RouteEvent]) -> dict[str, object]:
+    """Audit request share and spend share across cache and model tiers."""
+    if not events:
+        return {"total_requests": 0, "tiers": {}}
+    total_reqs = len(events)
+    total_cost = sum(e.cost_usd for e in events)
+    counts = Counter(e.tier for e in events)
+    cost_by_tier: dict[str, float] = defaultdict(float)
+    ok_by_tier: dict[str, int] = defaultdict(int)
+
+    for e in events:
+        cost_by_tier[e.tier] += e.cost_usd
+        if e.resolved:
+            ok_by_tier[e.tier] += 1
+
+    tiers: dict[str, dict[str, float]] = {}
+    for tier, cnt in sorted(counts.items()):
+        tiers[tier] = {
+            "request_share": round(cnt / total_reqs, 4),
+            "spend_share": round(cost_by_tier[tier] / total_cost, 4) if total_cost > 0 else 0.0,
+            "resolve_rate": round(ok_by_tier[tier] / cnt, 4),
+            "total_usd": round(cost_by_tier[tier], 4),
+        }
+    return {
+        "total_requests": total_reqs,
+        "total_cost_usd": round(total_cost, 4),
+        "tiers": tiers,
+    }
+```
+
+## 22.44 实战：多租户成本分摊（Chargeback）账单导出器（`chargeback.py`） {#sec-ch22-chargeback}
+
+在共享平台上，如果每个团队只管调用不管付钱，很快就会出现“谁都想把最贵的推理模型开到最大步数”的公地悲剧。按实际用量导出清晰的 CSV 分摊账单，是推动各业务线主动优化提示词与工具描述的最有效制度杠杆：
+
+```python
+from __future__ import annotations
+
+import csv
+import io
+
+
+def export_chargeback_csv(summary_rows: list[dict[str, object]]) -> str:
+    """Serialize UnitEconomicsLedger summary rows into finance-ready CSV text."""
+    buf = io.StringIO()
+    fieldnames = [
+        "tenant_id",
+        "workflow_id",
+        "total_tasks",
+        "resolved_tasks",
+        "resolve_rate",
+        "total_tokens",
+        "total_cost_usd",
+        "cost_per_resolved_usd",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for row in summary_rows:
+        writer.writerow({k: row.get(k, "") for k in fieldnames})
+    return buf.getvalue()
+```
+
+## 22.45 第五篇核心模块全景索引表 {#sec-ch22-part5-index}
+
+| 章节 | 工程主题 | 核心参考脚本 | 核心验收指标 |
+| :--- | :--- | :--- | :--- |
+| 第 20 章 | 自动化评测飞轮 | `trajectory_eval.py`、`judge_calibration.py`、`eval_gate.py`、`eval_replay_harness.py` | 解决率、`pass^3`、Cohen's $\kappa \ge 0.70$、CI 置信区间 |
+| 第 21 章 | 安全纵深防御 | `spotlighting.py`、`tool_authz.py`、`sandbox_guard.py`、`dlp_scanner.py`、`redteam_harness.py` | `ASR <= 2%`、`FPR <= 2%`、哈希链零篡改 |
+| 第 22 章 | 可观测性与 FinOps | `agent_telemetry.py`、`semantic_cache.py`、`cost_router.py`、`canary_gate.py`、`service_drain.py` | TTFT P95、前缀缓存命中率、`Cost/Resolved`、Burn Rate |
+
+## 22.46 实战：跨模型成本—质量切换模拟与回本周期计算（`migration_sim.py`） {#sec-ch22-migration}
+
+当你考虑把线上某条核心工作流从旧旗舰模型迁移到新一代高性价比模型时，工程上需要同时回答两个问题：① 每月预计能节省多少 API 开支？② 迁移研发、补评测集和灰度验证投入的人力成本几个月能够回本？
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class MigrationEstimate:
+    monthly_tasks: int
+    old_cost_per_task_usd: float
+    new_cost_per_task_usd: float
+    engineering_migration_cost_usd: float
+
+
+def simulate_model_migration(est: MigrationEstimate) -> dict[str, float]:
+    """Compute monthly savings, annualized savings, and payback period in months."""
+    monthly_old = est.monthly_tasks * est.old_cost_per_task_usd
+    monthly_new = est.monthly_tasks * est.new_cost_per_task_usd
+    monthly_savings = monthly_old - monthly_new
+    payback_months = (est.engineering_migration_cost_usd / monthly_savings) if monthly_savings > 0 else float("inf")
+    return {
+        "monthly_old_usd": round(monthly_old, 2),
+        "monthly_new_usd": round(monthly_new, 2),
+        "monthly_savings_usd": round(monthly_savings, 2),
+        "annual_savings_usd": round(monthly_savings * 12.0, 2),
+        "payback_months": round(payback_months, 2) if monthly_savings > 0 else -1.0,
+    }
+```
+
+## 22.47 实战：SSE 客户端断线重连退避状态机（`sse_reconnect.py`） {#sec-ch22-reconnect}
+
+前端 Web 或 IDE 插件在弱网环境下消费 SSE 流时，如果服务器短暂重启后客户端立刻以 0 毫秒间隔死循环重连，会形成典型的“惊群效应（Thundering Herd）”。下面实现带最大重试次数、抖动退避和 `Last-Event-ID` 携带的轻量重连决策器：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ReconnectPlan:
+    should_reconnect: bool
+    delay_sec: float
+    last_event_id: int
+
+
+def next_sse_reconnect(
+    attempt: int,
+    last_event_id: int,
+    max_attempts: int = 5,
+    base_delay_sec: float = 0.5,
+    max_delay_sec: float = 10.0,
+) -> ReconnectPlan:
+    """Compute bounded exponential reconnect delay preserving Last-Event-ID cursor."""
+    if attempt >= max_attempts:
+        return ReconnectPlan(False, 0.0, last_event_id)
+    delay = min(max_delay_sec, base_delay_sec * (2 ** max(0, attempt)))
+    return ReconnectPlan(True, round(delay, 2), last_event_id)
+```
+
+配合第 22.15 节的 `SseReplayBuffer`，这套机制能把网络抖动时的流式中断对用户的影响降到最低。
+
+## 22.48 实战：模型服务成本异常分级与自动降级开关（`finops_switch.py`） {#sec-ch22-switch}
+
+当月度消耗异常飙升时，SRE 与平台团队需要一个“一秒钟就能拉下的安全闸刀”——通过集中式 Feature Flag 把非核心工作流无缝切到低成本模型或只读降级模式，而不需要紧急改代码发版：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class FinOpsSwitchState:
+    force_small_model: bool = False
+    disable_semantic_cache: bool = False
+    max_steps_override: int | None = None
+    block_batch_jobs: bool = False
+
+
+def resolve_effective_steps(default_steps: int, switch: FinOpsSwitchState) -> int:
+    """Apply emergency step ceiling when FinOps throttle switch is active."""
+    if switch.max_steps_override is None:
+        return default_steps
+    return max(1, min(default_steps, switch.max_steps_override))
+```
+
+## 22.49 实战：Token 计费误差对账与偏差告警（`billing_reconcile.py`） {#sec-ch22-reconcile}
+
+内部网关自行估算的 Token 数与云端供应商月末真实账单之间，常因为不同分词器版本、流式中断未结算或缓存折扣口径差异而产生 3%–15% 的偏差。每月把两者放进同一个脚本核对，误差超过 5% 就及时更新价格目录或分词估算参数：
+
+```python
+from __future__ import annotations
+
+
+def reconcile_billing(estimated_usd: float, invoice_usd: float, tolerance_ratio: float = 0.05) -> dict[str, object]:
+    """Compare internal telemetry spend estimate against vendor invoice."""
+    if invoice_usd <= 0:
+        return {"ok": estimated_usd <= 0, "diff_usd": round(estimated_usd, 2), "drift_ratio": 0.0}
+    diff = estimated_usd - invoice_usd
+    drift = abs(diff) / invoice_usd
+    return {
+        "ok": drift <= tolerance_ratio,
+        "estimated_usd": round(estimated_usd, 2),
+        "invoice_usd": round(invoice_usd, 2),
+        "diff_usd": round(diff, 2),
+        "drift_ratio": round(drift, 4),
+    }
+```
+
+## 22.50 生产服务化核心 SLO 与 FinOps 成熟度演进表 {#sec-ch22-maturity}
+
+| 成熟度阶段 | 可观测性水平 | FinOps 成本治理 | 发布与容灾 |
+| :--- | :--- | :--- | :--- |
+| L1 起步期 | 单机结构化 JSONL 日志 | 按月看供应商总账单 | 手工全量部署 |
+| L2 规范期 | 全链路 `trace_id` + 6 项 SLO 看板 | 开启前缀缓存与基础 `small/mid` 路由 | 蓝绿/滚动排水 |
+| L3 自治期 | 尾采样 + 双窗口 Burn Rate 告警 | 租户单位经济学账本 + 自动降级熔断 | 10% 金丝雀 + 自动回滚闸门 |
+
+对照这张演进表，团队可以按季度设定清晰的可量化目标，稳步把 Agent 系统从“偶尔能跑的实验项目”打磨为真正经得起生产流量考验的核心基础设施。
+
+## 22.51 本章工程速记：可观测与成本优化五条底线 {#sec-ch22-rules}
+
+在日常研发评审和线上值班复盘时，记住以下五条最容易出收益的底线即可：
+
+1. **先打通 `trace_id`，再谈优化**：没有按 `llm` / `tool` / `rag` 拆开的耗时瀑布图，任何性能优化都是盲人摸象。
+2. **先保前缀缓存，再抠提示词字数**：把静态规则和工具 Schema 钉死在请求头、把时间戳和用户 ID 挪到尾部，往往比删减几百字废话省钱十倍。
+3. **用“单次成功交付成本”替代“每百万 Token 单价”**：强模型一次做对的总账单，经常低于便宜小模型反复重试四轮的消耗。
+4. **把金丝雀自动回滚与会话粘性路由做成默认配置**：发版不是赌博，一旦错误率、延迟或成本超出基线阈值就立刻自动切回稳定版。
+5. **给观测管道本身装上尾采样阀门**：异常、高延迟与安全告警 100% 留存，正常流量按 5% 抽样，避免监控系统的存储账单反客为主。
+
+## 22.52 本章小结与练习 {#sec-ch22-summary}
+
+::: {.callout-note collapse="true" title="自检与练习"}
+1. 为什么把 `user_id` 或 `trace_id` 放进 Prometheus 时序指标标签里会引发灾难性故障？应该把它们放在哪一类遥测信号里？
+2. 解释为什么把 `datetime.now()` 拼在 System Prompt 开头会显著推高生产成本，并给出正确的组装方式。
+3. 在 `cost_router.py` 中，为什么“单任务成本”应该按 `Cost per Resolved Task` 而非单纯的 `$/1k tokens` 来衡量？
+4. 如果某次金丝雀发布只跑了 15 个样本就出现 1 个报错，为什么 `canary_gate.py` 应当返回 `HOLD` 而不是立刻 `ROLLBACK` 或 `PROMOTE`？
+:::
+
+::: {.callout-tip collapse="true" title="练习解答要点与工程提示"}
+1. 高基数标签会导致时间序列数量呈指数级爆炸，耗尽时序数据库内存。`user_id`、`trace_id` 等高基数字段应放在分布式追踪 Span 属性或结构化审计日志中，时序指标只保留有限集合的标签（如 `tenant_tier`、`model_tier`、`status`）。
+2. 大模型供应商的前缀缓存（Prefix Caching）依赖请求头部 Token 序列的精确匹配。任何动态时间戳放在开头都会让整段 System Prompt 与工具定义无法命中缓存；正确做法是固定静态头部，把动态时间信息后置到末尾用户消息或工具返回里。
+3. 便宜但成功率低、重试轮数多的模型往往在总 Token 消耗上远超强模型，导致最终每解决一个真实任务的综合成本反而更高。
+4. 15 个样本的统计方差极大，1 个偶发报错并不能说明真实退化。返回 `HOLD` 等待样本积累到最小门槛（如 50–100 个）后再做判断，能避免误回滚和噪声告警。
+:::

@@ -1,0 +1,64 @@
+# 附录 B：MCP 与 A2A 协议核心字段速查表 {#sec-app-b}
+
+第四篇（第 17–19 章）系统拆解了模型上下文协议（MCP）与智能体间协作协议（A2A）。本附录将高频接口、消息字段与错误码整理为速查表，便于研发与联调时快速核对。
+
+## B.1 MCP（Model Context Protocol）核心原语对照
+
+| 原语类型 | 控制方 | 核心方法 | 典型用途 |
+| --- | --- | --- | --- |
+| `Resources` | 应用 / 用户驱动 | `resources/list`、`resources/read` | 只读文件、数据库 Schema、监控快照等上下文数据源 |
+| `Tools` | 模型驱动（需权限网关） | `tools/list`、`tools/call` | 具备副作用或实时计算能力的外部动作 |
+| `Prompts` | 用户 / 模板驱动 | `prompts/list`、`prompts/get` | 经团队评审的标准化提示词工作流 |
+| `Sampling` | 服务端反向请求 | `sampling/createMessage` | 受控场景下由 MCP Server 向宿主请求模型推理 |
+
+## B.2 A2A（Agent-to-Agent）任务状态机速查
+
+| 状态值 | 是否终态 | 语义 | 上游编排器动作 |
+| --- | --- | --- | --- |
+| `submitted` | 否 | 任务已接收，等待调度 | 记录 `task_id` 并开始轮询或订阅流 |
+| `working` | 否 | 远端 Agent 正在执行 | 渲染增量状态文案，监控超时预算 |
+| `input-required` | 否 | 缺少必要参数或需人工确认 | 挂起子任务并向用户/主控透传提问 |
+| `completed` | 是 | 执行完成并附带产物（Artifacts） | 校验产物 Schema 与权限后合入主流程 |
+| `failed` | 是 | 不可恢复错误 | 归档错误指纹，触发降级或人工升级 |
+| `canceled` | 是 | 任务已被主动中止 | 确认下游清理临时资源与锁 |
+
+## B.3 JSON-RPC 2.0 错误码约定（常用段）
+
+| 错误码 | 名称 | 工程处理建议 |
+| --- | --- | --- |
+| `-32700` | Parse error | 记录原始报文摘要（脱敏），不要无限重试 |
+| `-32600` | Invalid Request | 校验客户端协议版本与必填字段 |
+| `-32601` | Method not found | 刷新服务端能力协商结果（capabilities） |
+| `-32602` | Invalid params | 将 Pydantic 校验错误转写为模型可读提示并允许修复一次 |
+| `-32603` | Internal error | 区分瞬态 5xx 与代码缺陷，仅对幂等操作执行退避重试 |
+
+## B.4 能力协商最小检查脚本（`capability_check.py`）
+
+```python
+from __future__ import annotations
+
+from typing import Dict, List, Set
+
+
+def verify_required_capabilities(
+    server_capabilities: Dict[str, object],
+    required_features: Set[str],
+) -> List[str]:
+    """返回服务端缺失的必需能力列表，空列表表示兼容通过。"""
+    missing: List[str] = []
+    for feature in sorted(required_features):
+        val = server_capabilities.get(feature)
+        if not val:
+            missing.append(feature)
+    return missing
+
+
+def check_mcp_handshake(protocol_version: str, supported_versions: Set[str]) -> bool:
+    return protocol_version in supported_versions
+```
+
+## B.5 MCP 与 A2A 选型边界速记
+
+- 需要**把工具、文档或数据源标准化接入单个 Agent**时，优先采用 **MCP**。
+- 需要**跨团队、跨进程、跨框架编排拥有独立状态与权限的多个 Agent**时，优先采用 **A2A**。
+- 实际企业架构通常同时使用二者：上层用 A2A 连接研发、安全、运维等域内专家 Agent，下层每个专家 Agent 通过 MCP 连接各自的代码仓、CI、工单与监控系统。

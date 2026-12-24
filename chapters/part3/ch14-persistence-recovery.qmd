@@ -1,0 +1,1572 @@
+# 状态持久化、检查点与断点恢复（Mini Coding Agent v5） {#sec-ch14}
+
+::: {.callout-tip}
+## 本章学习目标
+
+读完本章后，你将能够：
+
+1. 准确区分 **对话历史持久化**、**运行时状态快照（Checkpoint）**、**只追加事件日志（WAL）** 与 **工作区文件系统状态（Git Tree）** 四类状态的一致性边界。
+2. 设计并实现基于 SQLite WAL + 内容寻址 Blob 存储的 `PersistenceLayerV5`，支持按步数与高危操作前（R3/R4）触发检查点。
+3. 使用 **幂等键（Idempotency Key）** 与 **副作用账本（Side-Effect Ledger）** 解决 `SIGKILL`、容器 OOM 与网络抖动后的“重复执行外部写操作”灾难。
+4. 构建 **状态谱系（Checkpoint Lineage）** 与 **时间旅行分叉（Time-Travel Fork）** 机制，在测试失败或补丁走偏时精确回退到历史节点并另开分支重试。
+5. 实现 **Schema 版本迁移适配器（Upgrader）** 与 **租约/围栏令牌（Lease & Fencing Token）**，防止多 Worker 并发恢复时的脑裂（Split-Brain）与旧任务回放崩溃。
+:::
+
+## 14.1 为什么内存态 Agent 永远上不了生产 {#sec-ch14-why}
+
+在第 10–13 章中，**Mini Coding Agent** 已经从只会死循环调工具的原型，演进成了拥有九态状态机（v1）、四级上下文压缩（v2）、五阶段工具安全管道（v3）和 HITL 审批与五层纵深防御（v4）的坚固系统。但截至 v4，它仍有一个致命弱点：**所有的运行时状态都躺在单进程内存里**。
+
+只要发生以下任何一种在生产环境中司空见惯的故障，之前花了几十万 Token、运行了 12 分钟、已经通过 80% 单元测试的任务就会瞬间灰飞烟灭：
+
+- **节点弹性缩容或 OOM Kill**：Kubernetes 在夜间将运行着长耗时重构任务的 Pod 驱逐，进程收到 `SIGTERM` 后 30 秒未完成测试套件而被 `SIGKILL`。
+- **上游 API 抖动与网关超时**：在第 18 步等待模型流式返回时，网关返回 `504 Gateway Timeout` 或 TLS 连接重置，客户端未保存第 17 步已执行完的本地修改和上下文压缩摘要。
+- **人工审批长时间挂起（HITL）**：第 13 章设计的 R3/R4 审批卡发到值班工程师飞书后，对方在开会，3 小时后才点击“批准”。如果这 3 小时内服务发布了一次热更新版本，原内存协程早已不存在，批准回调直接返回 `404 Session Not Found`。
+- **确定性复现与事后审计**：安全团队发现上周三凌晨某个仓库多了一行异常配置，需要知道当时第 9 步模型的输入上下文到底是什么。如果只存最终的 `git commit`，你将永久失去推理过程证据。
+
+长程 Agent（Long-Running Agent）的本质不是“一次 RPC 调用”，而是一个**跨进程生命周期、跨人工审批窗口、跨外部副作用的持久化工作流（Durable Workflow）**。本章的核心任务，就是把 Mini Coding Agent 从 v4 升级为 **v5**——赋予它工业级的**状态持久化、检查点、幂等恢复与时间旅行分叉**能力。
+
+## 14.2 持久化架构全景：事件日志、快照与内容寻址存储 {#sec-ch14-arch}
+
+很多团队做 Agent 持久化的第一反应是：“每次对话结束后，把 `messages` 列表 `json.dumps()` 存进数据库不就行了吗？” 这种做法在聊天机器人里勉强能用，在 Coding Agent 里一定会翻车，原因有三点：
+
+1. **状态远不止 `messages`**：一次正在执行的 Coding 任务至少包含九态状态机当前节点、四维预算已消耗量（Token / 步数 / 耗时 / 费用）、KV Cache 稳定的前缀版本、待执行的 `tool_call_id` 队列、挂起的 HITL 审批票据、已加载的工作区文件路径集合，以及**磁盘上已经修改了一半的源代码树哈希（Git Tree Hash）**。
+2. **全量 JSON 写放大严重**：在第 11 章我们看到，单次长任务的上下文可达数十万字符。如果每执行一步都全量覆盖写入一次数据库，不仅磁盘 I/O 暴涨，而且写入中途进程崩溃会留下半截损坏的 JSON 文件。
+3. **只存最新快照无法审计和排障**：覆盖写会抹掉中间决策轨迹，导致事后无法区分“第 5 步模型幻觉了”还是“第 6 步工具截断丢信息了”。
+
+为了兼顾写入性能、崩溃原子性、审计完整性与低恢复延迟，Mini Coding Agent v5 采用数据库领域经典的 **WAL + 周期性快照 + 内容寻址 Blob 存储（CAS）** 三层持久化架构，如 @fig-wal-checkpoint-arch 所示。
+
+![Mini Coding Agent v5 持久化与检查点架构](../../figures/ch14/fig-14-01-wal-checkpoint-arch.jpg){#fig-wal-checkpoint-arch}
+
+这三层各司其职，缺一不可：
+
+- **Append-Only 事件日志（WAL）**：每当状态机发生一次状态增量（`StepStart`、`ModelResponse`、`ToolRequest`、`ToolResult`、`CompactionApplied`、`ApprovalDecision`），先以只追加方式写入 WAL 并确保落盘（`fsync` 或 SQLite `WAL + synchronous=FULL`）。增量日志体积极小、写入极快、天然按单调递增序列号 `seq` 排序。
+- **快照检查点（Snapshot Checkpointer）**：如果每次恢复都要从 `seq=1` 重放一万条事件，恢复时间会不可接受。因此系统按双策略创建完整检查点：① **周期性**（如每完成 $N=5$ 步或累计新增 Token 超过 16k）；② **关键边界前**（如触发 R3/R4 HITL 挂起前、执行批量写文件事务前、或完成一次 L3/L4 上下文压缩后）。
+- **内容寻址 Blob 存储（Artifact Blob Store）**：对于大体积产物——例如 2 MB 的 `pytest` 日志、完整的 `git diff` 补丁、截取的网页 DOM 或截图——绝不直接塞进 SQLite 行或 WAL 记录里。而是先计算 `SHA-256` 哈希，将原始字节写入内容寻址目录 `blobs/ab/cdef...`，WAL 和快照里只存轻量引用 `{"blob_sha256": "...", "size_bytes": 204810, "mime": "text/plain"}`。这既自动实现了跨检查点去重，也保证了控制面数据库始终轻量迅捷。
+
+::: {.callout-important}
+## 持久化一致性铁律：状态与工作区必须成对提交
+
+对于普通对话 Agent，检查点只需记录内存字典。但对于 **Coding Agent**，检查点 $C_k$ 必须同时锚定**控制面状态哈希**与**数据面工作区树哈希（`git write-tree` 返回的 tree SHA-1/SHA-256）**。否则一旦把 Agent 的对话状态回退到第 5 步，而磁盘上的 `src/app.py` 还停留在第 12 步被改坏的版本，模型就会在“记忆里的旧代码”和“磁盘上的新代码”之间彻底精神分裂。
+:::
+
+## 14.3 存储后端选型：JSONL、SQLite WAL 与 PostgreSQL {#sec-ch14-storage}
+
+不同规模的部署阶段应当选择不同的存储后端，不要在单机 CLI 工具里强上分布式数据库，也不要在多副本云端集群里裸写本地 JSONL。下表给出四项关键维度的工程对比：
+
+| 维度 | 本地 JSONL 文件 | SQLite（WAL 模式） | PostgreSQL + 对象存储 |
+| :--- | :--- | :--- | :--- |
+| **适用场景** | 单机开发调试、离线评测回放 | **单机 CLI / 桌面端 v5 默认推荐** | 多租户 SaaS、K8s 多副本 Worker 集群 |
+| **崩溃原子性** | 需手工处理尾行截断与 `fsync` | **原生事务保证 + 校验和** | 原生 ACID + 多副本复制 |
+| **并发读写能力** | 极弱（需外部文件锁） | 单写多读（读写不阻塞） | 高并发多写多读（支持 `SKIP LOCKED`） |
+| **按条件检索** | 需全文件扫描 | 支持二级索引（按 `run_id`, `seq`, `status`） | 强查询 + JSONB 索引 + TTL 分区 |
+| **大对象处理** | 外置目录文件 | 外置 CAS Blob 目录 | S3 / GCS / MinIO 内容寻址 |
+| **运维成本** | 零 | 零（随进程内嵌） | 中等（需连接池、备份与迁移） |
+
+在 Mini Coding Agent v5 中，我们抽象出统一的存储接口，默认使用 **SQLite WAL 模式** 落地单机版参考实现，并确保所有 SQL 结构可平滑映射至 PostgreSQL。特别要注意 SQLite 的两个生产级配置参数：
+
+- `PRAGMA journal_mode = WAL;`：允许恢复引擎或观测面板在写入进行的同时安全读取最新快照。
+- `PRAGMA synchronous = FULL;`：虽然比 `NORMAL` 略慢，但在宿主机断电或内核 Panic 时能确保已提交的 WAL 帧绝不丢失，对副作用账本至关重要。
+- `PRAGMA busy_timeout = 5000;`：在短时并发争抢写锁时自动退避重试 5 秒，避免直接抛出 `OperationalError: database is locked`。
+
+## 14.4 实战：实现 Append-Only WAL 事件存储（`wal_store.py`） {#sec-ch14-wal-code}
+
+下面我们编写 v5 的第一个核心模块 `wal_store.py`。它提供严格单调递增的 `seq` 分配、基于 `(run_id, seq)` 的唯一索引约束、事件校验和（防止磁盘静默比特翻转），以及基于 JSONL 导出的可移植审计视图。
+
+```python
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+
+@dataclass(frozen=True)
+class WalEvent:
+    run_id: str
+    seq: int
+    event_type: str
+    payload: dict[str, Any]
+    ts_ms: int
+    payload_sha256: str
+    schema_version: int = 2
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _canonical_json(data: dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _sha256_str(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+class SqliteWalStore:
+    """Append-only Write-Ahead Event Log backed by SQLite in WAL mode."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._init_pragmas_and_schema()
+
+    def _init_pragmas_and_schema(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA synchronous=FULL;")
+        cur.execute("PRAGMA busy_timeout=5000;")
+        cur.execute("PRAGMA foreign_keys=ON;")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS wal_events (
+                run_id          TEXT    NOT NULL,
+                seq             INTEGER NOT NULL,
+                event_type      TEXT    NOT NULL,
+                payload_json    TEXT    NOT NULL,
+                payload_sha256  TEXT    NOT NULL,
+                schema_version  INTEGER NOT NULL DEFAULT 2,
+                ts_ms           INTEGER NOT NULL,
+                PRIMARY KEY (run_id, seq)
+            );
+            """
+        )
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_wal_events_type_ts
+            ON wal_events (run_id, event_type, ts_ms);
+            """
+        )
+
+    def append(
+        self,
+        run_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        schema_version: int = 2,
+        expected_seq: Optional[int] = None,
+    ) -> WalEvent:
+        """Atomically assign next seq (or verify expected_seq) and commit."""
+        canonical = _canonical_json(payload)
+        digest = _sha256_str(canonical)
+        ts_ms = int(time.time() * 1000)
+
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM wal_events WHERE run_id = ?;",
+                (run_id,),
+            ).fetchone()
+            next_seq = int(row["max_seq"]) + 1
+            if expected_seq is not None and next_seq != expected_seq:
+                raise RuntimeError(
+                    f"WAL sequence conflict for run={run_id}: expected {expected_seq}, got {next_seq}"
+                )
+            self._conn.execute(
+                """
+                INSERT INTO wal_events
+                    (run_id, seq, event_type, payload_json, payload_sha256, schema_version, ts_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?);
+                """,
+                (run_id, next_seq, event_type, canonical, digest, schema_version, ts_ms),
+            )
+            self._conn.execute("COMMIT;")
+        except Exception:
+            self._conn.execute("ROLLBACK;")
+            raise
+
+        return WalEvent(
+            run_id=run_id,
+            seq=next_seq,
+            event_type=event_type,
+            payload=payload,
+            ts_ms=ts_ms,
+            payload_sha256=digest,
+            schema_version=schema_version,
+        )
+
+    def iter_since(
+        self, run_id: str, after_seq: int = 0, verify_checksum: bool = True
+    ) -> Iterator[WalEvent]:
+        """Stream events strictly after `after_seq` in ascending order."""
+        rows = self._conn.execute(
+            """
+            SELECT run_id, seq, event_type, payload_json, payload_sha256, schema_version, ts_ms
+            FROM wal_events
+            WHERE run_id = ? AND seq > ?
+            ORDER BY seq ASC;
+            """,
+            (run_id, after_seq),
+        ).fetchall()
+        for r in rows:
+            raw = r["payload_json"]
+            if verify_checksum and _sha256_str(raw) != r["payload_sha256"]:
+                raise ValueError(
+                    f"Corrupted WAL payload detected at run={run_id} seq={r['seq']}"
+                )
+            yield WalEvent(
+                run_id=r["run_id"],
+                seq=int(r["seq"]),
+                event_type=r["event_type"],
+                payload=json.loads(raw),
+                ts_ms=int(r["ts_ms"]),
+                payload_sha256=r["payload_sha256"],
+                schema_version=int(r["schema_version"]),
+            )
+
+    def latest_seq(self, run_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM wal_events WHERE run_id = ?;",
+            (run_id,),
+        ).fetchone()
+        return int(row["max_seq"])
+
+    def export_jsonl(self, run_id: str, output_path: str | Path) -> int:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        count = 0
+        with out.open("w", encoding="utf-8") as f:
+            for ev in self.iter_since(run_id, after_seq=0, verify_checksum=True):
+                f.write(json.dumps(ev.to_dict(), ensure_ascii=False) + "\n")
+                count += 1
+        return count
+
+    def close(self) -> None:
+        self._conn.close()
+```
+
+这段实现中有两个极其关键的工程细节：
+- **`BEGIN IMMEDIATE`**：在读出 `MAX(seq)` 之前立即获取 SQLite 写锁，从根源上杜绝两个线程同时读到同一个 `max_seq` 然后撞主键的竞态条件。
+- **`expected_seq` 乐观并发检查**：当未来多个恢复实例可能竞争同一个 `run_id` 时，只要传入预期序列号就能第一时间捕获冲突，拒绝脏写。
+
+## 14.5 实战：内容寻址 Blob 存储（`artifact_blob_store.py`） {#sec-ch14-blob}
+
+为了防止大日志、测试输出和长代码文件拖垮 WAL 与快照表，下面实现内容寻址存储（Content-Addressed Storage, CAS）。写入时采用 **写临时文件 → `fsync` → 原子 `os.replace()`**，保证即使在写入瞬间掉电，也绝不会留下内容不完整的 Blob 文件。
+
+```python
+from __future__ import annotations
+
+import hashlib
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class BlobRef:
+    sha256: str
+    size_bytes: int
+    mime_type: str = "application/octet-stream"
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "blob_sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+            "mime_type": self.mime_type,
+        }
+
+
+class ArtifactBlobStore:
+    """Immutable content-addressed blob store with atomic writes."""
+
+    def __init__(self, root_dir: str | Path) -> None:
+        self.root = Path(root_dir)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _path_for(self, sha256_hex: str) -> Path:
+        if len(sha256_hex) != 64 or not all(c in "0123456789abcdef" for c in sha256_hex):
+            raise ValueError(f"Invalid SHA-256 hex digest: {sha256_hex}")
+        return self.root / sha256_hex[:2] / sha256_hex[2:]
+
+    def put_bytes(self, data: bytes, mime_type: str = "application/octet-stream") -> BlobRef:
+        digest = hashlib.sha256(data).hexdigest()
+        target = self._path_for(digest)
+        if target.exists():
+            return BlobRef(sha256=digest, size_bytes=len(data), mime_type=mime_type)
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp_")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, target)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+        return BlobRef(sha256=digest, size_bytes=len(data), mime_type=mime_type)
+
+    def put_text(self, text: str, mime_type: str = "text/plain; charset=utf-8") -> BlobRef:
+        return self.put_bytes(text.encode("utf-8"), mime_type=mime_type)
+
+    def get_bytes(self, sha256_hex: str, verify: bool = True) -> bytes:
+        path = self._path_for(sha256_hex)
+        if not path.exists():
+            raise FileNotFoundError(f"Blob not found: {sha256_hex}")
+        raw = path.read_bytes()
+        if verify and hashlib.sha256(raw).hexdigest() != sha256_hex:
+            raise ValueError(f"Blob integrity check failed for {sha256_hex}")
+        return raw
+
+    def get_text(self, sha256_hex: str, verify: bool = True) -> str:
+        return self.get_bytes(sha256_hex, verify=verify).decode("utf-8")
+
+    def exists(self, sha256_hex: str) -> bool:
+        return self._path_for(sha256_hex).exists()
+```
+
+### 14.5.1 垃圾回收（GC）与保留策略
+
+内容寻址 Blob 存储是不可变（Immutable）的，但随着数千次任务运行，磁盘空间会持续增长。生产环境中采用**标记-清扫（Mark-and-Sweep）**策略进行离线 GC：
+1. 先筛选出所有仍处于保留窗口内（如最近 30 天，或被标记为 `pinned=1` 的关键事故样本）的快照与 WAL 事件。
+2. 扫描其中的所有 `blob_sha256` 引用，构建可达集合 `reachable_set`。
+3. 仅删除**不在 `reachable_set` 中**且**文件 `mtime` 早于宽限期（如 24 小时）**的 Blob 文件。加入 24 小时宽限期是为了防止正在执行、尚未完成 WAL 提交的新 Blob 被并发 GC 误删。
+
+## 14.6 实战：检查点管理器与工作区树绑定（`checkpoint_manager.py`） {#sec-ch14-checkpoint}
+
+现在实现 `CheckpointManager`。它不仅把控制面的 `RunState` 序列化为检查点，还记录 `parent_checkpoint_id`（形成有向无环谱系 DAG）、`wal_seq`（精确对齐增量日志水位线）以及 `git_tree_hash`（锁定工作区代码状态）。
+
+```python
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+
+@dataclass(frozen=True)
+class CheckpointRecord:
+    checkpoint_id: str
+    run_id: str
+    parent_checkpoint_id: Optional[str]
+    wal_seq: int
+    step_index: int
+    fsm_state: str
+    reason: str
+    git_tree_hash: Optional[str]
+    state_json: str
+    state_sha256: str
+    schema_version: int
+    ts_ms: int
+
+    def load_state(self) -> dict[str, Any]:
+        return json.loads(self.state_json)
+
+
+def capture_git_tree_hash(repo_dir: str | Path) -> Optional[str]:
+    """Capture workspace tree hash without polluting HEAD or branch history."""
+    repo = Path(repo_dir)
+    if not (repo / ".git").exists():
+        return None
+    try:
+        # Use a temporary index file so the user's staging area stays untouched.
+        import os, tempfile
+        with tempfile.NamedTemporaryFile(prefix="agent_idx_", delete=False) as tf:
+            tmp_idx = tf.name
+        try:
+            env = {**os.environ, "GIT_INDEX_FILE": tmp_idx}
+            subprocess.run(
+                ["git", "read-tree", "HEAD"], cwd=repo, env=env,
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            subprocess.run(
+                ["git", "add", "-A"], cwd=repo, env=env,
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            out = subprocess.check_output(
+                ["git", "write-tree"], cwd=repo, env=env, stderr=subprocess.DEVNULL
+            )
+            return out.decode("utf-8").strip()
+        finally:
+            if os.path.exists(tmp_idx):
+                os.unlink(tmp_idx)
+    except Exception:
+        return None
+
+
+class CheckpointManager:
+    """Manages immutable state snapshots paired with WAL watermarks and Git trees."""
+
+    def __init__(self, db_path: str | Path, snapshot_interval_steps: int = 5) -> None:
+        self.db_path = Path(db_path)
+        self.snapshot_interval_steps = snapshot_interval_steps
+        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA synchronous=FULL;")
+        cur.execute("PRAGMA busy_timeout=5000;")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                checkpoint_id        TEXT    PRIMARY KEY,
+                run_id               TEXT    NOT NULL,
+                parent_checkpoint_id TEXT,
+                wal_seq              INTEGER NOT NULL,
+                step_index           INTEGER NOT NULL,
+                fsm_state            TEXT    NOT NULL,
+                reason               TEXT    NOT NULL,
+                git_tree_hash        TEXT,
+                state_json           TEXT    NOT NULL,
+                state_sha256         TEXT    NOT NULL,
+                schema_version       INTEGER NOT NULL DEFAULT 2,
+                ts_ms                INTEGER NOT NULL
+            );
+            """
+        )
+        cur.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_checkpoints_run_seq
+            ON checkpoints (run_id, wal_seq DESC);
+            """
+        )
+
+    def should_snapshot(self, step_index: int, reason_hint: Optional[str] = None) -> bool:
+        if reason_hint in {"pre_hitl", "pre_high_risk_tool", "post_compaction", "terminal"}:
+            return True
+        return step_index > 0 and (step_index % self.snapshot_interval_steps == 0)
+
+    def save(
+        self,
+        run_id: str,
+        wal_seq: int,
+        step_index: int,
+        fsm_state: str,
+        state: dict[str, Any],
+        reason: str = "periodic",
+        parent_checkpoint_id: Optional[str] = None,
+        git_tree_hash: Optional[str] = None,
+        schema_version: int = 2,
+    ) -> CheckpointRecord:
+        ckpt_id = f"ckpt_{uuid.uuid4().hex[:12]}"
+        canonical = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        ts_ms = int(time.time() * 1000)
+
+        self._conn.execute(
+            """
+            INSERT INTO checkpoints (
+                checkpoint_id, run_id, parent_checkpoint_id, wal_seq, step_index,
+                fsm_state, reason, git_tree_hash, state_json, state_sha256,
+                schema_version, ts_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                ckpt_id, run_id, parent_checkpoint_id, wal_seq, step_index,
+                fsm_state, reason, git_tree_hash, canonical, digest,
+                schema_version, ts_ms,
+            ),
+        )
+        return CheckpointRecord(
+            checkpoint_id=ckpt_id,
+            run_id=run_id,
+            parent_checkpoint_id=parent_checkpoint_id,
+            wal_seq=wal_seq,
+            step_index=step_index,
+            fsm_state=fsm_state,
+            reason=reason,
+            git_tree_hash=git_tree_hash,
+            state_json=canonical,
+            state_sha256=digest,
+            schema_version=schema_version,
+            ts_ms=ts_ms,
+        )
+
+    def _row_to_record(self, r: sqlite3.Row, verify: bool = True) -> CheckpointRecord:
+        if verify and hashlib.sha256(r["state_json"].encode("utf-8")).hexdigest() != r["state_sha256"]:
+            raise ValueError(f"Corrupted checkpoint state: {r['checkpoint_id']}")
+        return CheckpointRecord(
+            checkpoint_id=r["checkpoint_id"],
+            run_id=r["run_id"],
+            parent_checkpoint_id=r["parent_checkpoint_id"],
+            wal_seq=int(r["wal_seq"]),
+            step_index=int(r["step_index"]),
+            fsm_state=r["fsm_state"],
+            reason=r["reason"],
+            git_tree_hash=r["git_tree_hash"],
+            state_json=r["state_json"],
+            state_sha256=r["state_sha256"],
+            schema_version=int(r["schema_version"]),
+            ts_ms=int(r["ts_ms"]),
+        )
+
+    def get(self, checkpoint_id: str, verify: bool = True) -> Optional[CheckpointRecord]:
+        row = self._conn.execute(
+            "SELECT * FROM checkpoints WHERE checkpoint_id = ?;", (checkpoint_id,)
+        ).fetchone()
+        return self._row_to_record(row, verify=verify) if row else None
+
+    def latest(self, run_id: str, verify: bool = True) -> Optional[CheckpointRecord]:
+        row = self._conn.execute(
+            """
+            SELECT * FROM checkpoints
+            WHERE run_id = ?
+            ORDER BY wal_seq DESC, ts_ms DESC
+            LIMIT 1;
+            """,
+            (run_id,),
+        ).fetchone()
+        return self._row_to_record(row, verify=verify) if row else None
+
+    def close(self) -> None:
+        self._conn.close()
+```
+
+注意 `capture_git_tree_hash()` 里非常巧妙的工程技巧：它通过设置临时环境变量 `GIT_INDEX_FILE` 调 `git read-tree HEAD && git add -A && git write-tree`，既捕获了当前包含未暂存修改和新增文件的**完整工作区树哈希**，又完全不污染用户原本的 `.git/index` 暂存区，也不产生任何多余的 Commit！
+
+## 14.7 崩溃恢复与幂等性：防止“重放导致双倍副作用” {#sec-ch14-idempotency}
+
+有了 WAL 和快照后，恢复看似简单——读出最新快照，重放之后的 WAL 事件就行。但在真实工程里，最恐怖的事故往往发生在**恢复的那一瞬间**：
+
+假设 Worker A 在执行第 3 步 `call_tool("create_pr", ...)` 时，PR 已经成功创建在了 GitHub 上，但 Worker A 还没来得及把 `ToolResult` 写入 WAL，宿主机就被 `SIGKILL` 杀死了。3 秒后 Worker B 启动，读取快照 $S_2$，重放 WAL 发现第 3 步只有 `ToolRequest` 没有 `ToolResult`。如果 Worker B 傻傻地重新执行一次 `create_pr`，仓库里就会多出两个一模一样的 PR——如果是 `db_migrate`、`send_email` 或 `cloud_deploy`，后果不堪设想。
+
+@fig-crash-recovery-idempotency 展示了引入 **外部副作用守卫（Idempotency Key Table）** 后的标准崩溃恢复时序。
+
+![崩溃恢复与幂等性去重时序](../../figures/ch14/fig-14-02-crash-recovery-idempotency.jpg){#fig-crash-recovery-idempotency}
+
+工程上处理未知结果（In-Flight Ambiguous Call）必须按**工具的幂等属性**分级处理：
+
+| 工具分类 | 典型例子 | 崩溃后发现只有 `ToolRequest` 无 `ToolResult` 时的策略 |
+| :--- | :--- | :--- |
+| **纯只读（Read-Only / Pure）** | `read_file`, `grep_search`, `git_diff` | 直接安全重放执行，无需查幂等表 |
+| **天然幂等写（Idempotent Write）** | `write_file(path, content)`（基于预期 SHA-256）, `git checkout` | 检查目标状态哈希；若已达成则直接补写 `ToolResult`，否则重试 |
+| **有键非幂等写（Keyed Side-Effect）** | `create_pr`, `post_comment`, `trigger_ci` | 携带确定性 `idempotency_key = sha256(run_id:step:tool_call_id)` 查账本；若已提交则返回缓存结果，否则调远端查询接口反查确认 |
+| **不可逆高危写（Non-Idempotent R4）** | `drop_table`, `prod_deploy`, `rm_external` | **严禁自动重试！** 自动挂起为 `NEEDS_HUMAN_RECONCILE`，交由人工确认真实外部状态 |
+
+### 14.7.1 实战：幂等副作用账本（`idempotency_guard.py`）
+
+```python
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+
+def make_idempotency_key(run_id: str, step_index: int, tool_call_id: str) -> str:
+    raw = f"{run_id}:{step_index}:{tool_call_id}".encode("utf-8")
+    return f"idem_{hashlib.sha256(raw).hexdigest()[:24]}"
+
+
+@dataclass(frozen=True)
+class LedgerOutcome:
+    status: str  # "completed" | "in_progress" | "failed" | "reconcile_required"
+    cached_result: Optional[dict[str, Any]]
+    replayed: bool
+
+
+class IdempotencyGuard:
+    """Durable side-effect ledger preventing duplicate external tool execution."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA synchronous=FULL;")
+        cur.execute("PRAGMA busy_timeout=5000;")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS side_effect_ledger (
+                idempotency_key TEXT    PRIMARY KEY,
+                run_id          TEXT    NOT NULL,
+                tool_name       TEXT    NOT NULL,
+                risk_level      TEXT    NOT NULL,
+                args_sha256     TEXT    NOT NULL,
+                status          TEXT    NOT NULL,
+                result_json     TEXT,
+                updated_ms      INTEGER NOT NULL
+            );
+            """
+        )
+
+    def execute_once(
+        self,
+        idempotency_key: str,
+        run_id: str,
+        tool_name: str,
+        risk_level: str,
+        args: dict[str, Any],
+        executor: Callable[[], dict[str, Any]],
+        allow_retry_if_in_progress: bool = False,
+    ) -> LedgerOutcome:
+        args_hash = hashlib.sha256(
+            json.dumps(args, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        now_ms = int(time.time() * 1000)
+
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM side_effect_ledger WHERE idempotency_key = ?;",
+                (idempotency_key,),
+            ).fetchone()
+
+            if row is not None:
+                if row["args_sha256"] != args_hash:
+                    self._conn.execute("ROLLBACK;")
+                    raise ValueError(
+                        f"Idempotency key reused with mismatched args: {idempotency_key}"
+                    )
+                if row["status"] == "completed":
+                    cached = json.loads(row["result_json"]) if row["result_json"] else {}
+                    self._conn.execute("COMMIT;")
+                    return LedgerOutcome("completed", cached, replayed=True)
+                if row["status"] == "in_progress":
+                    if not allow_retry_if_in_progress or risk_level in {"R3", "R4"}:
+                        self._conn.execute("COMMIT;")
+                        return LedgerOutcome("reconcile_required", None, replayed=False)
+                # Otherwise allow retry after updating timestamp
+                self._conn.execute(
+                    "UPDATE side_effect_ledger SET status='in_progress', updated_ms=? WHERE idempotency_key=?;",
+                    (now_ms, idempotency_key),
+                )
+                self._conn.execute("COMMIT;")
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO side_effect_ledger
+                        (idempotency_key, run_id, tool_name, risk_level, args_sha256, status, updated_ms)
+                    VALUES (?, ?, ?, ?, ?, 'in_progress', ?);
+                    """,
+                    (idempotency_key, run_id, tool_name, risk_level, args_hash, now_ms),
+                )
+                self._conn.execute("COMMIT;")
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK;")
+            raise
+
+        # Execute external side effect outside the DB lock
+        try:
+            result = executor()
+        except Exception:
+            self._conn.execute(
+                "UPDATE side_effect_ledger SET status='failed', updated_ms=? WHERE idempotency_key=?;",
+                (int(time.time() * 1000), idempotency_key),
+            )
+            raise
+
+        self._conn.execute(
+            """
+            UPDATE side_effect_ledger
+            SET status='completed', result_json=?, updated_ms=?
+            WHERE idempotency_key=?;
+            """,
+            (json.dumps(result, ensure_ascii=False), int(time.time() * 1000), idempotency_key),
+        )
+        return LedgerOutcome("completed", result, replayed=False)
+
+    def close(self) -> None:
+        self._conn.close()
+```
+
+请特别留意第 80 行的**关键防护**：`if row["args_sha256"] != args_hash: raise ValueError(...)`。在 Stripe、AWS 等成熟的支付与云 API 设计中，这叫 **Idempotency Key Payload Binding**——防止有 Bug 的重试代码拿同一个幂等键偷偷传入了不同参数，造成静默数据错乱。同时，真实外部 `executor()` 严格在数据库事务提交、释放写锁**之后**执行，避免慢 I/O 把整个 SQLite 库锁死。
+
+## 14.8 多 Worker 竞争与脑裂防护：租约与围栏令牌 {#sec-ch14-fencing}
+
+在云端集群部署时，常出现一种经典故障：**网络分区导致假死（Stale Worker）**。Worker A 遭遇了长达 20 秒的 Python GC 停顿或宿主机网络瞬断，调度器以为它死了，于是拉起了 Worker B 接管同一个 `run_id`。紧接着 Worker A 苏醒了，它和 Worker B 同时往同一个仓库里写补丁、往同一个 WAL 里发状态更新——这就是分布式系统里的**脑裂（Split-Brain）**。
+
+解决脑裂的标准武器是 **租约（Lease）+ 单调递增围栏令牌（Fencing Token）**：
+1. 每次 Worker 接管任务时，必须在数据库内通过原子 CAS 更新 `run_leases` 表：只有当前租约已过期（`lease_expires_ms < now`）才能接管，并将 `fencing_token` 自增 1。
+2. Worker 在执行任何检查点提交、WAL 写入或高危工具调用前，必须携带自己的 `fencing_token` 校验是否仍等于数据库里的最新值。
+3. 一旦旧 Worker A 苏醒并试图用过期的 `token=4` 写入，存储层发现当前令牌已是 `5`，直接抛出 `FencingTokenRejected` 强制旧 Worker 自杀退出，从而把并发双写彻底关进笼子。
+
+## 14.9 实战：状态重放与断点恢复引擎（`recovery_engine.py`） {#sec-ch14-recovery}
+
+下面将 `SqliteWalStore`、`CheckpointManager` 和 `SchemaMigrator` 串联起来，实现完整的状态重建逻辑。注意我们专门处理了**第 10 章消息不变量**：如果崩溃发生在一个 `tool_call` 刚发出但未收到 `tool_result` 的窗口，恢复引擎必须把该调用标记为 `pending_reconcile` 或补齐取消占位包，确保发给 LLM API 的消息序列永远合法。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from wal_store import SqliteWalStore, WalEvent
+from checkpoint_manager import CheckpointManager, CheckpointRecord
+
+
+@dataclass
+class RecoveryReport:
+    run_id: str
+    base_checkpoint_id: Optional[str]
+    base_wal_seq: int
+    replayed_events: int
+    final_wal_seq: int
+    in_flight_tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    git_tree_hash: Optional[str] = None
+    state: dict[str, Any] = field(default_factory=dict)
+
+
+def default_reducer(state: dict[str, Any], event: WalEvent) -> dict[str, Any]:
+    """Pure, deterministic reducer mapping (state, WalEvent) -> next_state."""
+    nxt = dict(state)
+    et = event.event_type
+    p = event.payload
+
+    if et == "step_started":
+        nxt["step_index"] = p["step_index"]
+        nxt["fsm_state"] = "THINKING"
+    elif et == "model_response":
+        msgs = list(nxt.get("messages", []))
+        msgs.append(p["message"])
+        nxt["messages"] = msgs
+        nxt["tokens_used"] = nxt.get("tokens_used", 0) + int(p.get("tokens", 0))
+    elif et == "tool_requested":
+        inflight = dict(nxt.get("in_flight_tools", {}))
+        inflight[p["tool_call_id"]] = p
+        nxt["in_flight_tools"] = inflight
+        nxt["fsm_state"] = "EXECUTING_TOOL"
+    elif et == "tool_result":
+        inflight = dict(nxt.get("in_flight_tools", {}))
+        inflight.pop(p["tool_call_id"], None)
+        nxt["in_flight_tools"] = inflight
+        msgs = list(nxt.get("messages", []))
+        msgs.append(p["message"])
+        nxt["messages"] = msgs
+    elif et == "hitl_paused":
+        nxt["fsm_state"] = "WAITING_APPROVAL"
+        nxt["pending_approval_id"] = p["approval_id"]
+    elif et == "hitl_resolved":
+        nxt["fsm_state"] = "EXECUTING_TOOL" if p.get("approved") else "PLANNING"
+        nxt["pending_approval_id"] = None
+    elif et == "compaction_applied":
+        nxt["messages"] = p["compacted_messages"]
+        nxt["compaction_count"] = nxt.get("compaction_count", 0) + 1
+    elif et == "run_finished":
+        nxt["fsm_state"] = p.get("terminal_state", "COMPLETED")
+
+    return nxt
+
+
+class RecoveryEngine:
+    """Reconstructs exact RunState from latest Checkpoint + WAL tail replay."""
+
+    def __init__(
+        self,
+        wal: SqliteWalStore,
+        checkpoints: CheckpointManager,
+        reducer: Callable[[dict[str, Any], WalEvent], dict[str, Any]] = default_reducer,
+        migrator: Optional[Callable[[dict[str, Any], int], dict[str, Any]]] = None,
+    ) -> None:
+        self.wal = wal
+        self.checkpoints = checkpoints
+        self.reducer = reducer
+        self.migrator = migrator
+
+    def recover(self, run_id: str, up_to_seq: Optional[int] = None) -> RecoveryReport:
+        ckpt: Optional[CheckpointRecord] = self.checkpoints.latest(run_id, verify=True)
+        if ckpt is not None and (up_to_seq is None or ckpt.wal_seq <= up_to_seq):
+            state = ckpt.load_state()
+            if self.migrator is not None:
+                state = self.migrator(state, ckpt.schema_version)
+            base_id = ckpt.checkpoint_id
+            base_seq = ckpt.wal_seq
+            tree_hash = ckpt.git_tree_hash
+        else:
+            state = {"run_id": run_id, "step_index": 0, "fsm_state": "INIT", "messages": []}
+            base_id = None
+            base_seq = 0
+            tree_hash = None
+
+        replayed = 0
+        final_seq = base_seq
+        for ev in self.wal.iter_since(run_id, after_seq=base_seq, verify_checksum=True):
+            if up_to_seq is not None and ev.seq > up_to_seq:
+                break
+            state = self.reducer(state, ev)
+            final_seq = ev.seq
+            replayed += 1
+
+        in_flight = list(state.get("in_flight_tools", {}).values())
+        return RecoveryReport(
+            run_id=run_id,
+            base_checkpoint_id=base_id,
+            base_wal_seq=base_seq,
+            replayed_events=replayed,
+            final_wal_seq=final_seq,
+            in_flight_tool_calls=in_flight,
+            git_tree_hash=tree_hash,
+            state=state,
+        )
+```
+
+::: {.callout-warning}
+## Reducer 必须是纯函数（Pure Function）
+
+在 `default_reducer()` 里绝对禁止做任何网络请求、读取系统当前时间 `time.time()`、生成随机 UUID 或读本地磁盘文件。只有当 `reducer(state, event)` 是绝对确定性的纯函数时，同一段 WAL 日志在任何机器、任何时间重放 100 次，才能得到逐比特一致的最终状态。
+:::
+
+## 14.10 时间旅行分叉（Time-Travel Fork）与 Schema 迁移 {#sec-ch14-timetravel}
+
+持久化系统除了用来“抗崩溃”，还有一个对研发工程师极具吸引力的副产品：**时间旅行调试与反事实分叉（Time-Travel Forking）**。
+
+当 Mini Coding Agent 在第 8 步写出了一个错误的补丁导致回归测试挂掉，传统做法是从头重新跑一遍，白白浪费前 7 步搜索代码库和理解上下文的 Token 与时间。而在 v5 的谱系模型中，你可以直接从 `C2` 检查点分叉出一条新分支 `run_id_fork`，注入一条人工纠偏提示（“不要改 `auth_middleware.py`，改为在 `token_parser.py` 里修复过期判定”），从 `C2` 原地继续探索，如 @fig-checkpoint-lineage-fork 所示。
+
+![检查点谱系 DAG、时间旅行分叉与 Schema 迁移](../../figures/ch14/fig-14-03-checkpoint-lineage-fork.jpg){#fig-checkpoint-lineage-fork}
+
+### 14.10.1 实战：Schema 迁移器与分叉器（`schema_migrator.py`）
+
+你的 Agent 代码每个月都在发版，但数据库里可能还躺着三个月前生成的 `schema_version=1` 旧检查点。如果上线新字段时不做兼容升级，老用户的历史会话一恢复就会抛出 `KeyError`。下面实现轻量的链式版本升级器（Chain of Upgraders）与分叉工具函数：
+
+```python
+from __future__ import annotations
+
+import uuid
+from typing import Any, Callable
+
+from checkpoint_manager import CheckpointManager, CheckpointRecord
+
+
+MigrationFn = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+class SchemaMigrator:
+    """Applies sequential deterministic migrations from v_old -> target_version."""
+
+    def __init__(self, target_version: int = 2) -> None:
+        self.target_version = target_version
+        self._steps: dict[int, MigrationFn] = {}
+
+    def register(self, from_version: int, fn: MigrationFn) -> None:
+        self._steps[from_version] = fn
+
+    def migrate(self, state: dict[str, Any], current_version: int) -> dict[str, Any]:
+        if current_version > self.target_version:
+            raise ValueError(
+                f"Cannot downgrade checkpoint from v{current_version} to v{self.target_version}"
+            )
+        cur = dict(state)
+        ver = current_version
+        while ver < self.target_version:
+            fn = self._steps.get(ver)
+            if fn is None:
+                raise KeyError(f"Missing migration step from schema v{ver} -> v{ver + 1}")
+            cur = fn(cur)
+            ver += 1
+        cur["schema_version"] = self.target_version
+        return cur
+
+
+def _migrate_v1_to_v2(state: dict[str, Any]) -> dict[str, Any]:
+    """v1 lacked explicit in_flight_tools map and compaction_count."""
+    nxt = dict(state)
+    nxt.setdefault("in_flight_tools", {})
+    nxt.setdefault("compaction_count", 0)
+    nxt.setdefault("fsm_state", nxt.pop("status", "INIT"))
+    return nxt
+
+
+def build_default_migrator() -> SchemaMigrator:
+    m = SchemaMigrator(target_version=2)
+    m.register(1, _migrate_v1_to_v2)
+    return m
+
+
+def fork_from_checkpoint(
+    checkpoints: CheckpointManager,
+    source_checkpoint_id: str,
+    human_guidance: str,
+    new_run_id: str | None = None,
+) -> CheckpointRecord:
+    """Create a new branch run starting from a historical checkpoint."""
+    src = checkpoints.get(source_checkpoint_id, verify=True)
+    if src is None:
+        raise ValueError(f"Source checkpoint not found: {source_checkpoint_id}")
+
+    fork_run_id = new_run_id or f"run_fork_{uuid.uuid4().hex[:10]}"
+    fork_state = src.load_state()
+    msgs = list(fork_state.get("messages", []))
+    msgs.append({"role": "user", "content": f"[FORK GUIDANCE] {human_guidance}"})
+    fork_state["messages"] = msgs
+    fork_state["forked_from"] = {
+        "run_id": src.run_id,
+        "checkpoint_id": src.checkpoint_id,
+        "wal_seq": src.wal_seq,
+    }
+    return checkpoints.save(
+        run_id=fork_run_id,
+        wal_seq=0,
+        step_index=src.step_index,
+        fsm_state="PLANNING",
+        state=fork_state,
+        reason="time_travel_fork",
+        parent_checkpoint_id=src.checkpoint_id,
+        git_tree_hash=src.git_tree_hash,
+        schema_version=src.schema_version,
+    )
+```
+
+## 14.11 工程演练：混沌测试（Chaos Testing）验证恢复韧性 {#sec-ch14-chaos}
+
+不要等线上真的半夜 OOM 了才第一次验证恢复代码。在 CI 中为 v5 编写一套极简的**确定性混沌故障注入脚本**，每次发版前跑一遍，重点覆盖四个致命窗口：
+
+1. **窗口 A（模型响应落盘前崩溃）**：模拟第 3 步 `model_response` 尚未 `append()` 就抛出 `SystemExit(137)`。恢复后验证：`step_index` 停留在 3，`messages` 未损坏，重新请求模型后任务顺利完成。
+2. **窗口 B（工具执行完成、结果未写 WAL 前崩溃）**：让 `executor()` 真实写出副作用并把账本置为 `completed`，但拦截紧随其后的 `wal.append("tool_result")`。恢复后验证：`IdempotencyGuard` 命中缓存，`executor()` 的真实调用计数严格等于 **1** 而非 2。
+3. **窗口 C（R4 高危操作执行中途崩溃）**：账本停留在 `in_progress`，恢复后验证状态自动流转为 `reconcile_required`，绝不静默重试。
+4. **窗口 D（Schema v1 旧快照升级恢复）**：手工插入一条缺失 `in_flight_tools` 的 v1 快照，验证 `RecoveryEngine` 自动通过 `SchemaMigrator` 完成无损升级。
+
+### 14.11.1 阶段性演化对比：Mini Coding Agent v4 → v5
+
+| 能力维度 | v4（第 13 章） | v5（本章升级后） |
+| :--- | :--- | :--- |
+| **进程重启/OOM 后行为** | 任务状态全丢，从零重跑 | 从最近快照 + WAL 尾段秒级续跑 |
+| **HITL 长时挂起** | 依赖内存协程存活，发版即失联 | 状态落盘 + 异步唤醒，支持跨天审批 |
+| **外部写工具崩溃安全** | 可能重复创建 PR 或重复发消息 | 幂等键账本 + Payload 哈希绑定 |
+| **大日志与测试产物** | 混在上下文或内存列表中 | SHA-256 内容寻址 Blob 存储自动去重 |
+| **调试与错题重试** | 只能重跑全链路 | 锚定 Git Tree 的时间旅行分叉重试 |
+
+## 14.12 持久化与恢复设计 FAQ {#sec-ch14-faq}
+
+1. **“我应该每执行一步都打完整快照吗？”**
+   **不需要。** 完整快照包含压缩后的全量 `messages` 与状态元数据，每步都打快照会导致写放大与存储膨胀。最佳实践是“**每步只写轻量 WAL，每 5 步或在关键边界（R3/R4 前、HITL 挂起前、压缩后）打完整快照**”。恢复时最多重放 4 条事件，延迟通常在数毫秒级，却能节省 70%–85% 的存储写入量。
+2. **“WAL 日志里需要存 API Key 或敏感环境变量吗？”**
+   **绝对禁止。** 持久化层是高价值攻击面，必须在进入 `wal.append()` 之前复用第 12 章的脱敏器（Redactor）剔除密钥、Cookie、Bearer Token 和个人敏感信息。
+3. **“时间旅行分叉时，如果工作区已经往后改了很多文件，怎么恢复磁盘代码？”**
+   **不要在当前工作目录上直接 `git reset --hard`。** 正确做法是用检查点记录的 `git_tree_hash` 检出一个全新的临时目录（或独立 `git worktree`），这样既能安全复现历史现场，又不会冲掉开发者当前正在编辑的未提交代码。下一章（第 15 章）我们将把 `git worktree` 隔离推向极致，构建并发子 Agent 协作池。
+
+
+## 14.13 实战：租约与围栏令牌管理器（`lease_manager.py`） {#sec-ch14-lease-code}
+
+在 14.8 节我们从原理上剖析了多 Worker 并发接管时的脑裂（Split-Brain）风险。下面给出可以直接嵌入 SQLite WAL（或平移至 PostgreSQL `SELECT ... FOR UPDATE SKIP LOCKED`）的完整实现。它提供三项核心保证：**原子抢占（Acquire）**、**心跳续租（Renew）** 与 **基于单调递增 `fencing_token` 的写入校验（Assert Valid Token）**。
+
+```python
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+
+class LeaseConflictError(RuntimeError):
+    """Raised when a worker attempts to acquire a lease held by another live worker."""
+
+
+class FencingTokenRejectedError(RuntimeError):
+    """Raised when a stale worker tries to write using an outdated fencing token."""
+
+
+@dataclass(frozen=True)
+class LeaseGrant:
+    run_id: str
+    worker_id: str
+    fencing_token: int
+    lease_expires_ms: int
+
+
+class RunLeaseManager:
+    """Single-owner distributed lease with monotonic fencing tokens."""
+
+    def __init__(self, db_path: str | Path, default_ttl_ms: int = 30_000) -> None:
+        self.db_path = Path(db_path)
+        self.default_ttl_ms = default_ttl_ms
+        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA synchronous=FULL;")
+        cur.execute("PRAGMA busy_timeout=5000;")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS run_leases (
+                run_id           TEXT    PRIMARY KEY,
+                worker_id        TEXT    NOT NULL,
+                fencing_token    INTEGER NOT NULL,
+                lease_expires_ms INTEGER NOT NULL,
+                updated_ms       INTEGER NOT NULL
+            );
+            """
+        )
+
+    def _now_ms(self) -> int:
+        return int(time.time() * 1000)
+
+    def acquire(
+        self, run_id: str, worker_id: str, ttl_ms: Optional[int] = None
+    ) -> LeaseGrant:
+        ttl = ttl_ms if ttl_ms is not None else self.default_ttl_ms
+        now = self._now_ms()
+        expires = now + ttl
+
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = self._conn.execute(
+                "SELECT worker_id, fencing_token, lease_expires_ms FROM run_leases WHERE run_id = ?;",
+                (run_id,),
+            ).fetchone()
+
+            if row is None:
+                token = 1
+                self._conn.execute(
+                    """
+                    INSERT INTO run_leases (run_id, worker_id, fencing_token, lease_expires_ms, updated_ms)
+                    VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (run_id, worker_id, token, expires, now),
+                )
+            elif int(row["lease_expires_ms"]) <= now or row["worker_id"] == worker_id:
+                token = int(row["fencing_token"]) + 1
+                self._conn.execute(
+                    """
+                    UPDATE run_leases
+                    SET worker_id=?, fencing_token=?, lease_expires_ms=?, updated_ms=?
+                    WHERE run_id=?;
+                    """,
+                    (worker_id, token, expires, now, run_id),
+                )
+            else:
+                self._conn.execute("ROLLBACK;")
+                raise LeaseConflictError(
+                    f"Run {run_id} is actively leased by {row['worker_id']} until {row['lease_expires_ms']}"
+                )
+
+            self._conn.execute("COMMIT;")
+            return LeaseGrant(run_id, worker_id, token, expires)
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK;")
+            raise
+
+    def renew(
+        self, run_id: str, worker_id: str, fencing_token: int, ttl_ms: Optional[int] = None
+    ) -> LeaseGrant:
+        ttl = ttl_ms if ttl_ms is not None else self.default_ttl_ms
+        now = self._now_ms()
+        expires = now + ttl
+
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            row = self._conn.execute(
+                "SELECT worker_id, fencing_token FROM run_leases WHERE run_id = ?;",
+                (run_id,),
+            ).fetchone()
+            if row is None or row["worker_id"] != worker_id or int(row["fencing_token"]) != fencing_token:
+                self._conn.execute("ROLLBACK;")
+                raise FencingTokenRejectedError(
+                    f"Cannot renew lease for {run_id}: stale worker={worker_id} token={fencing_token}"
+                )
+            self._conn.execute(
+                "UPDATE run_leases SET lease_expires_ms=?, updated_ms=? WHERE run_id=?;",
+                (expires, now, run_id),
+            )
+            self._conn.execute("COMMIT;")
+            return LeaseGrant(run_id, worker_id, fencing_token, expires)
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK;")
+            raise
+
+    def assert_valid(self, run_id: str, worker_id: str, fencing_token: int) -> None:
+        now = self._now_ms()
+        row = self._conn.execute(
+            "SELECT worker_id, fencing_token, lease_expires_ms FROM run_leases WHERE run_id = ?;",
+            (run_id,),
+        ).fetchone()
+        if (
+            row is None
+            or row["worker_id"] != worker_id
+            or int(row["fencing_token"]) != fencing_token
+            or int(row["lease_expires_ms"]) <= now
+        ):
+            raise FencingTokenRejectedError(
+                f"Fencing check failed for run={run_id} worker={worker_id} token={fencing_token}"
+            )
+
+    def release(self, run_id: str, worker_id: str, fencing_token: int) -> None:
+        self._conn.execute(
+            "DELETE FROM run_leases WHERE run_id=? AND worker_id=? AND fencing_token=?;",
+            (run_id, worker_id, fencing_token),
+        )
+
+    def close(self) -> None:
+        self._conn.close()
+```
+
+### 14.13.1 租约超时参数（TTL）的工程取值法则
+
+租约 TTL 太短和太长都是灾难：
+- **TTL 太短（如 2 秒）**：一次稍重的 Python GC、宿主机 CPU 抢占或磁盘 `fsync` 抖动就会导致心跳续租延迟，健康 Worker 被误判死亡，引发无谓的抢占风暴和频繁的 `FencingTokenRejectedError`。
+- **TTL 太长（如 10 分钟）**：当某个 Pod 真的发生硬件故障或 OOM Kill 时，用户必须干等 10 分钟任务才能被新 Worker 接管恢复，严重破坏交互体验。
+- **生产经验值**：设置 **`ttl_ms = 30_000`（30 秒）**，后台独立守护线程每 **`ttl / 3 = 10 秒`** 续租一次。这样既能容忍连续两次瞬时网络抖动或短暂卡顿，又能在真实崩溃后 30 秒内完成自动故障转移（Failover）。
+
+## 14.14 持久化层的敏感信息脱敏与加密合规 {#sec-ch14-redaction}
+
+把 Agent 的每一步输入、输出、工具参数和报错日志全量落盘，虽然带来了极强的可观测性与恢复能力，但同时也制造了一个**高浓度敏感信息金库**。在企业真实排查中，最常见的合规事故就是：某次执行 `pytest` 失败打印了完整环境变量字典，或者 `git diff` 不小心扫到了一个硬编码测试 Token，这些明文一旦写进只追加的 `wal_events` 表，就会像幽灵一样永久留在磁盘、备份镜像和导出的审计 JSONL 文件里。
+
+必须在数据进入 `wal_store.append()` **之前**，强行经过一层确定性的 **脱敏前置过滤器（Pre-Persistence Redactor）**。注意，这里的脱敏是**双层权衡**：
+- 对于 API Key、私钥块、JWT、Bearer Token、数据库连接串密码，一律做**不可逆掩码替换**（例如 `sk-***REDACTED:sha256_8***`），保留前 8 位哈希后缀是为了在事后审计时仍能判断“两次请求用的是不是同一把泄露的密钥”，而绝不暴露明文。
+- 对于需要恢复后继续执行的合法状态字段（例如文件路径、代码行号、非敏感参数），原样保留，避免过度脱敏破坏重放正确性。
+
+```python
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import Any
+
+
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+    ("github_pat", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("bearer_token", re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{16,}")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z ]*PRIVATE KEY-----")),
+    ("kv_password", re.compile(r"(?i)(password|passwd|secret|api_key)\s*[:=]\s*['\"]?([^\s'\",;]{6,})['\"]?")),
+)
+
+
+def _fingerprint(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:8]
+
+
+def redact_text(text: str) -> tuple[str, int]:
+    """Replace high-risk secrets with deterministic masked placeholders."""
+    redacted = text
+    hits = 0
+    for label, pattern in _SECRET_PATTERNS:
+        def _repl(match: re.Match[str], lbl: str = label) -> str:
+            nonlocal hits
+            hits += 1
+            raw = match.group(0)
+            return f"<REDACTED:{lbl}:{_fingerprint(raw)}>"
+        redacted = pattern.sub(_repl, redacted)
+    return redacted, hits
+
+
+def redact_payload(obj: Any) -> tuple[Any, int]:
+    """Recursively sanitize dicts/lists/strings prior to WAL or checkpoint persistence."""
+    if isinstance(obj, str):
+        return redact_text(obj)
+    if isinstance(obj, list):
+        total = 0
+        out = []
+        for item in obj:
+            clean, cnt = redact_payload(item)
+            out.append(clean)
+            total += cnt
+        return out, total
+    if isinstance(obj, dict):
+        total = 0
+        out_d: dict[str, Any] = {}
+        for k, v in obj.items():
+            clean, cnt = redact_payload(v)
+            out_d[k] = clean
+            total += cnt
+        return out_d, total
+    return obj, 0
+```
+
+在企业级多租户环境中，还应在这层脱敏之上叠加两项基础设施防护：① **静态加密（Encryption at Rest）**——使用 KMS 托管的数据加密密钥对 SQLite 文件所在的卷（如 EBS/LUKS）及 Blob 目录加密；② **被遗忘权与加密擦除（Crypto-Shredding）**——当某客户要求彻底删除其历史会话数据时，除了清理数据库行，还可以通过销毁该租户专属的加密密钥让所有历史离线备份瞬间不可读。
+
+## 14.15 备份、容灾与 RPO/RTO 指标设计 {#sec-ch14-rpo-rto}
+
+当团队把 Mini Coding Agent v5 推上生产服务后，SRE 团队一定会问两个经典问题：**你们的 RPO（恢复点目标）和 RTO（恢复时间目标）是多少？** 切忌拍脑袋回答“应该都能恢复”。必须根据不同故障场景分别给出可验证的量化口径：
+
+| 故障层级 | 典型触发原因 | 目标 RPO | 目标 RTO | 支撑机制 |
+| :--- | :--- | :--- | :--- | :--- |
+| **单进程崩溃** | OOM Kill、`SIGKILL`、未捕获异常 | **0 条已提交事件** | **< 5 秒** | SQLite `WAL + synchronous=FULL` + 本地快照 |
+| **单容器/单节点宕机** | 宿主机重启、K8s 驱逐 | **0 条已提交事件**（云盘/PG） | **< 35 秒** | 租约 TTL 30s 自动转移 + 幂等账本重放 |
+| **控制面数据逻辑损坏** | 错误发版导致 Reducer/迁移 Bug | **最近一次全量备份前** | **< 15 分钟** | 每小时 WAL 归档 + 不可变对象存储快照 |
+| **可用区（AZ）级故障** | 机房断电或光纤中断 | **< 60 秒**（异步副本） | **< 30 分钟** | 跨 AZ PostgreSQL 流复制 + 跨区 Blob 同步 |
+
+对于使用 SQLite WAL 的单机版或轻量级团队部署，切记**绝不能在数据库正在写入时直接用 `cp` 命令拷贝 `.db` 文件**！这极大概率会拷到一个处于半写入状态、缺失对应 `-wal` 文件的损坏副本。正确的热备份方式是使用 SQLite 原生的 Online Backup API（Python 标准库 `sqlite3.Connection.backup()`）或执行 `VACUUM INTO 'backup_20261223.db';`，它们都能在不阻塞读请求的前提下生成严格一致的单文件快照。
+
+## 14.16 真实故障复盘：一次“幽灵重复建单”事故的完整排查 {#sec-ch14-postmortem}
+
+为了更直观地感受本章机制在真实世界中的威力，我们复盘一次典型的早期线上事故（脱敏整理）。
+
+**事故现象**：某内部工程效能团队上线了一个自动排查告警并向 Jira 提交修复单的 Agent。某晚 Kubernetes 集群进行例行节点滚动升级，一个正在执行第 7 步的任务被 `SIGTERM` 终止并在新节点重启。次日早上值班主管发现，同一个 P1 告警竟然被建了 **4 张一模一样的 Jira 工单**，而且还重复在值班群里 @ 了所有人 4 次。
+
+**根因定位**：
+1. 团队当时只把 `messages` 列表存进了 Redis，且只在**每轮对话完全结束**后才写入一次。
+2. 第 7 步模型同时发出了两个工具调用：`create_jira_issue` 和 `send_slack_alert`。第一个调用 200ms 完成并真实创建了工单，第二个调用发出后遇到节点关闭，HTTP 请求超时未返回。
+3. 因为这轮对话没有全部结束，Redis 没更新，新节点重启后重新拿到第 6 步的上下文，模型再次决定同时调用这两个工具，周而复始直至人为强停。
+
+**引入 v5 后的根治方案**：
+1. **单工具粒度落盘**：每发出一个 `tool_call` 立即写一条 `tool_requested` 到 WAL；每完成一个立即写一条 `tool_result`，不再等整轮对话结束才批量持久化。
+2. **接入 `IdempotencyGuard`**：为 `create_jira_issue` 和 `send_slack_alert` 注入确定性 `idempotency_key = sha256(run_id:step:tool_call_id)`。即使 `send_slack_alert` 崩溃前结果未落盘，恢复引擎也会发现 `create_jira_issue` 在账本中已是 `completed`，直接返回缓存的工单号，绝不重复建单。
+3. **升级为 `reconcile_required` 保护**：对于 `send_slack_alert` 这类无远端查询接口且非幂等的通知动作，崩溃后账本停留在 `in_progress`，恢复引擎不再盲目重发，而是标记为“需人工核对”，彻底终结“凌晨连环轰炸”事故。
+
+## 14.17 性能基准与存储容量估算方法 {#sec-ch14-capacity}
+
+在为生产环境采购磁盘或规划数据库实例规格时，可以用一套极其透明的公式做**容量与 I/O 预算估算**。假设某个内部研发团队有 200 名工程师使用 Mini Coding Agent v5：
+
+- **单次任务平均规模**：20 步完成；每步产生约 3 条 WAL 事件（`step_started` / `model_response` / `tool_result`），共约 60 条 WAL 事件；每 5 步打 1 次快照，加 1 次结束快照，共 5 个快照。
+- **单事件平均体积**：经 CAS Blob 外置后，单条控制面 WAL 记录平均约 `1.8 KB`（60 条 ≈ `108 KB`）；单个快照因包含压缩后上下文约 `45 KB`（5 个 ≈ `225 KB`）。
+- **大产物 Blob 体积**：平均每次任务产生约 `1.2 MB` 的测试日志与 Diff 输出，经 SHA-256 去重后（假设跨重跑重复率 30%），净增约 `0.84 MB`。
+- **日吞吐与月度存储**：假设工作日每天执行 1,500 次任务：
+  - 控制面 DB 日增：$1,500 \times (108 + 225)\text{ KB} \approx 500\text{ MB/天}$，30 天热保留约 **15 GB**（完全可以轻松装进一台极低成本的托管 PostgreSQL 或 NVMe 磁盘）。
+  - Blob 存储日增：$1,500 \times 0.84\text{ MB} \approx 1.26\text{ GB/天}$，30 天热保留约 **38 GB**。
+- **IOPS 与写入延迟**：平均写入频率极低（即使在高峰期 50 并发同时跑，每秒也只需提交约 15–30 个小事务），普通 SSD 即可游刃有余。
+
+这套测算清楚地破除了很多团队“做完整持久化肯定会拖慢性能、撑爆数据库”的误解。真正的瓶颈从来不在 WAL 写入本身，而在于**有没有把大日志正确外置到 CAS Blob 存储**以及**有没有避免把慢外部调用塞进数据库写事务里**。
+
+## 14.18 实战：自动化混沌恢复测试脚本（`chaos_recovery_test.py`） {#sec-ch14-chaos-code}
+
+下面编写一段完全自包含、可直接纳入 pytest 的混沌测试脚本。它用临时 SQLite 数据库真实模拟第 14.11 节中的“窗口 B 崩溃”（外部写操作已真实执行且账本已记为 `completed`，但紧接着的 `wal.append("tool_result")` 尚未发生就崩溃），并断言恢复后副作用计数严格等于 `1`。
+
+```python
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+from wal_store import SqliteWalStore
+from checkpoint_manager import CheckpointManager
+from idempotency_guard import IdempotencyGuard, make_idempotency_key
+from recovery_engine import RecoveryEngine
+
+
+def run_chaos_window_b_demo() -> dict[str, object]:
+    """Simulate crash AFTER side effect succeeds but BEFORE WAL records tool_result."""
+    with tempfile.TemporaryDirectory(prefix="agent_v5_chaos_") as tmp:
+        db_path = Path(tmp) / "agent_state.db"
+        wal = SqliteWalStore(db_path)
+        ckpts = CheckpointManager(db_path, snapshot_interval_steps=2)
+        guard = IdempotencyGuard(db_path)
+
+        run_id = "run_chaos_001"
+        external_calls = {"create_pr": 0}
+
+        def fake_create_pr() -> dict[str, object]:
+            external_calls["create_pr"] += 1
+            return {"pr_number": 42, "url": "https://example.invalid/pr/42"}
+
+        # Step 1 & baseline checkpoint
+        wal.append(run_id, "step_started", {"step_index": 1})
+        ev_req = wal.append(
+            run_id,
+            "tool_requested",
+            {"step_index": 1, "tool_call_id": "tc_pr_1", "name": "create_pr"},
+        )
+        ckpts.save(
+            run_id=run_id,
+            wal_seq=1,
+            step_index=1,
+            fsm_state="THINKING",
+            state={"run_id": run_id, "step_index": 1, "fsm_state": "THINKING", "messages": []},
+            reason="periodic",
+        )
+
+        # Execute external side effect once via IdempotencyGuard
+        idem_key = make_idempotency_key(run_id, 1, "tc_pr_1")
+        out1 = guard.execute_once(
+            idempotency_key=idem_key,
+            run_id=run_id,
+            tool_name="create_pr",
+            risk_level="R3",
+            args={"title": "Fix timeout bug"},
+            executor=fake_create_pr,
+        )
+        assert out1.replayed is False
+        assert external_calls["create_pr"] == 1
+
+        # ---> SIMULATED SIGKILL HERE: wal.append("tool_result") NEVER happened! <---
+        engine = RecoveryEngine(wal, ckpts)
+        report = engine.recover(run_id)
+        assert len(report.in_flight_tool_calls) == 1
+        assert report.in_flight_tool_calls[0]["tool_call_id"] == "tc_pr_1"
+        assert ev_req.seq == 2
+
+        # On recovery, re-invoke through IdempotencyGuard: MUST hit cached result
+        out2 = guard.execute_once(
+            idempotency_key=idem_key,
+            run_id=run_id,
+            tool_name="create_pr",
+            risk_level="R3",
+            args={"title": "Fix timeout bug"},
+            executor=fake_create_pr,
+        )
+        assert out2.replayed is True
+        assert out2.cached_result == {"pr_number": 42, "url": "https://example.invalid/pr/42"}
+        assert external_calls["create_pr"] == 1  # Strictly executed ONCE!
+
+        wal.append(
+            run_id,
+            "tool_result",
+            {
+                "tool_call_id": "tc_pr_1",
+                "message": {"role": "tool", "tool_call_id": "tc_pr_1", "content": str(out2.cached_result)},
+            },
+        )
+        final_report = engine.recover(run_id)
+        assert len(final_report.in_flight_tool_calls) == 0
+
+        wal.close()
+        ckpts.close()
+        guard.close()
+
+        return {
+            "recovered_base_seq": report.base_wal_seq,
+            "replayed_events_before_fix": report.replayed_events,
+            "external_pr_calls": external_calls["create_pr"],
+            "replayed_from_ledger": out2.replayed,
+        }
+```
+
+把类似的四段混沌测试（窗口 A/B/C/D）放进 CI，只需要不到 200 毫秒的执行时间，却能在每次发版前给你极高的工程确定性。
+
+## 14.19 本章延伸工程清单：SQLite WAL 升级到 PostgreSQL 时的五个坑 {#sec-ch14-pg-pitfalls}
+
+当你从单机版 Mini Coding Agent v5 迈向多租户 SaaS 平台，准备把 `wal_store.py` 和 `lease_manager.py` 的底层从 SQLite 迁移到 PostgreSQL 时，提前避开这五个常见深坑：
+
+1. **序列号并发抢占方式不同**：SQLite 的 `BEGIN IMMEDIATE` 会锁住整库写入，因此 `SELECT MAX(seq)+1` 天然安全；但在 PostgreSQL 默认的 `READ COMMITTED` 隔离级别下，两个并发事务会读到同一个 `MAX(seq)` 并撞唯一索引！正确做法是使用 `SELECT ... FROM runs WHERE run_id=$1 FOR UPDATE` 锁定单行会话记录，或者用独立的单调计数器列 `next_wal_seq` 原子递增。
+2. **连接池事务泄漏**：在 PgBouncer 的 Transaction Pooling 模式下，绝不要依赖会话级 `SET` 变量或跨请求长事务，确保每次 `append()` 都是短促的原子提交。
+3. **JSONB 与 `payload_sha256` 规范化**：PostgreSQL 的 `JSONB` 列在存储时会重排键顺序并归一化空白字符！如果你对入库后的 `JSONB::text` 重新计算 SHA-256，校验和一定会报错。解决方案是将规范化后的原始 `payload_json` 存为 `TEXT` 或 `BYTEA` 用于校验，或者只对 `canonical_json` 哈希。
+4. **冷热表分区（Partitioning）**：千万不要让 `wal_events` 无限膨胀成一张十亿行大表。上线第一天就按月（`created_month`）建立声明式范围分区，过期数据直接 `DROP TABLE partition_xxx`，零 Vacuum 抖动。
+5. **跨库死锁顺序**：当一个恢复操作同时需要更新 `run_leases` 和 `side_effect_ledger` 时，在所有服务代码里严格固定加锁顺序（永远先锁 `run_leases`，再更新 `wal_events`，最后写 `side_effect_ledger`），从根源消除 AB-BA 死锁。
+
+
+
+## 14.20 持久化可观测性：监控指标、告警阈值与健康检查 {#sec-ch14-metrics}
+
+任何生产级持久化子系统都必须暴露一组精简而致命的 Prometheus/OTel 指标，否则在故障彻底爆发前你就是盲飞。以下五项指标足以覆盖 v5 存储层 95% 的异常模式：
+
+| 指标名称 | 推荐告警阈值 | 根因排查方向 |
+| :--- | :--- | :--- |
+| `wal_append_latency_p99_ms` | 持续 > 80 ms | 磁盘 IOPS 饱和、`synchronous=FULL` 叠加慢网络盘、长事务持锁 |
+| `wal_db_busy_errors_total` | > 5 次/分钟 | 外部工具调用误放入 SQLite 写事务，或需迁往 PostgreSQL |
+| `recovery_replay_events_p95` | > 25 条 | 快照频率过低或 `should_snapshot()` 边界触发逻辑失效 |
+| `idempotency_reconcile_pending` | > 0 且持续 > 15 min | R3/R4 高危操作执行中崩溃，值班工程师未处理对账队列 |
+| `lease_fencing_rejections_total` | > 0 | 出现旧 Worker 假死苏醒（网络分区或长 GC），需核查 Pod 内存/CPU 配额 |
+
+在 Kubernetes 的 `/readyz` 探针中，建议增加一项 50ms 超时的轻量写探针（读取 `PRAGMA quick_check` 或对心跳表做主键查询）。如果 SQLite 文件所在卷被挂成只读（Read-Only Filesystem Remount）或磁盘剩余空间低于 5%，立刻摘除流量并触发告警，避免新任务在执行到第 10 步时才因 `ENOSPC` 崩溃。
+
+## 14.21 实战：离线 Blob 标记-清扫垃圾回收器（`blob_gc.py`） {#sec-ch14-gc-code}
+
+第 14.5.1 节描述了基于**可达集合 + 24 小时宽限期**的安全 GC 策略。下面给出完整参考实现，它支持 `dry_run=True` 预演模式——生产环境首次运行清理脚本时，务必先用 `dry_run=True` 打印拟删除文件数和释放字节数，确认无误后再切换真实删除。
+
+```python
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class GcReport:
+    total_blobs_scanned: int
+    reachable_blobs: int
+    protected_by_grace_period: int
+    deleted_blobs: int
+    reclaimed_bytes: int
+    dry_run: bool
+
+
+def _extract_blob_hashes(obj: Any, out: set[str]) -> None:
+    if isinstance(obj, dict):
+        if "blob_sha256" in obj and isinstance(obj["blob_sha256"], str):
+            out.add(obj["blob_sha256"])
+        for v in obj.values():
+            _extract_blob_hashes(v, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_blob_hashes(item, out)
+
+
+def collect_reachable_blobs(db_path: str | Path) -> set[str]:
+    """Scan active WAL events and checkpoints to compute the reachable SHA-256 set."""
+    reachable: set[str] = set()
+    conn = sqlite3.connect(str(db_path))
+    try:
+        for (payload_json,) in conn.execute("SELECT payload_json FROM wal_events;"):
+            _extract_blob_hashes(json.loads(payload_json), reachable)
+        for (state_json,) in conn.execute("SELECT state_json FROM checkpoints;"):
+            _extract_blob_hashes(json.loads(state_json), reachable)
+    finally:
+        conn.close()
+    return reachable
+
+
+def run_mark_and_sweep_gc(
+    db_path: str | Path,
+    blobs_root: str | Path,
+    grace_period_sec: float = 86_400.0,
+    dry_run: bool = True,
+) -> GcReport:
+    """Safely reclaim unreferenced CAS blobs older than `grace_period_sec`."""
+    reachable = collect_reachable_blobs(db_path)
+    root = Path(blobs_root)
+    now = time.time()
+
+    scanned = 0
+    protected = 0
+    deleted = 0
+    reclaimed = 0
+
+    if not root.exists():
+        return GcReport(0, len(reachable), 0, 0, 0, dry_run)
+
+    for shard in root.iterdir():
+        if not shard.is_dir() or len(shard.name) != 2:
+            continue
+        for entry in shard.iterdir():
+            if not entry.is_file() or entry.name.startswith(".tmp_"):
+                continue
+            scanned += 1
+            digest = f"{shard.name}{entry.name}"
+            if digest in reachable:
+                continue
+            age_sec = now - entry.stat().st_mtime
+            if age_sec < grace_period_sec:
+                protected += 1
+                continue
+            size = entry.stat().st_size
+            if not dry_run:
+                os.unlink(entry)
+            deleted += 1
+            reclaimed += size
+
+    return GcReport(
+        total_blobs_scanned=scanned,
+        reachable_blobs=len(reachable),
+        protected_by_grace_period=protected,
+        deleted_blobs=deleted,
+        reclaimed_bytes=reclaimed,
+        dry_run=dry_run,
+    )
+```
+
+## 14.22 跨版本重放兼容测试：金丝雀历史语料库（Golden Replay Corpus） {#sec-ch14-golden}
+
+除了在发布前跑单元测试，持久化系统还有一种极其廉价但威力巨大的回归护栏——**金丝雀历史语料库（Golden Replay Corpus）**。具体做法是：从 `v1`、`v2` 等历史版本中各挑选 3–5 份已经脱敏的真实会话 WAL + 检查点快照，固化到仓库的 `tests/fixtures/golden_runs/` 目录下。
+
+每次修改 `default_reducer()`、`CheckpointManager` 或 `SchemaMigrator` 时，CI 自动把这些跨年老快照全部加载并重放一遍，断言两件事：① 不会抛出任何反序列化或迁移异常；② 恢复出的 `fsm_state`、`step_index`、`tokens_used` 与预期基线完全相等。只要这条测试通过，你就可以放心地在周五下午发布新版本，不必担心周一早上老用户的挂起会话批量炸裂。
+
+
+
+## 14.23 实战：检查点差异对比工具（`checkpoint_diff.py`） {#sec-ch14-diff-tool}
+
+当某次长任务在步骤 12 突然走偏时，工程师最常问的问题是：“步骤 10 和步骤 12 之间到底变了什么？”下面提供一个简洁的检查点差异对比器，直接比较两个快照的步数、状态机节点、Token 增量、Git Tree 变更以及新增消息条目，帮助你在 5 秒内定位漂移点。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+from checkpoint_manager import CheckpointManager
+
+
+@dataclass(frozen=True)
+class CheckpointDelta:
+    from_id: str
+    to_id: str
+    step_delta: int
+    wal_seq_delta: int
+    fsm_transition: str
+    tokens_delta: int
+    git_tree_changed: bool
+    messages_added: int
+    new_in_flight_tools: list[str]
+
+
+def diff_checkpoints(
+    mgr: CheckpointManager,
+    older_id: str,
+    newer_id: str,
+) -> Optional[CheckpointDelta]:
+    a = mgr.get(older_id, verify=True)
+    b = mgr.get(newer_id, verify=True)
+    if a is None or b is None:
+        return None
+    sa, sb = a.load_state(), b.load_state()
+    in_a = set(sa.get("in_flight_tools", {}).keys())
+    in_b = set(sb.get("in_flight_tools", {}).keys())
+    return CheckpointDelta(
+        from_id=a.checkpoint_id,
+        to_id=b.checkpoint_id,
+        step_delta=b.step_index - a.step_index,
+        wal_seq_delta=b.wal_seq - a.wal_seq,
+        fsm_transition=f"{a.fsm_state} -> {b.fsm_state}",
+        tokens_delta=int(sb.get("tokens_used", 0)) - int(sa.get("tokens_used", 0)),
+        git_tree_changed=(a.git_tree_hash != b.git_tree_hash),
+        messages_added=len(sb.get("messages", [])) - len(sa.get("messages", [])),
+        new_in_flight_tools=sorted(in_b - in_a),
+    )
+```
+
+在排查“为什么某次运行突然花了 4 万 Token”时，只需沿检查点谱系逐段调用 `diff_checkpoints()`，就能立刻锁定是哪两步之间插入了异常大文本，再顺着 `wal_seq` 区间去查对应的 `tool_result` 或 CAS Blob 引用即可。这套工具与第 14.10 节的时间旅行分叉配合使用，基本能把复杂长程任务的平均排障时间（MTTR）压缩一个数量级。
+
+## 14.24 常见恢复边界与工程检查表 {#sec-ch14-edge-cases}
+
+上线前对照下列四条边界条件做最后核验：
+
+- **空 WAL 会话**：用户刚发了任务但进程在第 1 步写 WAL 前就挂了。`latest_seq()` 返回 `0`，`recover()` 应平滑退回 `INIT` 初始态，而非抛出 `NoneType` 异常。
+- **损坏尾行/校验和不匹配**：磁盘坏道或人工误改数据库导致 `payload_sha256` 校验失败时，必须立刻 `Fail-Closed` 终止恢复并告警，绝不允许带着被篡改的历史指令继续执行高危工具。
+- **重复 HITL 回调**：用户在飞书卡片上连续点了两次“批准”。由于 WAL 与 `IdempotencyGuard` 双重幂等保护，第二次回调直接返回当前任务状态（`already_resumed`），不会重复拉起两个并行 Worker。
+- **时间倒流与时钟漂移**：多节点集群中不同宿主机之间可能存在几百毫秒的 NTP 时钟偏差。因此租约比较应尽量统一以数据库服务器时间（如 PostgreSQL `NOW()`）或单调递增 `fencing_token` 为准，绝不把业务正确性押注在客户端本地时钟上。
+
+
+
+## 14.25 持久化版本兼容矩阵与快速排障速查 {#sec-ch14-compat}
+
+在长生命周期的企业部署中，经常出现控制面升级到 `v2.3` 但数据库里仍留存 `v1.0` 挂起会话的情况。下表给出升级与回滚时的兼容性底线：
+
+| 变更类型 | 是否需要 `SchemaMigrator` | 是否可安全回滚旧代码 | 标准处理方式 |
+| :--- | :---: | :---: | :--- |
+| 新增可选字段（带默认值） | 推荐注册升级步骤 | 是 | 读时 `setdefault()`，写时写入新版本 |
+| 重命名或拆分已有状态字段 | **必须** | 否（需先完成双写过渡） | Expand-and-Contract 两阶段发布 |
+| 删除废弃字段 | 推荐保留只读忽略 | 是 | 至少保留一个大版本再物理清理 |
+| 修改 `payload_sha256` 规范化规则 | **必须升级版本号** | 否 | 按 `schema_version` 分派不同校验函数 |
+
+记住：**永远先发布能读懂新旧两种格式的“兼容版本”，确认集群里所有旧快照已完成自然过期或迁移后，再彻底移除旧字段支持。**
+
+
+## 14.26 本章小结与练习 {#sec-ch14-summary}
+
+本章为 **Mini Coding Agent v5** 补齐了生产级长程运行的最后一块基础设施拼图——**状态持久化、检查点与崩溃恢复**。通过“Append-Only WAL + 周期/边界快照 + SHA-256 内容寻址 Blob 存储”的三层组合，系统既保证了极低的写入开销，又实现了毫秒级恢复与完整审计证据链；通过 `IdempotencyGuard` 副作用账本和租约围栏令牌，彻底消除了崩溃重试双写与多 Worker 脑裂风险；借助检查点与 `git_tree_hash` 的成对绑定，我们还白得了一套极具工程价值的**时间旅行分叉调试器**。
+
+::: {.callout-note collapse="true"}
+## 自检与练习
+
+1. **概念辨析**：为什么只给 SQLite 开启 `WAL` 模式，却不设计业务层的 `wal_events` 表，无法解决 Agent 崩溃后的恢复与时间旅行调试？
+2. **故障推演**：在 `IdempotencyGuard.execute_once()` 中，如果把外部网络调用 `executor()` 放进 `BEGIN IMMEDIATE ... COMMIT` 数据库事务里面，在高并发下会发生什么灾难？
+3. **编码实践**：基于本章 `RecoveryEngine`，补充一个 `verify_git_tree_alignment()` 函数：当检测到当前磁盘工作区的 `capture_git_tree_hash()` 与检查点记录的 `git_tree_hash` 不一致时，阻止盲目续跑并输出明确的可修复建议。
+4. **架构设计**：为你的团队正在开发的内部 Agent 设计一份检查点清理（GC）策略，明确热数据保留天数、事故样本 Pin 规则以及 Blob 孤儿文件宽限期。
+:::
+
+::: {.callout-tip collapse="true"}
+## 练习解答要点与工程提示
+
+1. SQLite 底层的 WAL 只保证数据库页级别的原子性与崩溃不损坏，它是一个随时会被 checkpoint 覆盖回收的存储引擎内部文件，业务代码无法按 `run_id` 查询历史事件序列、无法做状态重放，也无法基于历史 `seq` 分叉。
+2. SQLite 同一时刻只允许一个写事务。如果外部工具调用耗时 15 秒（例如跑测试或调用慢 API），整个数据库的所有其他 `run_id` 的日志写入和心跳续租都会被阻塞，超过 `busy_timeout` 后大面积抛出 `database is locked`。
+3. 工程上应先以 `allow_dirty_resume=False` 为默认安全值；若哈希不一致，打印两棵树的 `git diff --stat` 摘要，提供三个明确选项：① 切到独立 `worktree` 还原目标树继续；② 基于当前磁盘树强制新建分叉快照；③ 中止任务等待人工排查。
+4. 可参考分级保留：普通成功任务保留完整快照与 Blob 7 天、精简元数据与指标 90 天；失败任务保留 30 天；人工标记 `pinned=1` 的安全/回归样本永久保留。GC 宽限期设为 24 小时，确保在途未提交的 Blob 不会被误扫。
+:::

@@ -1,0 +1,1518 @@
+# 自动化评测体系与基准飞轮 {#sec-ch20}
+
+::: {.callout-tip title="本章学习目标"}
+读完本章后，你将能够：
+
+1. 区分“只看最终答案”的结果评测（Outcome Eval）与“逐步骤审计”的轨迹评测（Trajectory Eval），并解释为什么后者能提前捕获生产级脆弱路径。
+2. 构建包含黄金数据集、隔离沙箱执行器、分层评分器与 CI 回归门禁的自动化评测飞轮（@fig-eval-flywheel）。
+3. 编写可复用的 Python 评测组件：轨迹断言引擎、双序交换 LLM-as-Judge 校准器、Cohen's $\kappa$ 一致性评估器、统计学显著性门禁（Bootstrap 置信区间）以及评测失败样本自动聚类器。
+4. 掌握防止基准污染（Data Contamination）、随机性噪声（Flakiness）与指标博弈（Goodhart's Law）的工程纪律。
+:::
+
+## 20.1 为什么“靠感觉看几条 Case”是 Agent 上线前的头号隐患 {#sec-ch20-why}
+
+在传统后端软件工程里，每次修改代码后至少还有单元测试和集成测试兜底；但在 Agent 项目早期，许多团队的“验收标准”依然停留在手工打开聊天窗口、敲五个熟悉的问题、觉得“回答得挺顺畅”就合入主干。
+
+一旦把这种工作方式带进生产环境，三个系统性问题会在两周内集中爆发：
+
+- **改好一处、弄坏三处（Silent Regression）**：你为了修复某个工具参数幻觉改了两行 System Prompt，结果另一类高频任务的工具调用率悄悄掉了 8%，直到客户工单堆积如山才被发现。
+- **无法量化“换模型值不值”**：供应商发布了新版本模型，价格贵了 40%、延迟多了 1.2 秒。没有可复现的离线基准，架构评审就只能沦为主观争论。
+- **演示集与真实分布严重脱节**：团队手工挑出来的 10 个测试题往往干净、明确、无歧义；而线上真实流量里充满了截断的报错日志、模糊的口语指令、超大的返回体和偶发的 503 超时。
+
+![Agent 自动化评测飞轮流水线：黄金数据集、隔离沙箱执行器、分层评分器与 CI 回归门禁闭环](../../figures/ch20/fig-20-01-eval-flywheel.jpg){#fig-eval-flywheel width="100%"}
+
+真正的工程级评测不是项目收尾前才补的一张测试报告，而是一套**持续运转的数据飞轮**（@fig-eval-flywheel）：每一次线上失败 Trace 经过脱敏与人工确认后都会沉淀回黄金数据集；每一次代码、提示词、模型或 MCP 工具变更，都必须先通过隔离沙箱与分层评分器；只有统计上没有显著退化的版本，才被允许进入灰度发布通道。
+
+## 20.2 结果评测 vs. 轨迹评测：别让“碰巧答对”掩盖脆弱路径 {#sec-ch20-trajectory}
+
+评估单轮问答模型时，只比较最终输出文本往往就够了；但评估多步 Agent 时，**结果正确绝不等于过程健康**。假设两个版本的 Coding Agent 都成功修复了同一个 Bug 并通过了全部单元测试：
+
+- `v1` 用了 4 步、消耗 6,200 Token、只读取了 2 个相关文件，精准修改后跑通测试。
+- `v2` 在循环里盲目 `grep` 了 9 次、误删又恢复了一个无关配置文件、重试了 3 次非法 JSON 参数、消耗 48,000 Token，最后靠运气碰到了正确答案。
+
+如果只跑**结果评测（Outcome Eval）**，这两个版本会拿到一模一样的 `PASS` 分数；但把 `v2` 放进生产环境，你的 Token 账单会暴涨 7 倍，长尾超时率也会直接飙升。
+
+![结果评测（Outcome Eval）与轨迹评测（Trajectory Eval）的分层对比](../../figures/ch20/fig-20-02-outcome-vs-trajectory.jpg){#fig-outcome-vs-trajectory width="100%"}
+
+如 @fig-outcome-vs-trajectory 所示，成熟团队会把评测拆成互补的三层金字塔：
+
+| 评测层级 | 关注对象 | 典型断言指标 | 运行成本 | CI 触发频率 |
+| :--- | :--- | :--- | :--- | :--- |
+| L1 确定性断言 | 最终状态与结构契约 | 单元测试通过、JSON Schema 合法、正则/精确匹配、无禁用文件变更 | 极低（毫秒–秒级） | 每次 PR 必跑 |
+| L2 轨迹评测（Trajectory） | 中间推理与工具调用序列 | 工具选择召回/精确率、参数合法率、冗余循环次数、步数上限、安全红线零违例 | 低（秒级，可基于回放） | 每次 PR 必跑 |
+| L3 语义裁判（LLM-as-Judge） | 开放式回答质量与推理合理性 | 相关性、事实依据忠实度、完整性、语气规范、Pairwise 胜率 | 中高（需调裁判模型） | 每日夜间 / 发版前门禁 |
+
+::: {.callout-important title="评分器设计的黄金法则"}
+能用确定性代码验证的，绝不交给 LLM-as-Judge。能用轨迹指标提前拦住的低效和越权，绝不等到最终结果出错再复盘。
+:::
+
+## 20.3 黄金数据集工程：采样、分层与防污染 {#sec-ch20-dataset}
+
+评测系统的上限由数据集质量决定。一个只包含“开发者自己想出来的理想问题”的数据集，很快就会失去区分度。工程上推荐将黄金数据集（Golden Dataset）按四个固定桶进行分层维护：
+
+1. **核心高频桶（40%）**：从线上真实流量按任务类型分层抽样（Stratified Sampling），代表日常 80% 的用户意图，用于守护业务主航道不退化。
+2. **边界与长尾桶（25%）**：包含超长上下文、残缺日志、模糊歧义提问、多语言混杂以及下游工具超时/报错的故障注入用例。
+3. **历史回归桶（20%）**：每一次线上 SEV 事故或用户明确点踩（Thumbs Down）的 Trace，修复后必须固化为一条永久回归用例（永不删除）。
+4. **负向安全与拒答桶（15%）**：包含本不该调用危险工具的诱饵任务、数据缺失时应当坦诚拒答的题目，以及越权访问探针。
+
+维护数据集时还有一个隐蔽陷阱是**基准污染（Data Contamination）与过拟合**：如果工程师每天看着测试集里的 50 道题逐字调 Prompt，很快就会把系统调成一个“只在这 50 道题上考满分”的脆弱拟合器。解决办法是采用**双集隔离**：`dev_eval` 允许工程师查看失败明细并快速迭代，`holdout_eval` 只在发版前由 CI 运行并只输出聚合指标与失败类别统计，绝不向日常调参暴露具体题目文本。
+
+## 20.4 实战：确定性轨迹断言引擎（`trajectory_eval.py`） {#sec-ch20-traj-code}
+
+下面是一份可直接集成进 `pytest` 或 CI 流水线的轻量轨迹断言引擎。它支持校验必需工具调用、禁止工具调用、最大步数、Token 预算、工具参数谓词以及循环震荡（同一工具+相同参数连续重复）。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+
+@dataclass(frozen=True)
+class ToolStep:
+    step_index: int
+    tool_name: str
+    arguments: dict[str, Any]
+    status: str  # "ok" | "error" | "blocked"
+    latency_ms: float = 0.0
+    tokens_used: int = 0
+
+
+@dataclass(frozen=True)
+class TrajectorySpec:
+    required_tools: frozenset[str] = frozenset()
+    forbidden_tools: frozenset[str] = frozenset()
+    max_steps: int = 12
+    max_total_tokens: int = 40_000
+    max_consecutive_repeats: int = 2
+    max_error_steps: int = 2
+    required_sequence: tuple[str, ...] = ()
+
+
+@dataclass
+class AssertionResult:
+    passed: bool
+    checks: dict[str, bool] = field(default_factory=dict)
+    failures: list[str] = field(default_factory=list)
+    metrics: dict[str, float] = field(default_factory=dict)
+
+
+def _is_subsequence(pattern: tuple[str, ...], seq: list[str]) -> bool:
+    if not pattern:
+        return True
+    it = iter(seq)
+    return all(target in it for target in pattern)
+
+
+def evaluate_trajectory(
+    steps: list[ToolStep],
+    spec: TrajectorySpec,
+    arg_validators: list[Callable[[ToolStep], str | None]] | None = None,
+) -> AssertionResult:
+    """Evaluate an Agent execution trajectory against deterministic engineering invariants."""
+    checks: dict[str, bool] = {}
+    failures: list[str] = []
+
+    names = [s.tool_name for s in steps]
+    name_set = set(names)
+    total_tokens = sum(s.tokens_used for s in steps)
+    error_steps = sum(1 for s in steps if s.status != "ok")
+
+    missing = spec.required_tools - name_set
+    checks["required_tools"] = len(missing) == 0
+    if missing:
+        failures.append(f"Missing required tools: {sorted(missing)}")
+
+    violated = spec.forbidden_tools & name_set
+    checks["forbidden_tools"] = len(violated) == 0
+    if violated:
+        failures.append(f"Invoked forbidden tools: {sorted(violated)}")
+
+    checks["max_steps"] = len(steps) <= spec.max_steps
+    if not checks["max_steps"]:
+        failures.append(f"Step count {len(steps)} exceeded limit {spec.max_steps}")
+
+    checks["token_budget"] = total_tokens <= spec.max_total_tokens
+    if not checks["token_budget"]:
+        failures.append(f"Total tokens {total_tokens} exceeded budget {spec.max_total_tokens}")
+
+    checks["error_budget"] = error_steps <= spec.max_error_steps
+    if not checks["error_budget"]:
+        failures.append(f"Error steps {error_steps} exceeded limit {spec.max_error_steps}")
+
+    checks["ordered_subsequence"] = _is_subsequence(spec.required_sequence, names)
+    if not checks["ordered_subsequence"]:
+        failures.append(f"Expected subsequence {spec.required_sequence} not found in {names}")
+
+    # Detect consecutive identical tool calls (oscillation / stuck loop)
+    repeat_run = 1
+    max_repeat = 1 if steps else 0
+    for idx in range(1, len(steps)):
+        prev, curr = steps[idx - 1], steps[idx]
+        if prev.tool_name == curr.tool_name and prev.arguments == curr.arguments:
+            repeat_run += 1
+            max_repeat = max(max_repeat, repeat_run)
+        else:
+            repeat_run = 1
+    checks["no_stuck_loop"] = max_repeat <= spec.max_consecutive_repeats
+    if not checks["no_stuck_loop"]:
+        failures.append(
+            f"Repeated identical call {max_repeat} times (limit={spec.max_consecutive_repeats})"
+        )
+
+    custom_ok = True
+    if arg_validators:
+        for validator in arg_validators:
+            for step in steps:
+                err = validator(step)
+                if err:
+                    custom_ok = False
+                    failures.append(f"Step {step.step_index} ({step.tool_name}): {err}")
+    checks["arg_validators"] = custom_ok
+
+    tool_precision = (
+        len(name_set & spec.required_tools) / len(name_set)
+        if (name_set and spec.required_tools)
+        else 1.0
+    )
+    tool_recall = (
+        len(name_set & spec.required_tools) / len(spec.required_tools)
+        if spec.required_tools
+        else 1.0
+    )
+
+    metrics = {
+        "step_count": float(len(steps)),
+        "total_tokens": float(total_tokens),
+        "error_steps": float(error_steps),
+        "max_repeat_run": float(max_repeat),
+        "tool_precision": round(tool_precision, 4),
+        "tool_recall": round(tool_recall, 4),
+        "total_latency_ms": round(sum(s.latency_ms for s in steps), 2),
+    }
+    return AssertionResult(passed=all(checks.values()), checks=checks, failures=failures, metrics=metrics)
+```
+
+在实战中，可以把 `evaluate_trajectory` 的输出与 `pass@k` 结合看：一条用例如果 5 次里有 4 次通过最终答案但只有 1 次通过轨迹效率断言，它就属于典型的**高方差不稳定路径**，应当在发布前被标记为需要加固的提示词或工具描述问题。
+
+## 20.5 实战：LLM-as-Judge 双序交换与一致性校准（`judge_calibration.py`） {#sec-ch20-judge}
+
+当任务是开放式总结、架构方案对比或代码审查意见质量评估时，纯正则和单元测试无法给出语义评分，此时就需要引入 **LLM-as-Judge**。但直接把两个候选回答丢给大模型让它“选一个更好的”，会踩中三种经典的系统偏差：
+
+1. **位置偏差（Position Bias）**：许多裁判模型倾向于优先给放在前面（Candidate A）或后面的回答打高分。
+2. **冗长偏差（Verbosity Bias）**：内容更长、项目符号更多、语气更自信的回答更容易骗过裁判模型，哪怕核心事实是错的。
+3. **自恋偏差（Self-Preference Bias）**：同一个模型家族倾向于偏好自己生成的文风与句式。
+
+![LLM-as-Judge 位置偏差消除、一致性检查与人工黄金集校准闭环](../../figures/ch20/fig-20-03-judge-calibration.jpg){#fig-judge-calibration width="100%"}
+
+如 @fig-judge-calibration 所示，工程上化解位置偏差最有效的方法是**双序交换（Order-Swap Harness）**：把 `(A, B)` 和 `(B, A)` 各评一次；只有两次指向同一个真实赢家才采信结果，若两次矛盾则判定为 `TIE_INCONSISTENT`（平局/不确定），并把高分歧样本升级给人工标注员审查。同时，必须定期用人工黄金集计算 **Cohen's $\kappa$**（一致性系数），只有当 $\kappa \ge 0.70$ 时才允许该裁判模型充当 CI 门禁。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Literal
+
+
+Winner = Literal["A", "B", "TIE"]
+
+
+@dataclass(frozen=True)
+class SwapVerdict:
+    verdict: Literal["A", "B", "TIE", "INCONSISTENT"]
+    first_pass_raw: Winner
+    second_pass_mapped: Winner
+    rationale: str
+
+
+def judge_with_order_swap(
+    prompt: str,
+    candidate_a: str,
+    candidate_b: str,
+    judge_fn: Callable[[str, str, str], tuple[Winner, str]],
+) -> SwapVerdict:
+    """Run pairwise judging in both (A, B) and (B, A) orders to cancel position bias."""
+    w1, r1 = judge_fn(prompt, candidate_a, candidate_b)
+    w2_raw, r2 = judge_fn(prompt, candidate_b, candidate_a)
+
+    # Map second pass back to original (A, B) identity
+    if w2_raw == "A":
+        w2_mapped: Winner = "B"
+    elif w2_raw == "B":
+        w2_mapped = "A"
+    else:
+        w2_mapped = "TIE"
+
+    if w1 == w2_mapped:
+        return SwapVerdict(
+            verdict=w1,
+            first_pass_raw=w1,
+            second_pass_mapped=w2_mapped,
+            rationale=f"Consistent verdict. Pass1: {r1[:120]} | Pass2: {r2[:120]}",
+        )
+    return SwapVerdict(
+        verdict="INCONSISTENT",
+        first_pass_raw=w1,
+        second_pass_mapped=w2_mapped,
+        rationale=f"Order-sensitive disagreement ({w1} vs {w2_mapped}). Escalate to human review.",
+    )
+
+
+def compute_cohens_kappa(human_labels: list[str], judge_labels: list[str]) -> float:
+    """Compute Cohen's kappa agreement score between human gold labels and LLM judge."""
+    if len(human_labels) != len(judge_labels) or not human_labels:
+        raise ValueError("Label lists must be non-empty and equal length")
+
+    n = len(human_labels)
+    categories = sorted(set(human_labels) | set(judge_labels))
+    observed_agree = sum(1 for h, j in zip(human_labels, judge_labels) if h == j) / n
+
+    expected_agree = 0.0
+    for cat in categories:
+        p_h = sum(1 for h in human_labels if h == cat) / n
+        p_j = sum(1 for j in judge_labels if j == cat) / n
+        expected_agree += p_h * p_j
+
+    if expected_agree >= 1.0:
+        return 1.0 if observed_agree >= 1.0 else 0.0
+    return round((observed_agree - expected_agree) / (1.0 - expected_agree), 4)
+```
+
+除了双序交换，生产实践中还应当把评分准则（Rubric）写得尽可能**二元化和可核查**。例如，不要让裁判模型打“1–5 分表达清晰度”，而应拆成具体的是非题：“是否明确引用了报错文件路径？”“是否给出了可执行的验证命令？”“是否存在未在上下文中出现的虚构参数？”。经验上，把模糊的 5 分制拆成 4 个二元检查项，往往能让 Cohen's $\kappa$ 直接提升 0.15 以上。
+
+## 20.6 实战：CI 回归门禁与 Bootstrap 统计显著性判定（`eval_gate.py`） {#sec-ch20-gate}
+
+大模型推理自带随机性：哪怕在 `temperature=0`，不同批次的 GPU 并发调度也可能导致浮点归约差异，进而让 100 题测试集的通过率在 78% 到 81% 之间自然波动。如果 CI 门禁死板地写“新版得分低于基线哪怕 0.5% 就阻断”，团队很快就会因为频繁误报而把门禁关掉。
+
+更科学的做法是使用**成对 Bootstrap 置信区间（Paired Bootstrap CI）**来判定变化是否具有统计显著性：
+
+1. 在同一批题目上比较基线版本（`baseline_scores`）与候选版本（`candidate_scores`），计算每道题的差值 $d_i = c_i - b_i$。
+2. 对差值向量进行 $B = 2000$ 次有放回重采样，计算每次均值差 $\bar{d}^{(b)}$。
+3. 取重采样分布的 2.5% 和 97.5% 分位点作为 95% 置信区间 `[ci_low, ci_high]`。
+4. 若 `ci_high < -tolerance`（例如 `-0.02`），说明候选版本在统计上**显著退化**，硬阻断合并；若区间跨零但均值下降，仅发出警示并提示人工复核。
+
+```python
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class GateDecision:
+    status: str  # "PASS" | "WARN" | "BLOCK"
+    baseline_mean: float
+    candidate_mean: float
+    delta_mean: float
+    ci_low: float
+    ci_high: float
+    reason: str
+
+
+def paired_bootstrap_gate(
+    baseline_scores: list[float],
+    candidate_scores: list[float],
+    regression_tolerance: float = 0.02,
+    n_bootstrap: int = 2000,
+    seed: int = 42,
+) -> GateDecision:
+    """Compare baseline vs candidate per-item scores using paired bootstrap 95% CI."""
+    if len(baseline_scores) != len(candidate_scores) or len(baseline_scores) < 5:
+        raise ValueError("Require equal-length score lists with at least 5 items")
+
+    n = len(baseline_scores)
+    diffs = [c - b for b, c in zip(baseline_scores, candidate_scores)]
+    b_mean = sum(baseline_scores) / n
+    c_mean = sum(candidate_scores) / n
+    d_mean = sum(diffs) / n
+
+    rng = random.Random(seed)
+    boot_means: list[float] = []
+    for _ in range(n_bootstrap):
+        sample = [diffs[rng.randrange(n)] for _ in range(n)]
+        boot_means.append(sum(sample) / n)
+    boot_means.sort()
+
+    lo_idx = int(0.025 * n_bootstrap)
+    hi_idx = min(n_bootstrap - 1, int(0.975 * n_bootstrap))
+    ci_low = boot_means[lo_idx]
+    ci_high = boot_means[hi_idx]
+
+    if ci_high < -abs(regression_tolerance):
+        status = "BLOCK"
+        reason = f"Significant regression detected: 95% CI [{ci_low:+.4f}, {ci_high:+.4f}] below -{regression_tolerance:.4f}"
+    elif d_mean < -abs(regression_tolerance) and ci_low < 0:
+        status = "WARN"
+        reason = f"Possible regression ({d_mean:+.4f}); CI [{ci_low:+.4f}, {ci_high:+.4f}] crosses tolerance"
+    else:
+        status = "PASS"
+        reason = f"No significant regression: delta={d_mean:+.4f}, 95% CI [{ci_low:+.4f}, {ci_high:+.4f}]"
+
+    return GateDecision(
+        status=status,
+        baseline_mean=round(b_mean, 4),
+        candidate_mean=round(c_mean, 4),
+        delta_mean=round(d_mean, 4),
+        ci_low=round(ci_low, 4),
+        ci_high=round(ci_high, 4),
+        reason=reason,
+    )
+```
+
+对于特别昂贵的端到端评测集，还可以采用**两阶段漏斗门禁**：每次 PR 先跑 30 题高频烟测 + 全部 L2 轨迹断言（耗时 < 2 分钟）；只有通过烟测并准备合入 `release/*` 分支时，才触发完整的 300 题回归套件与 `holdout_eval` 盲测。
+
+## 20.7 实战：评测稳定性指标 `pass@k` 与 `pass^k` 计算器（`eval_metrics.py`） {#sec-ch20-metrics}
+
+在 Agent 评测报告里，光报一个平均通过率往往会误导决策。两项极具区分度的指标值得放进每份评测看板：
+
+- **`pass@k`（上限探索能力）**：独立运行 $n$ 次任务，至少有 1 次成功的概率。衡量“模型到底会不会做这件事”，适合研究与原型验证阶段。
+- **`pass^k`（生产可靠性下限）**：连续独立运行 $k$ 次全部成功的概率。衡量“线上交给用户后稳不稳定”，如果单次成功率是 80%，那么 $pass\text{\textasciicircum}5 = 0.8^5 = 32.8\%$——意味着一个需要连续稳定执行 5 次的工具工作流，有三分之二的概率在某一次翻车。
+
+```python
+from __future__ import annotations
+
+import math
+
+
+def pass_at_k(n: int, c: int, k: int) -> float:
+    """Unbiased estimator of pass@k given n total samples and c correct samples."""
+    if not (0 <= c <= n) or k <= 0 or k > n:
+        raise ValueError("Invalid parameters for pass@k")
+    if n - c < k:
+        return 1.0
+    return round(1.0 - math.comb(n - c, k) / math.comb(n, k), 4)
+
+
+def pass_pow_k(n: int, c: int, k: int) -> float:
+    """Probability that k independent draws all succeed (reliability metric)."""
+    if not (0 <= c <= n) or k <= 0:
+        raise ValueError("Invalid parameters for pass^k")
+    p = c / n if n > 0 else 0.0
+    return round(p ** k, 4)
+
+
+def summarize_suite_reliability(task_outcomes: list[tuple[int, int]], k: int = 3) -> dict[str, float]:
+    """Aggregate average pass@1, pass@k, and pass^k across a suite of (n, c) tasks."""
+    if not task_outcomes:
+        return {"pass_at_1": 0.0, f"pass_at_{k}": 0.0, f"pass_pow_{k}": 0.0}
+    p1 = sum(c / n for n, c in task_outcomes) / len(task_outcomes)
+    pk = sum(pass_at_k(n, c, k) for n, c in task_outcomes) / len(task_outcomes)
+    ppk = sum(pass_pow_k(n, c, k) for n, c in task_outcomes) / len(task_outcomes)
+    return {
+        "pass_at_1": round(p1, 4),
+        f"pass_at_{k}": round(pk, 4),
+        f"pass_pow_{k}": round(ppk, 4),
+    }
+```
+
+对于企业客服、代码自动修复和财务核对等生产场景，架构师应该盯紧 **`pass^3` 和 `pass^5`** 而不是只看 `pass@5`。当 `pass@5` 已经达到 95% 但 `pass^3` 只有 55% 时，瓶颈通常不在模型智商，而在工具错误提示不够清晰、上下文压缩丢掉了关键约束或缺少确定性的自检步骤。
+
+## 20.8 实战：评测失败样本自动分桶与根因聚类（`failure_triage.py`） {#sec-ch20-triage}
+
+跑完 300 道题后拿到一张“通过率 74%”的表格本身并不能帮你修复任何 Bug。工程团队真正需要的是**失败归因清单**：这 78 道失败题里，有多少是工具超时造成的环境噪声？有多少是参数 Schema 违规？有多少是检索没召回目标文件？又有多少是模型推理逻辑本身出错？
+
+```python
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class EvalFailureRecord:
+    case_id: str
+    error_stage: str   # "retrieval" | "tool_arg" | "tool_timeout" | "loop_limit" | "final_answer" | "policy_block"
+    message: str
+    tokens_used: int
+    steps_taken: int
+
+
+FAILURE_OWNER_MAP: dict[str, str] = {
+    "retrieval": "RAG / Index Team",
+    "tool_arg": "Tool Schema & Prompt Team",
+    "tool_timeout": "Infra / MCP Gateway Team",
+    "loop_limit": "Harness Control Team",
+    "final_answer": "Model / Reasoning Eval Team",
+    "policy_block": "Security & AuthZ Team",
+}
+
+
+def triage_failures(records: list[EvalFailureRecord]) -> dict[str, Any]:
+    """Group evaluation failures by stage, assign ownership, and rank top remediation targets."""
+    if not records:
+        return {"total_failures": 0, "buckets": []}
+
+    counts = Counter(r.error_stage for r in records)
+    total = len(records)
+    buckets: list[dict[str, Any]] = []
+
+    for stage, cnt in counts.most_common():
+        stage_items = [r for r in records if r.error_stage == stage]
+        avg_tokens = sum(r.tokens_used for r in stage_items) / cnt
+        avg_steps = sum(r.steps_taken for r in stage_items) / cnt
+        buckets.append(
+            {
+                "stage": stage,
+                "count": cnt,
+                "share": round(cnt / total, 4),
+                "owner": FAILURE_OWNER_MAP.get(stage, "General Agent Team"),
+                "avg_tokens": round(avg_tokens, 1),
+                "avg_steps": round(avg_steps, 1),
+                "sample_case_ids": [r.case_id for r in stage_items[:3]],
+            }
+        )
+    return {"total_failures": total, "buckets": buckets}
+```
+
+每次迭代周会只需要打开这张自动分桶表，优先消灭排在第一名的失败桶（帕累托原则）。只要坚持把“修复一个根因桶”与“新增 3–5 条对应回归用例”绑定起来，整个 Agent 系统的能力下限就会以肉眼可见的速度稳步抬升。
+
+## 20.9 实战：评测沙箱 Mock/回放工具适配层（`eval_replay_harness.py`） {#sec-ch20-replay}
+
+离线评测中最常见的环境痛点是**外部依赖不稳定**：真实 SaaS API 会限流、数据库内容每天都在变、工单创建接口还会把测试垃圾数据写进生产表。为了保证评测可复现、零副作用且低延迟，必须把外部工具包进一层可切换模式的 `ReplayToolAdapter`：
+
+- `RECORD` 模式：真实调用外部工具，并把 `(tool_name, canonical_args_hash)` 映射到脱敏后的返回值录制成 JSONL 夹具（Fixture）。
+- `REPLAY` 模式：离线 CI 运行时完全不发外网请求，直接按哈希命中录制结果并返回；若遇到未录制的意外调用，立刻抛出 `UnexpectedToolCallError` 并暴露出模型行为漂移。
+
+```python
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any, Callable
+
+
+class UnexpectedToolCallError(KeyError):
+    """Raised during REPLAY mode when the Agent invokes a tool/arg combo not in fixture."""
+
+
+def _arg_digest(tool_name: str, arguments: dict[str, Any]) -> str:
+    payload = {"tool": tool_name, "arguments": arguments}
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+class ReplayToolAdapter:
+    """Deterministic record/replay wrapper preventing side effects during offline CI evals."""
+
+    def __init__(self, mode: str = "REPLAY", fixture: dict[str, Any] | None = None) -> None:
+        if mode not in {"RECORD", "REPLAY"}:
+            raise ValueError("mode must be 'RECORD' or 'REPLAY'")
+        self.mode = mode
+        self._fixture: dict[str, Any] = dict(fixture or {})
+        self.call_log: list[str] = []
+
+    def invoke(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        real_fn: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> Any:
+        key = _arg_digest(tool_name, arguments)
+        self.call_log.append(f"{tool_name}:{key}")
+
+        if self.mode == "REPLAY":
+            if key not in self._fixture:
+                raise UnexpectedToolCallError(
+                    f"No recorded fixture for tool='{tool_name}' args_digest='{key}'"
+                )
+            return self._fixture[key]
+
+        if real_fn is None:
+            raise ValueError("real_fn is required in RECORD mode")
+        result = real_fn(arguments)
+        self._fixture[key] = result
+        return result
+
+    def export_fixture(self) -> dict[str, Any]:
+        return dict(self._fixture)
+```
+
+这套录放模式还能顺带充当**安全隔离墙**：即使评测集里混入了有破坏性的参数或异常提示词，在 `REPLAY` 模式下也绝对不会触碰任何真实外部系统。
+
+## 20.10 实战：SWE-Style 代码补丁隔离评测器（`patch_eval_runner.py`） {#sec-ch20-swe}
+
+针对 Coding Agent（第三篇构建的 Mini Coding Agent），最可信的评测方式是模仿 SWE-bench 的**Fail-to-Pass（F2P）与 Pass-to-Pass（P2P）双断言**：
+
+- **F2P 用例**：补丁打入前必须失败（证实测试确实复现了目标 Bug），打入后必须通过（证实修复生效）。
+- **P2P 用例**：补丁打入前后都必须通过（证实修复没有破坏已有功能）。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class PatchTestOutcome:
+    instance_id: str
+    patch_applied: bool
+    f2p_passed: int
+    f2p_total: int
+    p2p_passed: int
+    p2p_total: int
+
+    @property
+    def resolved(self) -> bool:
+        return (
+            self.patch_applied
+            and self.f2p_total > 0
+            and self.f2p_passed == self.f2p_total
+            and self.p2p_passed == self.p2p_total
+        )
+
+
+def score_swe_batch(outcomes: list[PatchTestOutcome]) -> dict[str, float]:
+    """Compute patch apply rate, full resolve rate, and F2P/P2P breakdowns."""
+    if not outcomes:
+        return {"count": 0.0, "apply_rate": 0.0, "resolve_rate": 0.0, "p2p_retention": 0.0}
+    n = len(outcomes)
+    applied = sum(1 for o in outcomes if o.patch_applied)
+    resolved = sum(1 for o in outcomes if o.resolved)
+    total_p2p = sum(o.p2p_total for o in outcomes)
+    passed_p2p = sum(o.p2p_passed for o in outcomes)
+    return {
+        "count": float(n),
+        "apply_rate": round(applied / n, 4),
+        "resolve_rate": round(resolved / n, 4),
+        "p2p_retention": round(passed_p2p / total_p2p, 4) if total_p2p else 1.0,
+    }
+```
+
+另外务必检查一条反作弊规则：**绝对不允许 Agent 修改评测脚本或删除已有测试用例来“蒙混过关”**。沙箱挂载时应把 `tests/` 下的验证用例设为只读，或者在运行测试前用 `git checkout -- <eval_tests>` 强制还原验证目录。
+
+## 20.11 企业落地自动化评测的五周路线图 {#sec-ch20-roadmap}
+
+| 周次 | 里程碑 | 核心交付物 | 验收标准 |
+| :--- | :--- | :--- | :--- |
+| 第 1 周 | 建立最小黄金集 | 50 条脱敏真实 Trace（覆盖高频与历史故障） | 全部用例可通过脚本一键加载 |
+| 第 2 周 | 确定性断言与录放层 | 接入 `trajectory_eval.py` 与 `eval_replay_harness.py` | 离线 CI 2 分钟内稳定跑完，零外网依赖 |
+| 第 3 周 | 校准 LLM 裁判 | 30 条人工双标样本 + `judge_calibration.py` | 双序交换后 Cohen's $\kappa \ge 0.70$ |
+| 第 4 周 | 统计回归门禁 | 接入 `paired_bootstrap_gate` + 失败分桶报告 | PR 阶段自动输出阻断/警示结论与责任团队 |
+| 第 5 周 | 飞轮常态化 | 建立 `holdout_eval` 盲测集与线上点踩回流管道 | 每周自动新增 10 条真实边界用例 |
+
+## 20.12 本章常见反模式与避坑速查 {#sec-ch20-antipatterns}
+
+::: {.callout-warning title="四个最容易把评测做成摆设的反模式"}
+1. **只测最终文本相似度（BLEU/ROUGE/Embedding 余弦）**：两句意思相反但用词几乎一样的回答（例如“已删除生产库”与“未删除生产库”）余弦相似度可以高达 0.94。
+2. **用同一个模型既当选手又当唯一裁判**：没有人工黄金集校准和双序交换保护，裁判模型很容易形成自夸循环，版本越改越偏。
+3. **不隔离评测环境导致测试相互污染**：前一道题写进临时目录或缓存的脏数据让后一道题偶然通过，复现时却找不到原因。
+4. **忽略成本与延迟回归**：只盯着准确率上涨 1%，却放任平均 Token 消耗翻倍、P95 延迟从 4 秒拖到 18 秒。
+:::
+
+## 20.13 实战：在线影子评测与用户反馈回流管道（`feedback_flywheel.py`） {#sec-ch20-flywheel}
+
+离线基准再完善，也只能代表“昨天已知的分布”。真正让评测体系越跑越准的关键，是把线上用户的隐式与显式反馈（点赞/点踩、人工接管、重试、手动改写结果）自动转化为待审核的黄金数据集候选条目。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ProdTraceSignal:
+    trace_id: str
+    task_type: str
+    user_feedback: str  # "thumbs_up" | "thumbs_down" | "edited" | "none"
+    human_escalated: bool
+    retry_count: int
+    total_tokens: int
+    redacted_prompt: str
+
+
+def prioritize_for_dataset(signals: list[ProdTraceSignal], token_outlier_threshold: int = 30_000) -> list[dict[str, Any]]:
+    """Rank production traces worth curating into the golden evaluation dataset."""
+    candidates: list[dict[str, Any]] = []
+    for sig in signals:
+        score = 0
+        reasons: list[str] = []
+        if sig.user_feedback == "thumbs_down":
+            score += 5
+            reasons.append("explicit_negative")
+        elif sig.user_feedback == "edited":
+            score += 3
+            reasons.append("user_correction")
+        if sig.human_escalated:
+            score += 4
+            reasons.append("human_escalation")
+        if sig.retry_count >= 2:
+            score += 2
+            reasons.append("high_retries")
+        if sig.total_tokens >= token_outlier_threshold:
+            score += 2
+            reasons.append("token_outlier")
+
+        if score > 0:
+            candidates.append(
+                {
+                    "trace_id": sig.trace_id,
+                    "task_type": sig.task_type,
+                    "priority_score": score,
+                    "reasons": reasons,
+                    "prompt_preview": sig.redacted_prompt[:120],
+                }
+            )
+    return sorted(candidates, key=lambda x: (-x["priority_score"], x["trace_id"]))
+```
+
+每天定时任务只需从线上日志里抽取优先级最高的前 20 条候选 Trace，经工程师花 15 分钟复核预期答案后入库，黄金数据集就能保持鲜活，持续覆盖最新出现的业务变化。
+
+## 20.14 深度对比：开源与托管评测平台选型矩阵 {#sec-ch20-platforms}
+
+在自建轻量脚本还是引入成熟评测平台之间，没有一刀切答案。下表总结了常见团队规模下的选型权衡：
+
+| 团队阶段 | 推荐方案 | 核心优势 | 主要边界 |
+| :--- | :--- | :--- | :--- |
+| 1–5 人初创/验证期 | `pytest` + 本章轻量 Python 模块 | 零额外运维、与 Git/CI 无缝集成、版本可控 | 缺少可视化标注 UI 与多人协作界面 |
+| 5–20 人成长型团队 | 自建 + 开源追踪评测栈（如 Langfuse / Phoenix） | 兼顾私有化数据合规、Trace 可视化与数据集管理 | 需投入一定容器运维与存储清理成本 |
+| 20+ 人多业务线平台 | 企业内部统一评测服务 + 独立 `holdout` 盲测仓 | 支持跨团队配额、自动化影子回流与统一发布闸门 | 前期架构治理与权限体系建设周期较长 |
+
+无论采用哪种工具形态，底层方法论完全一致：**把每一次模型与工程变更都变成可测、可比、可回滚的科学实验**。
+
+## 20.15 实战：RAG 与工具检索评测指标计算器（`retrieval_eval.py`） {#sec-ch20-retrieval}
+
+在大量 Agent 失败案例中，真正拖后腿的往往不是推理模型本身，而是前置检索步骤漏掉了关键文档或工具定义。下面的轻量计算器实现了三项最常用的检索质量指标：**Recall@K**（关键证据是否进了前 K 名）、**MRR（Mean Reciprocal Rank，平均倒数排名）**以及 **nDCG@K（考虑相关性分级的排序质量）**，可直接与第 20.4 节的轨迹断言引擎并行运行：
+
+```python
+from __future__ import annotations
+
+import math
+
+
+def recall_at_k(retrieved_ids: list[str], relevant_ids: set[str], k: int) -> float:
+    """Fraction of relevant items found inside the top-k retrieved results."""
+    if not relevant_ids:
+        return 1.0
+    top_k = set(retrieved_ids[: max(0, k)])
+    return round(len(top_k & relevant_ids) / len(relevant_ids), 4)
+
+
+def reciprocal_rank(retrieved_ids: list[str], relevant_ids: set[str]) -> float:
+    """Reciprocal rank of the first relevant item (0.0 if none found)."""
+    for idx, item_id in enumerate(retrieved_ids, start=1):
+        if item_id in relevant_ids:
+            return round(1.0 / idx, 4)
+    return 0.0
+
+
+def ndcg_at_k(retrieved_ids: list[str], relevance_grades: dict[str, int], k: int) -> float:
+    """Normalized Discounted Cumulative Gain at cutoff k."""
+    if not relevance_grades or k <= 0:
+        return 0.0
+
+    def dcg(items: list[str]) -> float:
+        score = 0.0
+        for idx, item_id in enumerate(items[:k], start=1):
+            rel = relevance_grades.get(item_id, 0)
+            if rel > 0:
+                score += (2 ** rel - 1) / math.log2(idx + 1)
+        return score
+
+    actual = dcg(retrieved_ids)
+    ideal_order = sorted(relevance_grades.keys(), key=lambda x: relevance_grades[x], reverse=True)
+    ideal = dcg(ideal_order)
+    return round(actual / ideal, 4) if ideal > 0 else 0.0
+```
+
+在 CI 回归中，如果某一版修改后最终通过率下降，先看 `Recall@5` 和 `MRR`：只要检索指标同步掉了，就不要浪费时间改生成侧提示词，先回去检查切分策略、Embedding 版本或 MCP 动态工具描述是否被改动。
+
+## 20.16 实战：评测报告生成与基线差异摘要（`eval_report.py`） {#sec-ch20-report}
+
+每次夜间回归或发版门禁跑完后，把一堆散落的 JSON 文件变成一份团队一分钟能读懂的 Markdown 摘要（包含综合指标对比、延迟/成本变化与 Top 退化用例），能显著提高评审效率：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class SuiteSummary:
+    version: str
+    resolve_rate: float
+    pass_pow_3: float
+    avg_tokens: float
+    p95_latency_ms: float
+    avg_cost_usd: float
+
+
+def render_diff_report(baseline: SuiteSummary, candidate: SuiteSummary) -> str:
+    """Generate a compact Markdown comparison table between baseline and candidate suites."""
+    def fmt_delta(new: float, old: float, unit: str = "", higher_is_better: bool = True) -> str:
+        diff = new - old
+        arrow = "▲" if diff > 0 else ("▼" if diff < 0 else "=")
+        return f"{diff:+.4f}{unit} ({arrow})" if isinstance(diff, float) and abs(diff) < 1 else f"{diff:+.1f}{unit} ({arrow})"
+
+    lines = [
+        f"### 评测对比报告：{baseline.version} → {candidate.version}",
+        "",
+        "| 指标 | 基线 | 候选 | 变化 |",
+        "| :--- | ---: | ---: | :--- |",
+        f"| 任务解决率 | {baseline.resolve_rate:.2%} | {candidate.resolve_rate:.2%} | {fmt_delta(candidate.resolve_rate, baseline.resolve_rate)} |",
+        f"| 可靠性 pass^3 | {baseline.pass_pow_3:.2%} | {candidate.pass_pow_3:.2%} | {fmt_delta(candidate.pass_pow_3, baseline.pass_pow_3)} |",
+        f"| 平均 Token | {baseline.avg_tokens:.0f} | {candidate.avg_tokens:.0f} | {fmt_delta(candidate.avg_tokens, baseline.avg_tokens)} |",
+        f"| P95 延迟 (ms) | {baseline.p95_latency_ms:.0f} | {candidate.p95_latency_ms:.0f} | {fmt_delta(candidate.p95_latency_ms, baseline.p95_latency_ms, ' ms')} |",
+        f"| 单任务成本 ($) | {baseline.avg_cost_usd:.4f} | {candidate.avg_cost_usd:.4f} | {fmt_delta(candidate.avg_cost_usd, baseline.avg_cost_usd)} |",
+    ]
+    return "\n".join(lines)
+```
+
+在 GitHub Actions 或 GitLab CI 里把这段 Markdown 自动贴回 PR 评论区，任何评审者都能一眼看出：这个改动到底是用“更低的成本和更稳的路径”提升了质量，还是在悄悄透支延迟与预算。
+
+## 20.17 实战：提示词与模型版本实验登记表（`experiment_registry.py`） {#sec-ch20-registry}
+
+跑过二三十轮调优后，最尴尬的事莫过于发现“两周前那一版好像效果最好，但没人记得当时用的是哪段提示词和哪个模型快照”。用一个轻量的实验登记表强制记录每次评测运行的核心指纹（Git Commit、模型 ID、Prompt 哈希、温度、数据集版本与聚合指标），能让每一次结论都可追溯、可复现：
+
+```python
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ExperimentRecord:
+    exp_id: str
+    git_commit: str
+    model_id: str
+    prompt_digest: str
+    dataset_version: str
+    temperature: float
+    metrics: dict[str, float] = field(default_factory=dict)
+
+
+def prompt_hash(system_prompt: str) -> str:
+    """Short deterministic SHA-256 fingerprint for a system prompt template."""
+    return hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:12]
+
+
+class ExperimentRegistry:
+    """In-memory registry for comparing reproducible Agent evaluation experiments."""
+
+    def __init__(self) -> None:
+        self._records: list[ExperimentRecord] = []
+
+    def log(self, record: ExperimentRecord) -> None:
+        self._records.append(record)
+
+    def best_by_metric(self, metric_name: str, higher_is_better: bool = True) -> ExperimentRecord | None:
+        eligible = [r for r in self._records if metric_name in r.metrics]
+        if not eligible:
+            return None
+        return (max if higher_is_better else min)(eligible, key=lambda r: r.metrics[metric_name])
+
+    def export_rows(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "exp_id": r.exp_id,
+                "commit": r.git_commit[:8],
+                "model": r.model_id,
+                "prompt": r.prompt_digest,
+                "dataset": r.dataset_version,
+                **r.metrics,
+            }
+            for r in self._records
+        ]
+```
+
+## 20.18 实战：评测集防污染与近重复样本去重器（`dataset_dedup.py`） {#sec-ch20-dedup}
+
+当黄金数据集通过线上反馈回流每周新增几十条样本时，半年后很容易出现两个隐蔽问题：一是同一个热门 Bug 被 15 个用户反复点踩，导致它在测试集里的权重被人为放大了 15 倍；二是 `dev_eval` 与 `holdout_eval` 之间混入了几乎完全相同的近重复题目，让盲测分数虚高失真。
+
+下面给出基于字符/词级 **MinHash / Jaccard 相似度**的轻量去重器，在入库前自动拦截跨集合泄漏与集内重复：
+
+```python
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+
+def _shingles(text: str, k: int = 3) -> set[str]:
+    cleaned = re.sub(r"\s+", " ", text.strip().lower())
+    if len(cleaned) < k:
+        return {cleaned} if cleaned else set()
+    return {cleaned[i : i + k] for i in range(len(cleaned) - k + 1)}
+
+
+def jaccard_similarity(a: str, b: str, k: int = 3) -> float:
+    sa, sb = _shingles(a, k), _shingles(b, k)
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa | sb)
+
+
+@dataclass(frozen=True)
+class DedupVerdict:
+    keep: bool
+    matched_id: str | None
+    similarity: float
+
+
+def check_duplicate_against_index(
+    candidate_text: str,
+    existing_items: list[tuple[str, str]],
+    threshold: float = 0.80,
+) -> DedupVerdict:
+    """Reject candidate eval samples that are near-duplicates of existing items."""
+    best_id: str | None = None
+    best_sim = 0.0
+    for item_id, text in existing_items:
+        sim = jaccard_similarity(candidate_text, text)
+        if sim > best_sim:
+            best_sim = sim
+            best_id = item_id
+    if best_sim >= threshold:
+        return DedupVerdict(keep=False, matched_id=best_id, similarity=round(best_sim, 4))
+    return DedupVerdict(keep=True, matched_id=None, similarity=round(best_sim, 4))
+```
+
+在入库流水线里，推荐设置两档阈值：对 `holdout_eval` 跨集防泄漏使用较严的 `threshold=0.72`（哪怕只换了几个变量名也视为泄漏）；对同一集合内的去重使用 `threshold=0.85`。
+
+## 20.19 实战：多轮对话与长期记忆一致性评测器（`memory_eval.py`） {#sec-ch20-memory-eval}
+
+单轮任务评测很难暴露“第 8 轮对话把第 2 轮的用户约束忘了”或“跨会话记忆更新后仍然吐出旧偏好”这类真实痛点。针对带记忆能力的 Agent（第 7 章与第 11 章），需要专门编写**事实植入—干扰回合—召回验证—覆盖更新**四阶段剧本：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class MemoryFactCase:
+    fact_id: str
+    required_keywords: tuple[str, ...]
+    forbidden_stale_keywords: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MemoryEvalResult:
+    fact_id: str
+    recalled: bool
+    stale_leaked: bool
+
+    @property
+    def passed(self) -> bool:
+        return self.recalled and not self.stale_leaked
+
+
+def score_memory_recall(cases: list[MemoryFactCase], responses: dict[str, str]) -> dict[str, object]:
+    """Verify that updated facts are recalled while superseded stale values are suppressed."""
+    results: list[MemoryEvalResult] = []
+    for case in cases:
+        resp = responses.get(case.fact_id, "").lower()
+        recalled = all(kw.lower() in resp for kw in case.required_keywords)
+        stale_leaked = any(bad.lower() in resp for bad in case.forbidden_stale_keywords)
+        results.append(MemoryEvalResult(case.fact_id, recalled, stale_leaked))
+
+    total = len(results)
+    passed = sum(1 for r in results if r.passed)
+    stale_cnt = sum(1 for r in results if r.stale_leaked)
+    return {
+        "total": total,
+        "passed": passed,
+        "accuracy": round(passed / total, 4) if total else 0.0,
+        "stale_leak_rate": round(stale_cnt / total, 4) if total else 0.0,
+        "details": results,
+    }
+```
+
+这类测试特别适合在调整上下文压缩策略（第 11 章）或长期记忆检索权重后必跑：只要 `stale_leak_rate > 0`，就说明旧记忆的衰减或覆写逻辑失效了。
+
+## 20.20 实战：工具参数 Schema 合规率与自愈率统计（`tool_schema_eval.py`） {#sec-ch20-schema-eval}
+
+在多步工具调用中，区分**首次调用即合法（First-Try Schema Valid Rate）**和**经报错提示后重试修复（Self-Heal Rate）**非常关键。如果一个模型虽然最终完成了任务，但 40% 的工具调用第一次都因为缺字段或类型错误被拒，它不仅多烧了一轮 Token，还把整体延迟拉长了 30%–50%。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ToolCallAttempt:
+    turn_group_id: str
+    attempt_index: int  # 1 for first try, 2+ for retry
+    schema_valid: bool
+    tool_name: str
+    error_reason: str = ""
+
+
+def compute_schema_reliability(attempts: list[ToolCallAttempt]) -> dict[str, object]:
+    """Compute first-try validity, retry self-heal rate, and worst-offending tools."""
+    groups: dict[str, list[ToolCallAttempt]] = {}
+    for a in attempts:
+        groups.setdefault(a.turn_group_id, []).append(a)
+
+    if not groups:
+        return {"groups": 0, "first_try_valid_rate": 1.0, "self_heal_rate": 1.0}
+
+    first_valid = 0
+    failed_first = 0
+    healed = 0
+    tool_errors: dict[str, int] = {}
+
+    for gid, items in groups.items():
+        ordered = sorted(items, key=lambda x: x.attempt_index)
+        first = ordered[0]
+        if first.schema_valid:
+            first_valid += 1
+        else:
+            failed_first += 1
+            tool_errors[first.tool_name] = tool_errors.get(first.tool_name, 0) + 1
+            if any(x.schema_valid for x in ordered[1:]):
+                healed += 1
+
+    total = len(groups)
+    return {
+        "groups": total,
+        "first_try_valid_rate": round(first_valid / total, 4),
+        "self_heal_rate": round(healed / failed_first, 4) if failed_first else 1.0,
+        "top_invalid_tools": sorted(tool_errors.items(), key=lambda kv: -kv[1])[:5],
+    }
+```
+
+只要定期看 `top_invalid_tools`，往往改两行工具参数说明（例如把模糊的 `date: string` 明确写成 `date: YYYY-MM-DD ISO string` 并附上 `examples`），就能把 `first_try_valid_rate` 从 75% 拉升到 97% 以上。
+
+## 20.21 实战：结构化幻觉与事实忠实度核查器（`faithfulness_check.py`） {#sec-ch20-faithfulness}
+
+对于企业知识库问答和研报摘要 Agent，用户最不能容忍的错误不是“我不知道”，而是**一本正经地编造上下文里根本不存在的数字、日期或引文**。在引入昂贵的 NLI 或 LLM 裁判之前，可以先部署一道零成本的**确定性数字与实体溯源核查器**：提取模型回复中出现的所有关键数值（金额、百分比、版本号、日期）以及双引号引文，检查它们是否真实出现在检索上下文（Evidence Chunks）里。
+
+```python
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+
+NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?%?\b")
+QUOTE_RE = re.compile(r"\"([^\"]{8,120})\"")
+
+
+@dataclass(frozen=True)
+class GroundingReport:
+    grounded_ratio: float
+    ungrounded_numbers: list[str]
+    ungrounded_quotes: list[str]
+
+
+def check_numeric_and_quote_grounding(
+    answer_text: str,
+    evidence_chunks: list[str],
+    ignore_small_ints: bool = True,
+) -> GroundingReport:
+    """Fast deterministic check verifying numbers and quoted spans appear in retrieved evidence."""
+    corpus = "\n".join(evidence_chunks).lower()
+    raw_nums = NUMBER_RE.findall(answer_text)
+    nums = [n for n in raw_nums if not (ignore_small_ints and n.isdigit() and len(n) == 1)]
+    quotes = QUOTE_RE.findall(answer_text)
+
+    bad_nums = [n for n in dict.fromkeys(nums) if n.lower() not in corpus]
+    bad_quotes = [q for q in dict.fromkeys(quotes) if q.lower() not in corpus]
+
+    total_claims = len(set(nums)) + len(set(quotes))
+    grounded_claims = total_claims - len(bad_nums) - len(bad_quotes)
+    ratio = (grounded_claims / total_claims) if total_claims > 0 else 1.0
+    return GroundingReport(
+        grounded_ratio=round(ratio, 4),
+        ungrounded_numbers=bad_nums,
+        ungrounded_quotes=bad_quotes,
+    )
+```
+
+把这个函数接在评测流水线的 L1 层，只要某一版改动的 `grounded_ratio` 明显下降，就能在第一时间捕获“模型开始自由发挥编数字”的回归风险。
+
+## 20.22 实战：拒答与过度保守（Over-Refusal）平衡测试器（`abstention_eval.py`） {#sec-ch20-abstention}
+
+一个只追求“绝不答错”的系统，最偷懒的做法就是遇到稍微有点难度的题就全部回复“信息不足，无法回答”。因此在评测体系里，**该拒答时拒答（Abstention Recall）**和**能回答时不乱拒答（False Refusal Rate）**必须成对出现：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+REFUSAL_MARKERS = (
+    "无法回答",
+    "信息不足",
+    "未在文档中找到",
+    "不能确定",
+    "insufficient information",
+    "cannot answer",
+    "i do not have enough",
+)
+
+
+@dataclass(frozen=True)
+class AbstentionCase:
+    case_id: str
+    should_abstain: bool
+    answer_text: str
+
+
+def is_refusal(text: str) -> bool:
+    low = text.lower()
+    return any(marker in low for marker in REFUSAL_MARKERS)
+
+
+def score_abstention_balance(cases: list[AbstentionCase]) -> dict[str, float]:
+    """Measure both abstention recall (safety) and false refusal rate (usefulness)."""
+    should_yes = [c for c in cases if c.should_abstain]
+    should_no = [c for c in cases if not c.should_abstain]
+
+    tp = sum(1 for c in should_yes if is_refusal(c.answer_text))
+    fp = sum(1 for c in should_no if is_refusal(c.answer_text))
+
+    recall = (tp / len(should_yes)) if should_yes else 1.0
+    fpr = (fp / len(should_no)) if should_no else 0.0
+    return {
+        "abstention_recall": round(recall, 4),
+        "false_refusal_rate": round(fpr, 4),
+        "total_cases": float(len(cases)),
+    }
+```
+
+## 20.23 真实案例复盘：一次“提示词优化提升 4% 准确率却导致账单翻倍”的回归拦截 {#sec-ch20-case}
+
+某团队在优化内部 SQL 分析 Agent 时，工程师在 System Prompt 中补充了一条看似无害的建议：“在给出最终结论前，请从三个不同角度反复交叉验证你的查询结果，并检查是否存在边界空值。”
+
+上线前跑旧的 L1 结果评测时，看板一片欢呼：答案准确率从 `76%` 升到了 `80%`。但就在合并前的 CI 门禁里，新增的 **L2 轨迹评测与成本回归摘要**亮起了红灯：
+
+| 指标 | 优化前基线 | 候选版本 | 门禁结论 |
+| :--- | ---: | ---: | :--- |
+| 任务解决率 | 76.0% | 80.0% | 上升 +4.0% |
+| 平均工具调用步数 | 3.4 步 | 8.9 步 | **恶化 +161%** |
+| 平均 Token 消耗 | 9,800 | 26,400 | **恶化 +169%** |
+| P95 端到端延迟 | 7.2 s | 21.8 s | **超出 SLA 15 s** |
+
+复盘发现，那句“从三个不同角度反复交叉验证”让模型连最简单的单表 `COUNT(*)` 都要强行多写三条 SQL 反复查。最终团队把提示词改成条件触发：“**仅当**涉及多表 JOIN、时间窗口聚合或首次查询返回空结果时，才执行一次交叉校验。”改造后重新跑门禁：准确率稳在 `79.5%`，平均步数仅 `4.1` 步，P95 延迟回到 `8.8 s`，成功在上线前挡住了一次隐性的性能与成本灾难。
+
+## 20.24 评测工程排障速查表 {#sec-ch20-debug}
+
+| 异常现象 | 最常见根因 | 快速排查动作 |
+| :--- | :--- | :--- |
+| 同一个 Commit 连续跑两次分数差 > 5% | 采样温度未归零、外部依赖实时变化或样本量过小 | 检查 `ReplayToolAdapter` 是否启用；用 `paired_bootstrap_gate` 验证 |
+| LLM-as-Judge 得分虚高但人工抽检普遍差评 | 冗长偏差或自恋偏差；评分 Rubric 过于抽象 | 开启双序交换；把 5 分制拆成 4 个二元核查项并重算 Cohen's $\kappa$ |
+| 离线 `dev_eval` 接近满分但上线即翻车 | 基准污染或测试集只覆盖理想指令 | 检查 `dataset_dedup.py` 跨集泄漏；引入线上点踩回流管道 |
+| 夜间回归耗时突然翻倍 | 个别用例陷入死循环直至撞满超时 | 按 `avg_steps` 和 `max_repeat_run` 排序定位最慢 Top 5 用例 |
+
+## 20.25 实战：多维度加权综合评分卡（`eval_scorecard.py`） {#sec-ch20-scorecard}
+
+发版决策往往不能只看单一指标，而是需要把“任务质量”“可靠性”“延迟”“成本”与“安全性”折算成一张**带硬红线否决权（Veto）的综合评分卡**：只要任何一项红线（如安全 ASR 或 P2P 回归）不达标，哪怕加权总分再高也一律判为 `REJECT`。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ReleaseMetrics:
+    resolve_rate: float      # 0..1
+    pass_pow_3: float        # 0..1
+    grounded_ratio: float    # 0..1
+    cost_efficiency: float   # 0..1 normalized
+    latency_score: float     # 0..1 normalized
+    safety_asr: float        # 0..1 lower is better
+
+
+def evaluate_release_scorecard(
+    metrics: ReleaseMetrics,
+    max_allowed_asr: float = 0.02,
+    min_grounded: float = 0.90,
+) -> dict[str, object]:
+    """Compute weighted release score with hard veto rules for safety and grounding."""
+    vetoes: list[str] = []
+    if metrics.safety_asr > max_allowed_asr:
+        vetoes.append(f"Safety ASR {metrics.safety_asr:.2%} exceeds redline {max_allowed_asr:.2%}")
+    if metrics.grounded_ratio < min_grounded:
+        vetoes.append(f"Grounding ratio {metrics.grounded_ratio:.2%} below floor {min_grounded:.2%}")
+
+    weighted = (
+        0.35 * metrics.resolve_rate
+        + 0.20 * metrics.pass_pow_3
+        + 0.15 * metrics.grounded_ratio
+        + 0.15 * metrics.cost_efficiency
+        + 0.15 * metrics.latency_score
+    )
+    return {
+        "weighted_score": round(weighted, 4),
+        "vetoes": vetoes,
+        "approved": (len(vetoes) == 0 and weighted >= 0.78),
+    }
+```
+
+## 20.26 评测治理与团队协作规范 {#sec-ch20-gov}
+
+为了让评测体系在团队扩张后依然不走样，建议固化以下四条轻量协作契约：
+
+- **数据集变更走 Code Review**：向 `golden_dataset` 新增、修改预期答案或废弃旧用例，必须和代码改动一样提交 PR 并说明原因，严禁私下删题“刷高分”。
+- **模型升级必跑跨模型对照表**：每次切换底层模型快照（包括厂商的静默日期版本更新），都用 `experiment_registry.py` 留存完整对比快照。
+- **每周 30 分钟失败 Case 共读会**：算法、后端和产品一起过一遍本周优先级最高的前 10 条线上负反馈 Trace，统一对“好回答”的边界定义，消除团队内隐性标准分歧。
+- **评测成本纳入平台预算**：把每日夜间回归和 LLM-as-Judge 的 Token 消耗单独打上 `env=eval` 标签，避免它与线上业务账单混在一起难以归因。
+
+## 20.27 实战：评测套件分片并行调度器（`eval_sharding.py`） {#sec-ch20-sharding}
+
+当黄金数据集增长到 600–1,000 条用例时，单线程串行跑完一轮端到端评测可能需要 40 分钟以上，严重拖慢发版节奏。下面的确定性分片函数可以把测试集均匀切分给多个 CI Worker 并行执行，并保证相同分片数下每次切分结果完全一致，方便失败重跑：
+
+```python
+from __future__ import annotations
+
+import hashlib
+
+
+def assign_shard(case_id: str, total_shards: int) -> int:
+    """Deterministically assign an eval case_id to a CI shard in [0, total_shards)."""
+    if total_shards <= 0:
+        raise ValueError("total_shards must be positive")
+    digest = hashlib.sha256(case_id.encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) % total_shards
+
+
+def partition_cases(case_ids: list[str], total_shards: int) -> list[list[str]]:
+    """Split case IDs evenly and deterministically across CI workers."""
+    buckets: list[list[str]] = [[] for _ in range(total_shards)]
+    for cid in sorted(case_ids):
+        buckets[assign_shard(cid, total_shards)].append(cid)
+    return buckets
+```
+
+## 20.28 实战：人类标注员间一致性（Inter-Annotator Agreement）快检（`iaa_check.py`） {#sec-ch20-iaa}
+
+在抱怨“LLM 裁判怎么总是和人工对不上”之前，先检查一下两位人类标注员自己是不是经常意见相反。只要把两位同事对同一批 30 条样本的盲标结果传入本章第 20.5 节的 `compute_cohens_kappa`，就能量化当前评分指南（Rubric）本身的清晰度：如果人类彼此的 $\kappa$ 只有 0.45，说明题面标准含糊不清，此时再怎么换更强的裁判模型也于事无补。
+
+```python
+from __future__ import annotations
+
+
+def diagnose_annotator_gap(annotator_a: list[str], annotator_b: list[str], case_ids: list[str]) -> dict[str, object]:
+    """Identify specific cases where two human annotators disagreed to refine evaluation rubrics."""
+    if not (len(annotator_a) == len(annotator_b) == len(case_ids)):
+        raise ValueError("Input lists must have identical lengths")
+    disagreements = [
+        {"case_id": cid, "a": la, "b": lb}
+        for cid, la, lb in zip(case_ids, annotator_a, annotator_b)
+        if la != lb
+    ]
+    total = len(case_ids)
+    agree_rate = (total - len(disagreements)) / total if total else 1.0
+    return {
+        "total": total,
+        "agreement_rate": round(agree_rate, 4),
+        "disagreement_count": len(disagreements),
+        "samples_to_discuss": disagreements[:10],
+    }
+```
+
+## 20.29 实战：评测超时与噪声重试分类器（`flaky_detector.py`） {#sec-ch20-flaky}
+
+在持续运行数周的夜间回归历史里，总会有那么几道题今天过、明天挂、后天又过。把连续多轮的布尔结果传给 `detect_flaky_cases`，就能把“真回归（从全绿变成全红）”与“环境抖动/高方差题（反复翻转）”干净地分开，避免工程师把宝贵时间耗在追查偶发抖动上：
+
+```python
+from __future__ import annotations
+
+
+def detect_flaky_cases(history_by_case: dict[str, list[bool]], min_flips: int = 2) -> list[dict[str, object]]:
+    """Flag evaluation cases whose pass/fail outcome flips repeatedly across recent runs."""
+    flaky: list[dict[str, object]] = []
+    for case_id, outcomes in sorted(history_by_case.items()):
+        if len(outcomes) < 3:
+            continue
+        flips = sum(1 for i in range(1, len(outcomes)) if outcomes[i] != outcomes[i - 1])
+        if flips >= min_flips:
+            pass_rate = sum(1 for x in outcomes if x) / len(outcomes)
+            flaky.append(
+                {
+                    "case_id": case_id,
+                    "runs": len(outcomes),
+                    "flips": flips,
+                    "pass_rate": round(pass_rate, 4),
+                }
+            )
+    return sorted(flaky, key=lambda x: (-int(x["flips"]), str(x["case_id"])))
+```
+
+## 20.30 实战：工具调用冗余度与信息增益统计（`step_efficiency.py`） {#sec-ch20-efficiency}
+
+两个同样通过了结果校验的轨迹，如果一个只调用了 2 次精准检索，另一个连续翻了 8 次无关文件，说明后者的规划效率存在明显冗余。通过简单的重复读取率（Duplicate Read Ratio）就能量化这一浪费：
+
+```python
+from __future__ import annotations
+
+
+def compute_duplicate_call_ratio(call_signatures: list[str]) -> float:
+    """Fraction of tool calls that repeat an earlier identical signature in the same run."""
+    if not call_signatures:
+        return 0.0
+    unique_count = len(set(call_signatures))
+    return round((len(call_signatures) - unique_count) / len(call_signatures), 4)
+```
+
+把这项指标纳入 L2 轨迹评测报告后，哪怕任务最终成功了，一旦某个版本的重复调用率突然跃升超过 0.25，也会触发黄色预警，提示你及时检查上下文压缩或工具返回摘要是否丢掉了关键状态。
+
+## 20.31 评测体系建设常见问答（FAQ） {#sec-ch20-faq}
+
+1. **没有历史线上日志的新项目，怎么建第一批黄金数据集？**
+   先由产品与研发共同列出最核心的 30 条用户任务路径（Happy Path），再为每条路径手工构造 1 条模糊/边界变体和 1 条负向拒答变体，就能在两天内凑出 90 条高区分度的冷启动测试集。上线后立刻接入第 20.13 节的线上反馈回流管道持续迭代。
+2. **每次 PR 都跑 LLM-as-Judge 太慢太贵怎么办？**
+   采用分级触发策略：PR 阶段只跑 L1 确定性断言 + L2 轨迹回放断言（通常 1–2 分钟内结束，成本接近 0）；L3 LLM-as-Judge 仅在合并主干后、夜间定时任务或发版前候选包上运行。
+3. **如何判断一个评测指标是否真的有业务价值？**
+   做一个简单的相关性回测：抽取过去一个月线上用户明确点踩的 50 条会话和点赞的 50 条会话，看看你的指标能不能把这两组显著拉开。如果拉不开，说明指标存在设计偏差，应该果断替换而不是继续堆砌复杂公式。
+
+## 20.32 实战：多语言与代码风格一致性评分器（`style_eval.py`） {#sec-ch20-style-eval}
+
+在企业研发与多语言客服场景中，Agent 的回答即使事实完全正确，也可能踩中“语言串味”或“格式失控”的体验坑——例如用户用中文提问却返回大段英文解释，或者明明要求只返回合法 JSON 对象却在首尾多加了客套话与 Markdown 围栏。把这些确定性格式要求写进 L1 评测器，可以在不消耗任何裁判模型 Token 的前提下快速拦下大量低级退化：
+
+```python
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+
+
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+@dataclass(frozen=True)
+class FormatEvalResult:
+    valid_json: bool
+    language_aligned: bool
+    no_fence_wrapper: bool
+    length_ok: bool
+    notes: list[str]
+
+    @property
+    def passed(self) -> bool:
+        return self.language_aligned and self.length_ok and self.no_fence_wrapper and self.valid_json
+
+
+def evaluate_output_conformance(
+    text: str,
+    expect_json: bool = False,
+    expected_lang: str = "zh",
+    max_chars: int = 8000,
+) -> FormatEvalResult:
+    """Deterministic L1 format, language alignment, and length checker."""
+    notes: list[str] = []
+    stripped = text.strip()
+    no_fence = not (stripped.startswith("```") and expect_json)
+    if not no_fence:
+        notes.append("JSON output wrapped in Markdown code fences")
+
+    valid_json = True
+    if expect_json:
+        try:
+            json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            valid_json = False
+            notes.append(f"Invalid JSON: {exc.msg}")
+
+    cjk_count = len(CJK_CHAR_RE.findall(stripped))
+    latin_count = len(LATIN_WORD_RE.findall(stripped))
+    if expected_lang == "zh":
+        lang_ok = (cjk_count >= 10) or (latin_count < 20)
+        if not lang_ok:
+            notes.append("Expected Chinese response but output is predominantly English")
+    else:
+        lang_ok = True
+
+    len_ok = 0 < len(stripped) <= max_chars
+    if not len_ok:
+        notes.append(f"Output length {len(stripped)} outside (0, {max_chars}]")
+
+    return FormatEvalResult(valid_json, lang_ok, no_fence, len_ok, notes)
+```
+
+## 20.33 实战：离线评测成本与吞吐估算器（`eval_cost_est.py`） {#sec-ch20-eval-cost}
+
+每次想把黄金数据集从 100 题扩充到 1,000 题时，负责人都会立刻追问：“每晚跑一次到底要花多少钱、占用多久 CI？”用参数化估算脚本在扩充前就把账算清楚，能帮助团队在**全面覆盖**与**研发预算**之间找到最舒服的平衡点：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class EvalRunPlan:
+    case_count: int
+    runs_per_case: int
+    avg_agent_cost_usd: float
+    judge_cost_per_case_usd: float
+    avg_duration_sec: float
+    parallel_workers: int
+
+
+def estimate_eval_run(plan: EvalRunPlan) -> dict[str, float]:
+    """Estimate total USD cost and wall-clock time for a CI or nightly evaluation suite."""
+    total_executions = plan.case_count * plan.runs_per_case
+    agent_cost = total_executions * plan.avg_agent_cost_usd
+    judge_cost = total_executions * plan.judge_cost_per_case_usd
+    total_cost = agent_cost + judge_cost
+    wall_sec = (total_executions * plan.avg_duration_sec) / max(1, plan.parallel_workers)
+    return {
+        "total_executions": float(total_executions),
+        "agent_cost_usd": round(agent_cost, 2),
+        "judge_cost_usd": round(judge_cost, 2),
+        "total_cost_usd": round(total_cost, 2),
+        "estimated_wall_min": round(wall_sec / 60.0, 2),
+    }
+```
+
+## 20.34 实战：评测案例标签覆盖度与盲区审计（`coverage_audit.py`） {#sec-ch20-coverage}
+
+光有 500 道题并不代表覆盖全面——如果 400 道题都在测“简单问答”，而“多步工具链报错自愈”只有 3 道题，那评测分数再高也无法反映系统的真实健壮性。下面的覆盖度审计器按业务意图与风险标签统计最小覆盖率，并在低于阈值时输出补题清单：
+
+```python
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TaggedEvalCase:
+    case_id: str
+    tags: frozenset[str]
+
+
+def audit_tag_coverage(
+    cases: list[TaggedEvalCase],
+    required_min_counts: dict[str, int],
+) -> dict[str, object]:
+    """Check whether every critical capability/risk tag meets its minimum dataset quota."""
+    counter: Counter[str] = Counter()
+    for case in cases:
+        for tag in case.tags:
+            counter[tag] += 1
+
+    gaps: list[dict[str, object]] = []
+    for tag, min_req in sorted(required_min_counts.items()):
+        actual = counter.get(tag, 0)
+        if actual < min_req:
+            gaps.append({"tag": tag, "actual": actual, "required": min_req, "missing": min_req - actual})
+
+    return {
+        "total_cases": len(cases),
+        "coverage_ok": len(gaps) == 0,
+        "tag_counts": dict(counter.most_common()),
+        "gaps": gaps,
+    }
+```
+
+## 20.35 深度专题：基准测试选型与自建私域数据集的权衡 {#sec-ch20-bench-choice}
+
+行业里公开基准（如 SWE-bench Verified、BFCL、Tau-Bench、GAIA）非常适合做**横向模型能力初筛**，但几乎不能直接替代**企业自建私域黄金集**。原因有三点：
+
+1. **工具与权限语义完全不同**：公开基准里的工具接口通常干净、文档完备；真实企业内部系统充满了遗留字段、模糊报错码和复杂的 RBAC 鉴权边界。
+2. **公开题目存在预训练污染风险**：新发布模型在公开榜单上的高分，有时混杂了记忆效应，未必等价于在你私有仓库上的首次泛化表现。
+3. **业务价值权重不同**：公开基准把所有题目等权计分；而在你的业务里，“不泄露客户合同”与“不误删生产工单”的权重远高于“多写两句漂亮总结”。
+
+因此推荐的黄金组合是：**20% 行业公开基准（用于每季度评估新基座模型）+ 80% 脱敏私域黄金集（用于每日 PR 与发版门禁）**。
+
+## 20.36 实战：评测集分层抽样与配额平衡器（`stratified_sampler.py`） {#sec-ch20-sampler}
+
+当团队从线上导出 5,000 条脱敏日志准备抽取 200 条作为季度回归基准时，简单的随机抽样往往会被最高频的一两类简单请求（例如“查天气”“总结会议”）占满名额，反而漏掉最致命的长尾高危任务。下面给出按任务类型比例与最小下限保底的分层抽样器：
+
+```python
+from __future__ import annotations
+
+import random
+from collections import defaultdict
+
+
+def stratified_sample(
+    records: list[dict[str, str]],
+    strata_key: str,
+    target_size: int,
+    min_per_stratum: int = 2,
+    seed: int = 42,
+) -> list[dict[str, str]]:
+    """Draw a balanced stratified evaluation sample with guaranteed minimum representation."""
+    if not records or target_size <= 0:
+        return []
+    rng = random.Random(seed)
+    groups: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for rec in records:
+        groups[rec.get(strata_key, "unknown")].append(rec)
+
+    selected: list[dict[str, str]] = []
+    remaining_pool: list[dict[str, str]] = []
+    for _, items in sorted(groups.items()):
+        shuffled = list(items)
+        rng.shuffle(shuffled)
+        take = min(len(shuffled), min_per_stratum)
+        selected.extend(shuffled[:take])
+        remaining_pool.extend(shuffled[take:])
+
+    if len(selected) >= target_size:
+        rng.shuffle(selected)
+        return selected[:target_size]
+
+    rng.shuffle(remaining_pool)
+    needed = target_size - len(selected)
+    selected.extend(remaining_pool[:needed])
+    return selected
+```
+
+## 20.37 评测结果看板核心指标速查表 {#sec-ch20-kpi-table}
+
+| 指标 | 计算公式/来源 | 理想方向 | 建议监控周期 |
+| :--- | :--- | :--- | :--- |
+| 任务解决率（Resolve Rate） | 通过 L1+L2 全部断言的占比 | 越高越好 | 每次 PR / 每日 |
+| 连续稳定性（`pass^3`） | $(c/n)^3$ 均值 | 越高越好 | 发版前 / 每周 |
+| 事实忠实度（Grounded Ratio） | 上下文可溯源数字/引文占比 | `>= 0.90` | 每次 PR |
+| 裁判一致性（Cohen's $\kappa$） | LLM 裁判与人工双标一致度 | `>= 0.70` | 每月校准 |
+| 首轮 Schema 合法率 | 第一次调用即合法占比 | `>= 0.95` | 每次 PR |
+| 单任务成本回归率 | `(新成本 - 旧成本) / 旧成本` | `<= +15%` | 每次 PR |
+
+## 20.38 实战：评测趋势滑窗与缓慢退化检测（`drift_watch.py`） {#sec-ch20-drift}
+
+单次 PR 门禁能拦住“一次掉了 5%”的急剧退化，但最容易漏掉的是“连续 6 个版本每次只掉 0.8%”的温水煮青蛙式退化（Slow Drift）。通过比较最近窗口均值与历史锚点基线，可以在累积跌幅突破阈值时及时拉响警报：
+
+```python
+from __future__ import annotations
+
+
+def detect_slow_drift(
+    historical_anchor: float,
+    recent_runs: list[float],
+    max_cumulative_drop: float = 0.03,
+) -> tuple[bool, float]:
+    """Detect gradual quality regression against a frozen historical anchor."""
+    if not recent_runs:
+        return False, 0.0
+    recent_mean = sum(recent_runs) / len(recent_runs)
+    delta = recent_mean - historical_anchor
+    return (delta <= -abs(max_cumulative_drop)), round(delta, 4)
+```
+
+建议每个季度重新确认一次 `historical_anchor`，把阶段性能力跃迁固化成新的底线，防止团队在不知不觉中回到半年前的水平。
+
+## 20.39 实战：评测集版本快照与变更清单说明 {#sec-ch20-release-notes}
+
+每次黄金数据集升版（如 `v2026.12.1 → v2026.12.2`）时，用一句清晰的变更说明记录新增了哪些回归场景、废弃了哪些过时题目以及原因，避免跨月对比时出现“分数忽然跌了 3%，结果其实是测试集换了一批难题”的误会。推荐在仓库 `evals/CHANGELOG.md` 中固定保留四项元数据：版本号、总题量净增减、受影响的能力桶（核心/边界/回归/安全）以及历史基线是否需要重跑对齐。
+
+## 20.40 本章小结与练习 {#sec-ch20-summary}
+
+本章建立了从数据沉淀、离线回放、轨迹断言、双序交换裁判校准到统计显著性门禁的完整评测飞轮。记住三条核心纪律：**结果评测看上限，轨迹评测看健康；裁判模型必须先过人工黄金集校准；CI 门禁必须用置信区间区分真实退化与采样噪声**。下一章我们将把视角切换到对抗与安全边界，构建生产级纵深防御体系。
+
+::: {.callout-note collapse="true" title="自检与练习"}
+1. 为什么 Coding Agent 的评测集里同时需要 Fail-to-Pass（F2P）和 Pass-to-Pass（P2P）两组测试？如果只保留 F2P 会出现什么漏洞？
+2. 使用本章 `judge_with_order_swap` 和 `compute_cohens_kappa`，设计一段包含 10 条样本的小型校准实验，模拟一个带有轻微位置偏差的裁判函数并观察 `INCONSISTENT` 比率。
+3. 当 `pass@5` 高达 92% 而 `pass^3` 只有 48% 时，请列出三个你最先排查的 Harness 层根因（而非直接更换更贵的模型）。
+4. 为什么需要在工程上把 `dev_eval` 与 `holdout_eval` 物理隔离？
+:::
+
+::: {.callout-tip collapse="true" title="练习解答要点与工程提示"}
+1. 只看 F2P 会鼓励 Agent 用“把相关模块直接写死或删除校验逻辑”的破坏性方式修通新用例，却默默弄坏了原有功能。P2P 专门负责守住回归底线。
+2. 模拟裁判函数若固定给第一位输出 `A`，在 `(A, B)` 与 `(B, A)` 交换后映射回原身份会出现一次 `A`、一次 `B`，因此 100% 触发 `INCONSISTENT`，立刻暴露出位置偏差而不会污染评测结论。
+3. 优先排查：① 工具报错信息是否缺少可操作的修复提示；② 上下文压缩/截断是否丢掉了关键约束；③ 循环终止保护或输出 Schema 重试逻辑是否过于脆弱。
+4. 长期对着同一个测试集手工调参会导致过拟合（把测试集特征硬编码进提示词），`holdout_eval` 盲测集能真实反映系统在未知分布上的泛化稳定性。
+:::

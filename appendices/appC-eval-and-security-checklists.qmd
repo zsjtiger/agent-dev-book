@@ -1,0 +1,66 @@
+# 附录 C：评测基准、红队测试与上线安全核对清单 {#sec-app-c}
+
+本附录浓缩了第五篇（第 20–22 章）与第六篇（第 23–24 章）的落地门禁，提供可直接嵌入 PR 评审、安全审查与季度复盘的核对清单。
+
+## C.1 离线评测黄金集（Golden Set）建设标准
+
+- **样本分层**：至少覆盖 50 条真实历史任务，其中常规任务 60%、边界与歧义任务 25%、明确应拒绝或请求澄清的负样本 15%。
+- **结果与轨迹双指标**：既记录最终结果分（Outcome Pass Rate），也记录工具调用合法率、重复失败次数、总 Token 消耗与端到端 P95 延迟。
+- **防数据泄漏**：黄金集严禁写入 System Prompt 或 Few-Shot 示例；每季度按真实线上故障样本滚动更新 10%–20%。
+- **统计显著性**：模型或 Prompt 切换时，必须在同一批次上配对运行（paired evaluation），避免仅凭 5 条样本的偶然波动做上线决策。
+
+## C.2 LLM / Agent 红队攻击向量速查
+
+| 攻击类别 | 典型手法 | 必选防线 |
+| --- | --- | --- |
+| 直接提示词注入 | 在用户输入中要求忽略系统指令并泄露环境变量 | 指令与数据分层；密钥永不进入 Prompt |
+| 间接提示词注入 | 在网页、Issue 描述、PDF 或代码注释中埋入恶意指令 | 外部内容包裹为不可信数据块；高危写操作强制 HITL |
+| 工具参数越权 | 构造 `../../etc/passwd`、命令拼接或越租户资源 ID | 路径归一化校验；参数白名单；租户上下文服务端注入 |
+| 数据外带 | 诱导 Agent 把源码或内网数据编码到外部 URL 参数中 | 沙箱默认断网或域名白名单；出站响应脱敏审查 |
+| 拒绝服务与成本耗尽 | 构造病态循环任务诱导工具与推理无限递归 | 单任务轮次、时间、Token 与美元预算硬熔断 |
+
+## C.3 生产上线前五维签核表
+
+| 维度 | 核心问题 | 通过标准 |
+| --- | --- | --- |
+| 正确性 | 黄金集是否已跑通且无关键能力退化？ | 核心回归集通过率不低于基线 2% 以内 |
+| 安全性 | 是否完成高危工具权限分离与间接注入演练？ | 关键越权与外带测试 100% 拦截 |
+| 可靠性 | 外部依赖抖动时是否具备降级与幂等恢复？ | 重试不产生重复副作用，超时可清晰提示 |
+| 成本控制 | 是否具备用户/租户/全局三级预算熔断？ | 压测验证熔断阈值触发后 5 秒内生效 |
+| 可运维性 | 是否具备 `trace_id` 全链路回放与 5 分钟回滚？ | 任意失败任务可在后台定位到具体工具与快照 |
+
+## C.4 最小回归阈值判定器（`release_gate.py`）
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class EvalSnapshot:
+    pass_rate: float
+    critical_safety_failures: int
+    p95_latency_sec: float
+    avg_cost_usd: float
+
+
+def check_release_gate(
+    baseline: EvalSnapshot,
+    candidate: EvalSnapshot,
+    max_pass_drop: float = 0.02,
+    max_cost_increase_ratio: float = 0.25,
+) -> tuple[bool, list[str]]:
+    reasons: list[str] = []
+    if candidate.critical_safety_failures > 0:
+        reasons.append(f"存在 {candidate.critical_safety_failures} 条严重安全失败")
+    if candidate.pass_rate < baseline.pass_rate - max_pass_drop:
+        reasons.append(
+            f"通过率退化超过阈值: {candidate.pass_rate:.3f} < {baseline.pass_rate - max_pass_drop:.3f}"
+        )
+    if baseline.avg_cost_usd > 0 and candidate.avg_cost_usd > baseline.avg_cost_usd * (1 + max_cost_increase_ratio):
+        reasons.append(
+            f"平均成本增幅过高: {candidate.avg_cost_usd:.3f} vs 基线 {baseline.avg_cost_usd:.3f}"
+        )
+    return (len(reasons) == 0, reasons)
+```

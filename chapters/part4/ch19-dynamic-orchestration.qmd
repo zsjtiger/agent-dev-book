@@ -1,0 +1,1956 @@
+# 动态工作流图、共享状态仲裁与分布式集群治理 {#sec-ch19}
+
+::: {.callout-tip}
+## 本章学习目标
+
+读完本章后，你将能够：
+
+1. 设计并实现支持 **条件路由（Conditional Routing）**、**并行扇出/扇入（Fan-out / Fan-in）** 与 **有界自修复循环（Bounded Loop）** 的确定性 **`StateGraph` 动态编排引擎**。
+2. 掌握 **黑板模式（Shared Blackboard）** 下多 Agent 并发写冲突的本质，使用 **乐观并发控制（Optimistic CAS）+ 字段级 Reducer** 与 **冲突仲裁队列** 实现零脏写状态更新。
+3. 构建企业级 **分布式多 Agent 控制平面（Control Plane）**，涵盖多租户配额网关、持久化调度器、上游熔断器（Circuit Breaker）与全局成本护栏。
+4. 结合 **SLA 退化策略** 与 **异构 Worker 池隔离**（通用 Worker / gVisor 沙箱编码 Worker / 远端 A2A 连接池），避免单一慢任务或故障租户拖垮整个集群。
+5. 完成第四篇全部架构拼图，建立面向规模化多 Agent 生产系统的运行治理与容量规划视角。
+:::
+
+## 19.1 为什么固定 DAG 不够用：从静态流水线到有界动态图 {#sec-ch19-why}
+
+第 15 章的波次 DAG 调度器非常擅长解决依赖关系已知、单向向前推进的多模块重构任务。然而，真实的复杂企业工作流往往带有**运行期条件分支与反思回路**：
+
+- “先做意图分类：如果是简单问答走路径 A（1 秒返回）；如果是代码修改走路径 B（拉起沙箱）；如果涉及资金/权限变更直接走路径 C（升级 HITL）。”
+- “生成补丁或分析报告后交给 `Evaluator Gate` 审查：若通过则流向 `END`；若未通过，带着具体扣分理由**回跳**到 `Router Node` 重新修复——但**最多回跳 3 次**（`MaxLoop=3`），防止死循环烧钱。”
+
+这种“**条件边 + 有界环路 + 共享状态 Reducer**”的抽象，正是现代编排框架（如 LangGraph、自研 StateGraph 内核）的核心模型，如 @fig-dynamic-stategraph 所示。
+
+![支持条件路由与有界环路的动态 StateGraph 编排图](../../figures/ch19/fig-19-01-dynamic-stategraph.jpg){#fig-dynamic-stategraph}
+
+::: {.callout-important}
+## 动态图的铁律：每一个环路都必须有硬计数器
+
+无界环路（Unbounded Cycle）是生产环境成本爆炸的第一元凶。在 `StateGraph` 引擎里，任何允许回跳的边都必须绑定 **`max_loops` 全局步数/节点重入计数器**——一旦达到上限，由引擎**代码层面**强制路由至降级终态或人类接管节点，绝不寄希望于模型“自己觉得该停了”。
+:::
+
+## 19.2 实战：轻量确定性 `StateGraph` 引擎（`state_graph.py`） {#sec-ch19-graph-code}
+
+下面我们编写一个零外部重依赖、可直接嵌入生产的 `StateGraph` 核心引擎。它支持普通边、条件路由函数、字段级确定性合并 Reducer（防止并行节点互相覆盖状态）以及硬性 `max_steps` 环路熔断。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+
+NodeFn = Callable[[dict[str, Any]], dict[str, Any]]
+RouterFn = Callable[[dict[str, Any]], str]
+ReducerFn = Callable[[Any, Any], Any]
+
+START = "__START__"
+END = "__END__"
+
+
+class GraphLoopLimitError(RuntimeError):
+    """Raised when dynamic graph execution exceeds its hard step bound."""
+
+
+@dataclass
+class GraphTraceStep:
+    step_index: int
+    node_name: str
+    delta_keys: list[str]
+    next_node: str
+
+
+@dataclass
+class GraphRunResult:
+    final_state: dict[str, Any]
+    terminated_cleanly: bool
+    stop_reason: str
+    trace: list[GraphTraceStep] = field(default_factory=list)
+
+
+def append_list_reducer(old: Any, new: Any) -> list[Any]:
+    base = list(old) if isinstance(old, list) else []
+    if isinstance(new, list):
+        base.extend(new)
+    else:
+        base.append(new)
+    return base
+
+
+def overwrite_reducer(_old: Any, new: Any) -> Any:
+    return new
+
+
+class StateGraph:
+    """Deterministic cyclic state-graph orchestrator with field reducers and loop guards."""
+
+    def __init__(self, field_reducers: Optional[dict[str, ReducerFn]] = None) -> None:
+        self._nodes: dict[str, NodeFn] = {}
+        self._edges: dict[str, str] = {}
+        self._cond_edges: dict[str, RouterFn] = {}
+        self._reducers: dict[str, ReducerFn] = dict(field_reducers or {})
+        self._entry: Optional[str] = None
+
+    def add_node(self, name: str, fn: NodeFn) -> None:
+        if name in {START, END}:
+            raise ValueError(f"Reserved node name: {name}")
+        self._nodes[name] = fn
+
+    def set_entry(self, node_name: str) -> None:
+        if node_name not in self._nodes:
+            raise KeyError(f"Entry node not registered: {node_name}")
+        self._entry = node_name
+
+    def add_edge(self, src: str, dst: str) -> None:
+        if src not in self._nodes:
+            raise KeyError(f"Unknown source node: {src}")
+        if dst != END and dst not in self._nodes:
+            raise KeyError(f"Unknown destination node: {dst}")
+        self._edges[src] = dst
+
+    def add_conditional_edge(self, src: str, router_fn: RouterFn) -> None:
+        if src not in self._nodes:
+            raise KeyError(f"Unknown source node: {src}")
+        self._cond_edges[src] = router_fn
+
+    def _apply_delta(self, state: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
+        nxt = dict(state)
+        for k, v in delta.items():
+            reducer = self._reducers.get(k, overwrite_reducer)
+            nxt[k] = reducer(nxt.get(k), v)
+        return nxt
+
+    def run(
+        self,
+        initial_state: dict[str, Any],
+        max_steps: int = 12,
+        max_node_visits: int = 4,
+    ) -> GraphRunResult:
+        if self._entry is None:
+            raise RuntimeError("Entry node has not been set.")
+
+        state = dict(initial_state)
+        current = self._entry
+        visits: dict[str, int] = {}
+        trace: list[GraphTraceStep] = []
+
+        for step in range(1, max_steps + 1):
+            if current == END:
+                return GraphRunResult(state, True, "reached_end", trace)
+
+            visits[current] = visits.get(current, 0) + 1
+            if visits[current] > max_node_visits:
+                return GraphRunResult(
+                    state, False, f"node_visit_limit_exceeded:{current}", trace
+                )
+
+            delta = self._nodes[current](state) or {}
+            state = self._apply_delta(state, delta)
+
+            if current in self._cond_edges:
+                nxt = self._cond_edges[current](state)
+            else:
+                nxt = self._edges.get(current, END)
+
+            if nxt != END and nxt not in self._nodes:
+                return GraphRunResult(
+                    state, False, f"invalid_next_node:{nxt}", trace
+                )
+
+            trace.append(GraphTraceStep(step, current, sorted(delta.keys()), nxt))
+            current = nxt
+
+        if current == END:
+            return GraphRunResult(state, True, "reached_end", trace)
+        return GraphRunResult(state, False, f"max_steps_exceeded:{max_steps}", trace)
+```
+
+## 19.3 共享黑板状态仲裁与并发写冲突解决 {#sec-ch19-arbitration}
+
+当多个自治 Agent 共同读写一份共享状态（黑板模式，Shared Blackboard）时，最容易出现的隐性 Bug 就是 **丢失更新（Lost Update）**：
+- `Agent A` 和 `Agent B` 同时读到了版本 `v=4` 的黑板状态；
+- `Agent A` 写入自己的调查结论，状态升为 `v=5`；
+- 0.2 秒后 `Agent B` 把自己基于 `v=4` 算出的状态整块覆盖写进去，`Agent A` 的结论瞬间人间蒸发！
+
+@fig-state-arbitration 展示了工业级 **乐观 CAS 仲裁与三层归并（Version Check → Deterministic CRDT/Append Reducer → Conflict Queue / Semantic Judge）** 架构。
+
+![共享黑板状态仲裁与乐观并发冲突解决](../../figures/ch19/fig-19-02-state-arbitration.jpg){#fig-state-arbitration}
+
+### 19.3.1 实战：乐观并发版本化黑板（`blackboard_cas.py`）
+
+```python
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+
+class VersionConflictError(RuntimeError):
+    """Raised on optimistic CAS mismatch (HTTP 409 equivalent)."""
+
+    def __init__(self, expected: int, actual: int) -> None:
+        super().__init__(f"Stale state version: expected={expected}, actual={actual}")
+        self.expected = expected
+        self.actual = actual
+
+
+@dataclass(frozen=True)
+class VersionedSnapshot:
+    version: int
+    data: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ConflictRecord:
+    writer_id: str
+    field: str
+    existing_value: Any
+    proposed_value: Any
+    base_version: int
+
+
+class OptimisticBlackboard:
+    """Thread-safe versioned shared state with CAS checks and field-level reducers."""
+
+    def __init__(
+        self,
+        initial: Optional[dict[str, Any]] = None,
+        append_fields: frozenset[str] = frozenset(),
+        strict_cas_fields: frozenset[str] = frozenset(),
+    ) -> None:
+        self._data: dict[str, Any] = dict(initial or {})
+        self._version = 0
+        self._append_fields = append_fields
+        self._strict_cas_fields = strict_cas_fields
+        self._conflicts: list[ConflictRecord] = []
+        self._lock = threading.Lock()
+
+    def read(self) -> VersionedSnapshot:
+        with self._lock:
+            return VersionedSnapshot(version=self._version, data=dict(self._data))
+
+    def commit_delta(
+        self,
+        writer_id: str,
+        expected_version: int,
+        delta: dict[str, Any],
+        custom_reducers: Optional[dict[str, Callable[[Any, Any], Any]]] = None,
+    ) -> VersionedSnapshot:
+        with self._lock:
+            touches_strict = any(k in self._strict_cas_fields for k in delta)
+            if expected_version != self._version and touches_strict:
+                for k in delta:
+                    if k in self._strict_cas_fields:
+                        self._conflicts.append(
+                            ConflictRecord(
+                                writer_id=writer_id,
+                                field=k,
+                                existing_value=self._data.get(k),
+                                proposed_value=delta[k],
+                                base_version=expected_version,
+                            )
+                        )
+                raise VersionConflictError(expected_version, self._version)
+
+            for k, v in delta.items():
+                if custom_reducers and k in custom_reducers:
+                    self._data[k] = custom_reducers[k](self._data.get(k), v)
+                elif k in self._append_fields:
+                    lst = list(self._data.get(k, []))
+                    if isinstance(v, list):
+                        lst.extend(v)
+                    else:
+                        lst.append(v)
+                    self._data[k] = lst
+                else:
+                    self._data[k] = v
+
+            self._version += 1
+            return VersionedSnapshot(version=self._version, data=dict(self._data))
+
+    def drain_conflicts(self) -> list[ConflictRecord]:
+        with self._lock:
+            out = list(self._conflicts)
+            self._conflicts.clear()
+            return out
+```
+
+这种设计非常务实：**按字段区分一致性级别**。
+- 对于 `findings`、`events`、`citations` 这类单调追加日志字段（`append_fields`），即使两个 Agent 基于同一版本并发提交，也能安全无冲突合并，不需要报错重试；
+- 对于 `selected_plan`、`final_decision`、`approved_patch_sha` 这类排他权威字段（`strict_cas_fields`），一旦版本过期立刻抛出 `409 VersionConflictError` 并写入冲突队列，迫使后者重新读取最新黑板状态后再决定是否改写，彻底杜绝静默覆盖。
+
+## 19.4 分布式多 Agent 控制平面与异构 Worker 池 {#sec-ch19-control-plane}
+
+当系统从“一个团队跑 10 个并发会话”迈向“整个公司几千个任务全天候运转”时，必须把 **控制平面（Control Plane）** 和 **执行平面（Data / Worker Plane）** 彻底解耦，如 @fig-control-plane-fleet 所示。
+
+![分布式多 Agent 控制平面与异构 Worker 池架构](../../figures/ch19/fig-19-03-control-plane-fleet.jpg){#fig-control-plane-fleet}
+
+这四层各自的不可替代职责如下：
+1. **接入层（API Gateway + Tenant Auth + Quota Enforcer）**：基于租户做并发数与日预算配额限制，防止某一个租户的批量脚本打爆整套集群。
+2. **控制平面（Control Plane）**：只负责轻量、高可用的编排调度——维护持久化任务队列、超时重试、**上游模型熔断器（Circuit Breaker）** 和全局成本护栏（Global Cost Guard）。**绝不在控制平面里直接跑用户代码或长耗时推理。**
+3. **异构 Worker 池（Isolated Worker Pools）**：把不同安全风险与资源画像的工作物理隔离：
+   - **Pool A（Generalist Workers）**：轻量 CPU/IO，跑搜索、问答、文档摘要与规划路由；
+   - **Pool B（Sandboxed Coding Workers）**：运行在 `gVisor` / `Firecracker` 微虚拟机中，断网或代理受控，专跑不受信任代码编译与测试；
+   - **Pool C（Remote A2A Connectors）**：专门负责维护与跨团队/外部自治 Agent 的长连接、SSE 流与重试退避。
+4. **共享底座（State Store + Blob CAS + OTel Collector）**：复用第 14 章和第 16 章验证过的数据模型（PostgreSQL + S3 CAS + OpenTelemetry）。
+
+## 19.5 实战：上游模型熔断器与租户配额守卫（`circuit_breaker.py`） {#sec-ch19-breaker}
+
+分布式集群里最恐怖的是 **级联雪崩**：某家主力大模型厂商突然故障、错误率飙升至 90%，所有 Worker 依然拼命重试，导致线程池耗尽、排队长度无限增长、整套平台对外彻底不可用。加入经典的三态熔断器（`CLOSED` → `OPEN` → `HALF_OPEN`）后，系统能在 10 秒内快速失败或自动切换至备用模型渠道。
+
+```python
+from __future__ import annotations
+
+import threading
+import time
+from enum import Enum
+
+
+class BreakerState(str, Enum):
+    CLOSED = "closed"        # Normal operation
+    OPEN = "open"            # Failing fast, routing traffic away
+    HALF_OPEN = "half_open"  # Allowing limited probes to test recovery
+
+
+class CircuitBreaker:
+    """Thread-safe three-state circuit breaker protecting upstream LLM / A2A peers."""
+
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        recovery_timeout_sec: float = 30.0,
+        half_open_success_threshold: int = 2,
+    ) -> None:
+        self.failure_threshold = failure_threshold
+        self.recovery_timeout_sec = recovery_timeout_sec
+        self.half_open_success_threshold = half_open_success_threshold
+        self._state = BreakerState.CLOSED
+        self._failures = 0
+        self._half_open_successes = 0
+        self._opened_at = 0.0
+        self._lock = threading.Lock()
+
+    def state(self) -> BreakerState:
+        with self._lock:
+            if self._state == BreakerState.OPEN:
+                if time.monotonic() - self._opened_at >= self.recovery_timeout_sec:
+                    self._state = BreakerState.HALF_OPEN
+                    self._half_open_successes = 0
+            return self._state
+
+    def allow_request(self) -> bool:
+        return self.state() != BreakerState.OPEN
+
+    def record_success(self) -> None:
+        with self._lock:
+            if self._state == BreakerState.HALF_OPEN:
+                self._half_open_successes += 1
+                if self._half_open_successes >= self.half_open_success_threshold:
+                    self._state = BreakerState.CLOSED
+                    self._failures = 0
+            else:
+                self._failures = 0
+
+    def record_failure(self) -> None:
+        with self._lock:
+            if self._state == BreakerState.HALF_OPEN:
+                self._state = BreakerState.OPEN
+                self._opened_at = time.monotonic()
+                return
+            self._failures += 1
+            if self._failures >= self.failure_threshold:
+                self._state = BreakerState.OPEN
+                self._opened_at = time.monotonic()
+```
+
+### 19.5.1 多模型降级路由策略（Fallback Matrix）
+
+当主模型触发 `CircuitBreaker.OPEN` 时，不要直接向终端用户抛 `500 Internal Server Error`。按任务关键度配置平滑降级链：
+
+| 任务类型 | 主路由 | 熔断后第一备用 | 最终保底动作 |
+| :--- | :--- | :--- | :--- |
+| **高复杂代码补丁 / 规划** | 旗舰推理模型（Primary Region） | 同级备用厂商 / 备用区域 | 暂停任务保存检查点，提示稍后一键续跑 |
+| **轻量检索 / 摘要 / 路由** | 高速低成本模型 A | 同档轻量模型 B | 退化为确定性关键词/规则路由 |
+| **安全审核与红队拦截** | 专用安全分类模型 | 旗舰模型严策略审查 | **Fail-Closed 拦截挂起，绝不降级放行** |
+
+## 19.6 实战：多租户公平调度与全局成本护栏（`tenant_quota.py`） {#sec-ch19-tenant}
+
+在企业多租户平台中，如果没有 **按租户隔离的并发与预算护栏**，某一个团队跑的夜间批处理脚本很容易瞬间吃光全部 Worker 槽位和当日 API 预算，导致其他团队的白天交互式请求全部饿死（Noisy Neighbor 问题）。
+
+```python
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TenantLimits:
+    max_concurrent_runs: int
+    daily_token_quota: int
+
+
+class TenantQuotaEnforcer:
+    """Prevents noisy-neighbor exhaustion across concurrent multi-tenant workloads."""
+
+    def __init__(self, default_limits: TenantLimits) -> None:
+        self.default_limits = default_limits
+        self._overrides: dict[str, TenantLimits] = {}
+        self._active: dict[str, int] = {}
+        self._consumed_today: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def set_limits(self, tenant_id: str, limits: TenantLimits) -> None:
+        with self._lock:
+            self._overrides[tenant_id] = limits
+
+    def _limits_for(self, tenant_id: str) -> TenantLimits:
+        return self._overrides.get(tenant_id, self.default_limits)
+
+    def try_admit(self, tenant_id: str, estimated_tokens: int = 0) -> tuple[bool, str]:
+        with self._lock:
+            lim = self._limits_for(tenant_id)
+            cur_active = self._active.get(tenant_id, 0)
+            cur_tok = self._consumed_today.get(tenant_id, 0)
+            if cur_active >= lim.max_concurrent_runs:
+                return False, f"concurrency_limit_reached:{cur_active}/{lim.max_concurrent_runs}"
+            if cur_tok + max(0, estimated_tokens) > lim.daily_token_quota:
+                return False, f"daily_token_quota_exceeded:{cur_tok}/{lim.daily_token_quota}"
+            self._active[tenant_id] = cur_active + 1
+            return True, "admitted"
+
+    def finish_run(self, tenant_id: str, actual_tokens: int) -> None:
+        with self._lock:
+            self._active[tenant_id] = max(0, self._active.get(tenant_id, 0) - 1)
+            self._consumed_today[tenant_id] = self._consumed_today.get(tenant_id, 0) + max(0, actual_tokens)
+
+    def reset_daily_counters(self) -> None:
+        with self._lock:
+            self._consumed_today.clear()
+```
+
+## 19.7 实战：冲突队列语义仲裁器接口与自动/人工分级策略（`conflict_arbiter.py`） {#sec-ch19-arbiter}
+
+当 `OptimisticBlackboard` 的 `strict_cas_fields` 捕获到并发冲突后，直接把任务判失败往往过于武断。下面定义一个可插拔的三级仲裁决策器：小冲突自动按优先级/最新置信度重试；逻辑互斥但可逆的冲突交由只读仲裁 LLM（Judge）给出合并建议；涉及生产部署、审批决策或不可逆变更的冲突强制升级人工（HITL）。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from blackboard_cas import ConflictRecord
+
+
+@dataclass(frozen=True)
+class ArbitrationDecision:
+    strategy: str  # "auto_retry_writer" | "semantic_judge" | "escalate_hitl"
+    rationale: str
+
+
+def route_conflict_arbitration(
+    record: ConflictRecord,
+    high_stakes_fields: frozenset[str] = frozenset({"approved_patch_sha", "prod_deploy_target", "final_decision"}),
+) -> ArbitrationDecision:
+    """Deterministically route a blackboard CAS conflict to the safest resolution tier."""
+    if record.field in high_stakes_fields:
+        return ArbitrationDecision(
+            strategy="escalate_hitl",
+            rationale=f"Field '{record.field}' is high-stakes; never auto-resolve concurrent writes.",
+        )
+    if record.existing_value == record.proposed_value:
+        return ArbitrationDecision(
+            strategy="auto_retry_writer",
+            rationale="Idempotent duplicate value; safe to acknowledge without manual review.",
+        )
+    return ArbitrationDecision(
+        strategy="semantic_judge",
+        rationale=f"Non-critical divergent update on '{record.field}'; delegate merge draft to read-only judge.",
+    )
+```
+
+## 19.8 第四篇收官：单机到分布式多 Agent 集群演进总表 {#sec-ch19-evolution}
+
+| 演进维度 | 第三篇收官（Mini Coding Agent v6） | 第四篇收官（多 Agent 协议与集群平台） |
+| :--- | :--- | :--- |
+| **工具扩展方式** | 进程内硬编码工具注册表 | **MCP 标准化协议 + 企业级防投毒网关** |
+| **跨团队协作** | 单仓库进程内子 Agent 池 | **A2A 协议 + `AgentCard` 发现 + mTLS/JWT 跨域边界** |
+| **工作流拓扑** | 固定波次 DAG | **带条件边与有界环路的动态 `StateGraph`** |
+| **并发状态一致性** | 仅靠 `git worktree` 文件隔离 | **乐观 CAS 黑板 + 字段级 Reducer + 三级冲突仲裁** |
+| **可用性与规模化** | 单机 SQLite WAL + 线程限流 | **控制/执行分离 + 异构 Worker 池 + 熔断降级 + 多租户配额** |
+
+## 19.9 分布式多 Agent 集群运维监控红线指标 {#sec-ch19-sli}
+
+进入第四篇的集群治理阶段后，SRE 团队应围绕四项黄金 SLI（Service Level Indicators）设置看板与告警：
+- **可用性与延迟**：API 网关受理成功率 `>= 99.9%`，控制平面任务派发排队延迟 P95 `< 2 秒`。
+- **弹性与熔断**：各上游模型与远端 A2A 节点的 `circuit_breaker_state`（`OPEN` 持续 > 5 分钟立即触发 P2 告警）。
+- **一致性与冲突**：黑板 `cas_conflict_rate`（若某字段冲突率持续 > 15%，说明流程拆分存在虚假并行，应改为串行节点）。
+- **多租户公平性与成本**：单租户日配额消耗速率（消耗达 80% 自动预警，达 100% 优雅拒绝新任务而不影响已运行收尾）。
+
+## 19.10 常见动态编排与分布式治理 FAQ {#sec-ch19-faq}
+
+1. **“既然 `StateGraph` 这么灵活，我是不是要把所有业务都做成带 20 个环路的复杂动态图？”**
+   **绝对不要。** 工程上有一个反直觉的铁律：**编排图每增加一个自由回跳环路，你的调试难度和尾延迟方差就翻一倍。** 能用直线流水线解决的绝不加条件边；能用 DAG 解决的绝不加环路；真正需要反思环路的地方（如代码自修复、评审打回），严格锁死 `max_node_visits <= 3`。
+2. **“多个并发 Agent 写入黑板时，为什么不直接上一把全局分布式悲观锁（Redis Lock）？”**
+   如果 Agent A 持有锁期间还要等待 10 秒钟的大模型 API 返回，其他所有 Agent 都会原地干等阻塞，并发度瞬间归零。**乐观并发（CAS）+ 字段级 Append Reducer** 让所有 Agent 无锁并发思考，只在最后几毫秒的提交瞬间校验版本号，吞吐量高出一个数量级。
+3. **“控制平面挂了，正在 Worker Pool B 里跑沙箱测试的任务怎么办？”**
+   得益于控制/执行分离和第 14 章的持久化底座，Worker 运行时会继续把状态与结果写入 PostgreSQL 和 S3 CAS；控制平面重启恢复后，只需扫描处于 `working` 状态且租约未过期的任务即可无缝接管，绝不会引发集群级雪崩。
+
+
+## 19.11 实战：可检查点化 `StateGraph` 断点续跑适配器（`durable_graph.py`） {#sec-ch19-durable-graph}
+
+第 19.2 节实现了轻量内存版 `StateGraph`。在真实生产环境里，如果一个 8 节点的复杂动态图跑到第 5 个节点 `Evaluator Gate` 时进程重启了，或者其中某个节点需要挂起等待 HITL 审批 2 小时，必须把第 14 章的持久化检查点能力接进来。下面给出可随时保存、暂停、恢复并从任意历史步骤分叉的 `DurableStateGraph` 封装：
+
+```python
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from state_graph import END, StateGraph
+
+
+@dataclass(frozen=True)
+class DurableGraphOutcome:
+    run_id: str
+    status: str  # "completed" | "paused_hitl" | "failed_limit" | "error"
+    current_node: str
+    step_index: int
+    final_state: dict[str, Any]
+    stop_reason: str
+
+
+class DurableStateGraphRunner:
+    """Persists every StateGraph step transition to SQLite WAL for pause/resume."""
+
+    def __init__(self, graph: StateGraph, db_path: str | Path) -> None:
+        self.graph = graph
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA synchronous=FULL;")
+        cur.execute("PRAGMA busy_timeout=5000;")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS graph_runs (
+                run_id       TEXT    PRIMARY KEY,
+                status       TEXT    NOT NULL,
+                current_node TEXT    NOT NULL,
+                step_index   INTEGER NOT NULL,
+                state_json   TEXT    NOT NULL,
+                visits_json  TEXT    NOT NULL,
+                updated_ms   INTEGER NOT NULL
+            );
+            """
+        )
+
+    def _save(
+        self,
+        run_id: str,
+        status: str,
+        current_node: str,
+        step_index: int,
+        state: dict[str, Any],
+        visits: dict[str, int],
+    ) -> None:
+        now = int(time.time() * 1000)
+        self._conn.execute(
+            """
+            INSERT INTO graph_runs (run_id, status, current_node, step_index, state_json, visits_json, updated_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                status=excluded.status,
+                current_node=excluded.current_node,
+                step_index=excluded.step_index,
+                state_json=excluded.state_json,
+                visits_json=excluded.visits_json,
+                updated_ms=excluded.updated_ms;
+            """,
+            (run_id, status, current_node, step_index, json.dumps(state, ensure_ascii=False), json.dumps(visits), now),
+        )
+
+    def run_or_resume(
+        self,
+        run_id: Optional[str] = None,
+        initial_state: Optional[dict[str, Any]] = None,
+        pause_before_nodes: frozenset[str] = frozenset(),
+        max_steps: int = 12,
+        max_node_visits: int = 4,
+        resume_approval: bool = False,
+    ) -> DurableGraphOutcome:
+        rid = run_id or f"grun_{uuid.uuid4().hex[:10]}"
+        row = self._conn.execute("SELECT * FROM graph_runs WHERE run_id=?;", (rid,)).fetchone()
+
+        if row is not None:
+            current = str(row["current_node"])
+            step_index = int(row["step_index"])
+            state = json.loads(row["state_json"])
+            visits = {k: int(v) for k, v in json.loads(row["visits_json"]).items()}
+            was_paused = row["status"] == "paused_hitl"
+        else:
+            if self.graph._entry is None:
+                raise RuntimeError("Graph entry node not configured.")
+            current = self.graph._entry
+            step_index = 0
+            state = dict(initial_state or {})
+            visits = {}
+            was_paused = False
+
+        first_after_resume = was_paused and resume_approval
+        while step_index < max_steps:
+            if current == END:
+                self._save(rid, "completed", END, step_index, state, visits)
+                return DurableGraphOutcome(rid, "completed", END, step_index, state, "reached_end")
+
+            if current in pause_before_nodes and not first_after_resume:
+                self._save(rid, "paused_hitl", current, step_index, state, visits)
+                return DurableGraphOutcome(rid, "paused_hitl", current, step_index, state, f"paused_before:{current}")
+            first_after_resume = False
+
+            visits[current] = visits.get(current, 0) + 1
+            if visits[current] > max_node_visits:
+                self._save(rid, "failed_limit", current, step_index, state, visits)
+                return DurableGraphOutcome(rid, "failed_limit", current, step_index, state, f"visit_limit:{current}")
+
+            delta = self.graph._nodes[current](state) or {}
+            state = self.graph._apply_delta(state, delta)
+            step_index += 1
+
+            if current in self.graph._cond_edges:
+                nxt = self.graph._cond_edges[current](state)
+            else:
+                nxt = self.graph._edges.get(current, END)
+
+            current = nxt
+            self._save(rid, "running", current, step_index, state, visits)
+
+        self._save(rid, "failed_limit", current, step_index, state, visits)
+        return DurableGraphOutcome(rid, "failed_limit", current, step_index, state, f"max_steps:{max_steps}")
+
+    def close(self) -> None:
+        self._conn.close()
+```
+
+## 19.12 实战：带优雅降级链的多模型路由器（`fallback_router.py`） {#sec-ch19-fallback}
+
+把 19.5 节的 `CircuitBreaker` 真正接进生产调用路径：按优先级遍历候选模型端点列表，跳过已 `OPEN` 熔断的通道，成功后复位探针，连续失败则自动切流至备用供应商，彻底消除单点云厂商宕机引发的平台瘫痪。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Generic, TypeVar
+
+from circuit_breaker import CircuitBreaker
+
+T = TypeVar("T")
+
+
+@dataclass
+class ProviderEndpoint(Generic[T]):
+    name: str
+    breaker: CircuitBreaker
+    invoke_fn: Callable[[], T]
+
+
+class FallbackModelRouter:
+    """Routes requests across prioritized providers with automatic circuit-breaker failover."""
+
+    def __init__(self, endpoints: list[ProviderEndpoint[T]]) -> None:
+        if not endpoints:
+            raise ValueError("At least one provider endpoint is required.")
+        self.endpoints = endpoints
+
+    def execute(self) -> tuple[str, T]:
+        errors: list[str] = []
+        for ep in self.endpoints:
+            if not ep.breaker.allow_request():
+                errors.append(f"{ep.name}:circuit_open")
+                continue
+            try:
+                out = ep.invoke_fn()
+                ep.breaker.record_success()
+                return ep.name, out
+            except Exception as exc:
+                ep.breaker.record_failure()
+                errors.append(f"{ep.name}:{type(exc).__name__}")
+        raise RuntimeError(f"All providers failed or circuit-opened: {'; '.join(errors)}")
+```
+
+## 19.13 实战：基于权重的优先级调度队列（`priority_queue.py`） {#sec-ch19-pqueue}
+
+当多租户平台的 Worker 池接近满载时，绝不能用简单的 FIFO（先进先出）队列。否则某个租户一口气丢进来 500 个低优先级的夜间文档总结任务，就会把白天工程师急需响应的交互式 Bug 修复任务活活堵在后面 40 分钟！下面实现支持 **三级优先级（`P0_INTERACTIVE` / `P1_STANDARD` / `P2_BATCH`）+ 防止饥饿老化（Aging）** 的内存调度队列参考实现：
+
+```python
+from __future__ import annotations
+
+import heapq
+import threading
+import time
+from dataclasses import dataclass, field
+from enum import IntEnum
+from typing import Any, Optional
+
+
+class JobPriority(IntEnum):
+    P0_INTERACTIVE = 0
+    P1_STANDARD = 1
+    P2_BATCH = 2
+
+
+@dataclass(order=True)
+class QueuedJob:
+    effective_rank: float
+    enqueue_seq: int
+    job_id: str = field(compare=False)
+    tenant_id: str = field(compare=False)
+    priority: JobPriority = field(compare=False)
+    enqueued_at: float = field(compare=False)
+    payload: dict[str, Any] = field(compare=False, default_factory=dict)
+
+
+class AgingPriorityQueue:
+    """Thread-safe priority queue with anti-starvation aging for batch workloads."""
+
+    def __init__(self, aging_boost_per_min: float = 0.25) -> None:
+        self.aging_boost_per_min = aging_boost_per_min
+        self._heap: list[QueuedJob] = []
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def push(
+        self,
+        job_id: str,
+        tenant_id: str,
+        priority: JobPriority,
+        payload: dict[str, Any],
+    ) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._seq += 1
+            job = QueuedJob(
+                effective_rank=float(priority.value),
+                enqueue_seq=self._seq,
+                job_id=job_id,
+                tenant_id=tenant_id,
+                priority=priority,
+                enqueued_at=now,
+                payload=payload,
+            )
+            heapq.heappush(self._heap, job)
+
+    def pop_next(self) -> Optional[QueuedJob]:
+        now = time.monotonic()
+        with self._lock:
+            if not self._heap:
+                return None
+            # Re-rank lightly to prevent low-priority starvation
+            for job in self._heap:
+                wait_min = max(0.0, (now - job.enqueued_at) / 60.0)
+                job.effective_rank = max(0.0, float(job.priority.value) - wait_min * self.aging_boost_per_min)
+            heapq.heapify(self._heap)
+            return heapq.heappop(self._heap)
+
+    def depth(self) -> int:
+        with self._lock:
+            return len(self._heap)
+```
+
+## 19.14 真实集群复盘：多 Agent 动态图“隐藏死循环”与雪崩止血 {#sec-ch19-postmortem}
+
+某企业智能客服与工单协同平台在一次灰度上线中，将固定 4 步流水线升级为了带 `Planner ↔ Critic` 反思回路的动态图，并接入了两个跨团队 A2A 服务。上线当晚 23:00，告警群突然爆出 **Token 费用在 18 分钟内烧掉了平时一整天的额度**。
+
+**事后根因拆解**：
+1. 团队只在“单节点内部”限制了 LLM 调用次数，却忘记给整张动态图设置 **`max_steps` 全局硬上限**。
+2. 当某位用户提交了一条包含矛盾条件的退款诉求时，`Critic` 节点每次都打回要求补充字段，而 `Planner` 每次都重新调起下游 A2A 查订单服务再送回 `Critic`，形成了一个横跨 3 个节点的隐蔽环路。
+3. 更糟的是，控制平面与执行平面当时部署在同一个 Pod 里，几十个陷入环路的会话把内存和 CPU 吃满，顺带拖垮了正常的只读 FAQ 接口。
+
+**彻底整改方案（直接对应本章四大机制）**：
+- 在 `StateGraph` 强制开启 **`max_steps=12`** 与 **`max_node_visits=3`**；
+- 在 A2A 委托头强制启用 **`X-Agent-Max-Hops=4`** 与调用链去重；
+- 将控制平面调度器与执行 Worker 拆分为独立 Deployment 与独立 HPA 扩容策略；
+- 为每个租户接入 **`TenantQuotaEnforcer`** 与每小时自动费用熔断阈值。
+
+## 19.15 集群容量规划与弹性扩缩容（HPA）指标选型 {#sec-ch19-hpa}
+
+传统的 Web 服务通常用 **CPU 利用率 > 70%** 作为 Kubernetes HPA 自动扩容信号。但对 **Agent Worker 池** 而言，这是一个非常糟糕的指标：
+- **Pool A（通用推理/编排 Worker）** 90% 的时间都在阻塞等待上游 LLM API 或 A2A SSE 流返回，CPU 利用率常年只有 8%–15%，即使已经积压了 200 个排队任务，基于 CPU 的 HPA 也纹丝不动！
+- **正确的扩容信号**：
+  - 对 **Pool A / Pool C**：按 **队列深度与最老任务等待时间（Queue Age > 10s）** 扩缩容；
+  - 对 **Pool B（沙箱代码编译/测试 Worker）**：按 **活跃沙箱槽位占比（> 75%）+ 内存使用率** 扩缩容，并预留 10%–20% 热池（Warm Pool）以消除容器冷启动延迟。
+
+## 19.16 第四篇核心模块清单与架构总览 {#sec-ch19-manifest}
+
+下面整理第四篇（第 17–19 章）的全部可复用参考代码清单，方便直接接入企业 Monorepo：
+
+- **`protocols/mcp/`（第 17 章）**：`mini_mcp_server.py`、`mcp_gateway_guard.py`、`mcp_bridge.py`、`mcp_catalog_budget.py`、`mcp_stdio_launcher.py`、`mcp_tool_retriever.py`、`sql_mcp_guard.py`、`resource_cache.py`、`mcp_audit.py`、`mcp_contract_test.py`
+- **`protocols/a2a/`（第 18 章）**：`a2a_engine.py`、`agent_card_guard.py`、`hop_guard.py`、`skill_router.py`、`a2a_sse.py`、`a2a_artifact_ref.py`、`card_signature.py`、`a2a_contract_test.py`、`a2a_sweeper.py`、`peer_sanitizer.py`
+- **`orchestration/`（第 19 章）**：`state_graph.py`、`blackboard_cas.py`、`circuit_breaker.py`、`tenant_quota.py`、`conflict_arbiter.py`、`durable_graph.py`、`fallback_router.py`、`priority_queue.py`
+
+## 19.17 面向第五篇的衔接：从平台搭建到领域专精与持续进化 {#sec-ch19-bridge}
+
+至此，我们完成了全书前四篇共 19 章的核心工程建设：从大模型的底层认知与核心能力（第一、二篇），到单体 Agent 的极致 Harness 工程（第三篇，Mini Coding Agent v1–v6），再到开放协议 MCP/A2A、动态工作流图与分布式集群控制平面（第四篇）。
+
+在接下来的**第五篇（领域专精实战与生产运维）**中，我们将把这套通用平台落地到真实高价值业务场景（如企业级数据分析、运维 SRE 与研发效能 Copilot），并深入探讨大规模线上观测、A/B 实验、成本财务治理（FinOps）以及 Agent 持续进化闭环。
+
+
+
+## 19.18 实战：动态 `StateGraph` 死信队列（DLQ）与重放器（`dlq_manager.py`） {#sec-ch19-dlq}
+
+在分布式控制平面里，总会有极少数“毒丸任务”（Poison Pill Jobs）：可能因为输入文本包含罕见编码、远端接口返回了意料之外的畸形 JSON，或者连续撞上 `max_node_visits`。如果一直原地自动重试，它会不断霸占 Worker 槽位并刷爆日志；如果直接丢弃，用户又会永远失去反馈。标准工程解法是将其转入 **死信队列（Dead-Letter Queue, DLQ）**，保留完整上下文快照、错误分类与重试计数，待工程师修好 Bug 后一键批量重放。
+
+```python
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class DeadLetterItem:
+    job_id: str
+    tenant_id: str
+    failed_node: str
+    error_reason: str
+    attempts: int
+    payload: dict[str, Any]
+    enqueued_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+
+
+class DeadLetterQueue:
+    """Append-only JSONL DLQ preserving poison-pill jobs for inspection and replay."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def push(self, item: DeadLetterItem) -> None:
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(asdict(item), ensure_ascii=False) + "\n")
+
+    def list_all(self) -> list[DeadLetterItem]:
+        if not self.path.exists():
+            return []
+        items: list[DeadLetterItem] = []
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            items.append(DeadLetterItem(**d))
+        return items
+
+    def filter_by_tenant(self, tenant_id: str) -> list[DeadLetterItem]:
+        return [it for it in self.list_all() if it.tenant_id == tenant_id]
+
+    def drain_for_replay(self, target_job_ids: set[str]) -> list[DeadLetterItem]:
+        all_items = self.list_all()
+        to_replay = [it for it in all_items if it.job_id in target_job_ids]
+        remaining = [it for it in all_items if it.job_id not in target_job_ids]
+        with self.path.open("w", encoding="utf-8") as f:
+            for it in remaining:
+                f.write(json.dumps(asdict(it), ensure_ascii=False) + "\n")
+        return to_replay
+```
+
+## 19.19 实战：全局成本熔断器与租户预算告警（`global_cost_guard.py`） {#sec-ch19-cost-guard}
+
+第 19.6 节的 `TenantQuotaEnforcer` 管住了单个租户，但在生产集群里，还必须有一把**全平台总闸（Global Cost Guard）**——防止某个全新上线的全局 Bug 或恶意刷流量绕过单租户限制，在一个周末烧穿整季度的云账单。它支持三级水位：**正常（GREEN）** → **80% 软告警并限制非核心 P2 批处理（AMBER）** → **100% 硬熔断仅放行 P0 只读/收尾（RED）**。
+
+```python
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+from enum import Enum
+
+
+class CostAlertLevel(str, Enum):
+    GREEN = "green"
+    AMBER = "amber"
+    RED = "red"
+
+
+@dataclass(frozen=True)
+class CostGateDecision:
+    allowed: bool
+    level: CostAlertLevel
+    utilization: float
+    reason: str
+
+
+class GlobalCostGuard:
+    """Platform-wide spending circuit breaker with AMBER shedding and RED stop."""
+
+    def __init__(self, daily_budget_usd: float, amber_ratio: float = 0.80) -> None:
+        if daily_budget_usd <= 0:
+            raise ValueError("daily_budget_usd must be positive")
+        self.daily_budget_usd = float(daily_budget_usd)
+        self.amber_ratio = amber_ratio
+        self._spent_usd = 0.0
+        self._lock = threading.Lock()
+
+    def record_spend(self, amount_usd: float) -> CostAlertLevel:
+        with self._lock:
+            self._spent_usd += max(0.0, amount_usd)
+            return self._level_locked()
+
+    def _level_locked(self) -> CostAlertLevel:
+        ratio = self._spent_usd / self.daily_budget_usd
+        if ratio >= 1.0:
+            return CostAlertLevel.RED
+        if ratio >= self.amber_ratio:
+            return CostAlertLevel.AMBER
+        return CostAlertLevel.GREEN
+
+    def admit_job(self, priority: str = "P1") -> CostGateDecision:
+        with self._lock:
+            lvl = self._level_locked()
+            ratio = round(self._spent_usd / self.daily_budget_usd, 4)
+            if lvl == CostAlertLevel.RED:
+                return CostGateDecision(False, lvl, ratio, "global_daily_budget_exhausted")
+            if lvl == CostAlertLevel.AMBER and priority == "P2":
+                return CostGateDecision(False, lvl, ratio, "shed_batch_p2_at_amber_budget")
+            return CostGateDecision(True, lvl, ratio, "admitted")
+
+    def reset_day(self) -> None:
+        with self._lock:
+            self._spent_usd = 0.0
+```
+
+## 19.20 实战：`StateGraph` 拓扑静态校验与可视化导出（`graph_validator.py`） {#sec-ch19-graph-val}
+
+在复杂动态图上线前，千万不要靠“在线上跑一跑看看有没有孤岛节点”来排错。下面实现静态图检查器，一次性验证：**入口可达性**、**不存在无出边的悬空非终态节点（意外死胡同）** 以及 **导出标准 Mermaid 流程图供 PR Review 自动预览**。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from state_graph import END, StateGraph
+
+
+@dataclass(frozen=True)
+class GraphValidationReport:
+    valid: bool
+    reachable_nodes: list[str] = field(default_factory=list)
+    unreachable_nodes: list[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+
+
+def validate_graph_topology(graph: StateGraph) -> GraphValidationReport:
+    issues: list[str] = []
+    if graph._entry is None:
+        return GraphValidationReport(False, issues=["No entry node configured."])
+
+    # Collect static outgoing edges (conditional edges cannot be enumerated without execution)
+    seen: set[str] = set()
+    stack = [graph._entry]
+    while stack:
+        cur = stack.pop()
+        if cur == END or cur in seen:
+            continue
+        seen.add(cur)
+        nxt = graph._edges.get(cur)
+        if nxt is not None and nxt != END and nxt not in seen:
+            stack.append(nxt)
+
+    has_conditional = set(graph._cond_edges.keys())
+    all_nodes = set(graph._nodes.keys())
+    unreachable = sorted(all_nodes - seen) if not has_conditional else []
+
+    for node in sorted(all_nodes):
+        if node not in graph._edges and node not in graph._cond_edges:
+            issues.append(f"Node '{node}' has no explicit outgoing edge (implicit fallthrough to END).")
+
+    return GraphValidationReport(
+        valid=(len(issues) == 0 and len(unreachable) == 0),
+        reachable_nodes=sorted(seen),
+        unreachable_nodes=unreachable,
+        issues=issues,
+    )
+
+
+def export_graph_mermaid(graph: StateGraph) -> str:
+    """Export static StateGraph edges as Mermaid flowchart syntax for documentation."""
+    lines = ["flowchart TD"]
+    if graph._entry:
+        lines.append(f'    START(["START"]) --> {graph._entry}')
+    for src, dst in sorted(graph._edges.items()):
+        target = 'END(["END"])' if dst == END else dst
+        lines.append(f"    {src} --> {target}")
+    for src in sorted(graph._cond_edges.keys()):
+        lines.append(f'    {src} -. "conditional" .-> {src}_router{{"Router"}}')
+    return "\n".join(lines)
+```
+
+## 19.21 实战：优雅排水与零中断滚动发布（`worker_drain.py`） {#sec-ch19-drain}
+
+在 Kubernetes 上发布新版 Agent Worker 时，最常见的用户投诉是“每次你们中午发版，我正在跑的代码任务就突然中断报错”。实现规范的 **`SIGTERM` 优雅排水（Graceful Drain）** 控制器：收到终止信号后立即停止拉取新任务，给当前活跃任务最多 `grace_sec`（如 90 秒）完成当前原子步骤；到期仍未结束的任务主动保存第 14 章检查点并归还租约，确保另一台新 Pod 接管时实现无感续跑。
+
+```python
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class DrainStatus:
+    draining: bool
+    active_jobs: int
+    drained_cleanly: bool
+    elapsed_sec: float
+
+
+class WorkerDrainController:
+    """Tracks in-flight worker jobs and coordinates graceful SIGTERM shutdown."""
+
+    def __init__(self) -> None:
+        self._draining = False
+        self._active = 0
+        self._cond = threading.Condition()
+
+    def try_start_job(self) -> bool:
+        with self._cond:
+            if self._draining:
+                return False
+            self._active += 1
+            return True
+
+    def finish_job(self) -> None:
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            if self._active == 0:
+                self._cond.notify_all()
+
+    def begin_drain_and_wait(self, grace_sec: float = 90.0) -> DrainStatus:
+        t0 = time.monotonic()
+        with self._cond:
+            self._draining = True
+            deadline = t0 + grace_sec
+            while self._active > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return DrainStatus(True, self._active, False, round(time.monotonic() - t0, 2))
+                self._cond.wait(timeout=remaining)
+            return DrainStatus(True, 0, True, round(time.monotonic() - t0, 2))
+```
+
+## 19.22 实战：异构 Worker 池任务路由器（`pool_router.py`） {#sec-ch19-pool-router}
+
+结合第 19.4 节的三池架构，下面的轻量路由函数确保高危代码执行任务绝不会误落到没有 `gVisor` 隔离的通用 Worker 池里，从调度入口锁死爆炸半径：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class WorkerRoute:
+    pool_name: str
+    queue_name: str
+    sandbox_required: bool
+
+
+def route_task_to_worker_pool(task_type: str, requires_code_exec: bool = False) -> WorkerRoute:
+    """Route incoming multi-agent jobs to isolated heterogeneous worker pools."""
+    if requires_code_exec or task_type in {"coding", "patch_test", "build_verify"}:
+        return WorkerRoute("pool_b_sandboxed_coding", "q.coding.sandbox", True)
+    if task_type in {"a2a_delegate", "webhook_callback", "remote_stream"}:
+        return WorkerRoute("pool_c_a2a_connectors", "q.a2a.remote", False)
+    return WorkerRoute("pool_a_generalist", "q.general.default", False)
+```
+
+## 19.23 实战：反思循环收敛检测器（`convergence_guard.py`） {#sec-ch19-conv}
+
+在带 `Evaluator Gate` 回跳的动态图里，即便设了 `max_node_visits=4`，有时第 1 轮评 68 分、第 2 轮还是 68 分、第 3 轮跌到 65 分——继续空转第 4 轮纯粹是浪费钱。加入 **单调改善早停（Early Stop on Non-Improvement）** 逻辑，一旦连续两轮无明显正向增益，直接优雅终止并输出当前历史最高分版本：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ConvergenceDecision:
+    should_continue: bool
+    reason: str
+    best_score: float
+
+
+def check_loop_convergence(
+    score_history: list[float],
+    target_score: float = 85.0,
+    min_delta: float = 2.0,
+    max_rounds: int = 4,
+) -> ConvergenceDecision:
+    if not score_history:
+        return ConvergenceDecision(True, "initial_round", 0.0)
+    best = max(score_history)
+    latest = score_history[-1]
+    if latest >= target_score:
+        return ConvergenceDecision(False, "target_score_reached", best)
+    if len(score_history) >= max_rounds:
+        return ConvergenceDecision(False, "max_rounds_reached", best)
+    if len(score_history) >= 2 and (latest - score_history[-2]) < min_delta:
+        return ConvergenceDecision(False, "stagnant_or_regressed", best)
+    return ConvergenceDecision(True, "improving_continue", best)
+```
+
+## 19.24 多 Agent 分布式治理生产核对清单 {#sec-ch19-checklist}
+
+在第四篇收官之际，用这张六维核对表为你的多 Agent 集群把最后一道关：
+
+- **图控制边界**：所有动态图节点配置 `max_steps` 与 `max_node_visits`，反思环路叠加 `check_loop_convergence()` 早停。
+- **黑板一致性**：所有共享状态明确划分 `append_fields` 与 `strict_cas_fields`，严禁全量无锁覆盖写。
+- **韧性与降级**：所有上游 LLM 与远端 A2A 端点接入 `CircuitBreaker` 与 `FallbackModelRouter`，毒丸任务自动落入 `DeadLetterQueue`。
+- **多租户公平**：入口网关接入 `TenantQuotaEnforcer` 与 `GlobalCostGuard` 三级水位；调度队列开启 `AgingPriorityQueue` 防批处理饥饿。
+- **安全与隔离**：代码执行强制路由至 `pool_b_sandboxed_coding`；跨 Pod 滚动发版开启 `WorkerDrainController` 零中断排水。
+- **观测与扩容**：Worker 池基于队列深度与沙箱槽位而非 CPU 触发 HPA；全链路保留 W3C `traceparent` 与 `context_id`。
+
+
+
+## 19.25 实战：分布式多 Agent 控制平面调度核心（`control_plane.py`） {#sec-ch19-cp-code}
+
+前面几节我们逐一打磨了 `StateGraph`、`OptimisticBlackboard`、`CircuitBreaker`、`TenantQuotaEnforcer`、`GlobalCostGuard`、`AgingPriorityQueue`、`DeadLetterQueue` 和 `pool_router`。下面将它们真正组装成一台精炼而完整的 **`MultiAgentControlPlane`** 核心调度器，展示一条任务请求从进入网关、配额准入、成本门禁、路由分池、优先级排队、执行到异常入 DLQ 的全链路协同。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+from tenant_quota import TenantQuotaEnforcer
+from global_cost_guard import GlobalCostGuard
+from priority_queue import AgingPriorityQueue, JobPriority
+from pool_router import route_task_to_worker_pool
+from dlq_manager import DeadLetterItem, DeadLetterQueue
+
+
+@dataclass(frozen=True)
+class AdmitOutcome:
+    accepted: bool
+    job_id: str
+    pool_name: str = ""
+    queue_name: str = ""
+    reject_reason: str = ""
+
+
+class MultiAgentControlPlane:
+    """Unified control-plane coordinator combining quotas, cost guard, routing, priority queue, and DLQ."""
+
+    def __init__(
+        self,
+        tenant_quota: TenantQuotaEnforcer,
+        cost_guard: GlobalCostGuard,
+        queue: AgingPriorityQueue,
+        dlq: DeadLetterQueue,
+    ) -> None:
+        self.tenant_quota = tenant_quota
+        self.cost_guard = cost_guard
+        self.queue = queue
+        self.dlq = dlq
+
+    def submit_job(
+        self,
+        job_id: str,
+        tenant_id: str,
+        task_type: str,
+        payload: dict[str, Any],
+        priority: JobPriority = JobPriority.P1_STANDARD,
+        estimated_tokens: int = 10_000,
+        requires_code_exec: bool = False,
+    ) -> AdmitOutcome:
+        prio_label = f"P{priority.value}"
+        cost_res = self.cost_guard.admit_job(priority=prio_label)
+        if not cost_res.allowed:
+            return AdmitOutcome(False, job_id, reject_reason=cost_res.reason)
+
+        q_ok, q_reason = self.tenant_quota.try_admit(tenant_id, estimated_tokens=estimated_tokens)
+        if not q_ok:
+            return AdmitOutcome(False, job_id, reject_reason=q_reason)
+
+        route = route_task_to_worker_pool(task_type, requires_code_exec=requires_code_exec)
+        enriched = dict(payload)
+        enriched["_pool"] = route.pool_name
+        enriched["_queue"] = route.queue_name
+        enriched["_sandbox"] = route.sandbox_required
+        self.queue.push(job_id, tenant_id, priority, enriched)
+        return AdmitOutcome(True, job_id, pool_name=route.pool_name, queue_name=route.queue_name)
+
+    def dispatch_one(
+        self,
+        execute_fn: Callable[[str, str, dict[str, Any]], tuple[int, float]],
+        failed_node: str = "worker_exec",
+    ) -> Optional[dict[str, Any]]:
+        job = self.queue.pop_next()
+        if job is None:
+            return None
+
+        actual_tokens = 0
+        actual_usd = 0.0
+        try:
+            actual_tokens, actual_usd = execute_fn(job.job_id, job.tenant_id, job.payload)
+            return {"job_id": job.job_id, "status": "succeeded", "tokens": actual_tokens, "usd": actual_usd}
+        except Exception as exc:
+            self.dlq.push(
+                DeadLetterItem(
+                    job_id=job.job_id,
+                    tenant_id=job.tenant_id,
+                    failed_node=failed_node,
+                    error_reason=f"{type(exc).__name__}: {exc}",
+                    attempts=1,
+                    payload=job.payload,
+                )
+            )
+            return {"job_id": job.job_id, "status": "sent_to_dlq", "error": str(exc)}
+        finally:
+            self.tenant_quota.finish_run(job.tenant_id, actual_tokens)
+            self.cost_guard.record_spend(actual_usd)
+```
+
+## 19.26 深度对比：三大主流多 Agent 编排范式选型矩阵 {#sec-ch19-paradigms}
+
+架构评审会上最常见的问题是“我们到底该用哪种编排模式？”。下面用一张决策表帮你一锤定音：
+
+| 编排范式 | 控制流确定性 | 上下文隔离度 | 调试与可观测难度 | 典型最佳场景 |
+| :--- | :---: | :---: | :---: | :--- |
+| **主从层级（Orchestrator-Worker）** | 高 | 极高（信封隔离） | 低（树状明确） | 多模块并行代码开发、调研汇总 |
+| **动态状态图（StateGraph）** | 中-高（受限条件边） | 中（共享黑板+Reducer） | 中（需 Trace 节点跃迁） | 带反思审批与多分支路由的业务流 |
+| **去中心化自由群聊（Swarm/GroupChat）** | **极低** | 低（全员共享长历史） | **极高** | 仅适合开放式头脑风暴，**不推荐用于关键生产** |
+
+如果你拿不准，**永远从确定性最高的“直线流水线 / 主从层级”开始**；只有当业务真正出现无法提前枚举的动态分支或有界自修复需求时，才引入 `StateGraph` 的条件边与环路。
+
+## 19.27 实战：多 Agent 黑板并发压测与无丢失验证器（`blackboard_stress.py`） {#sec-ch19-stress}
+
+下面编写一段多线程压测验证函数，同时启动 8 个并发 Agent 线程往同一个 `OptimisticBlackboard` 的 `findings`（追加型）与 `decision`（严格 CAS 型）写入更新，断言所有追加条目**零丢失**且排他字段冲突被精确捕获，没有发生任何静默脏写：
+
+```python
+from __future__ import annotations
+
+import threading
+
+from blackboard_cas import OptimisticBlackboard, VersionConflictError
+
+
+def run_blackboard_concurrency_check(num_writers: int = 8, items_per_writer: int = 20) -> dict[str, int]:
+    bb = OptimisticBlackboard(
+        initial={"findings": [], "decision": "initial"},
+        append_fields=frozenset({"findings"}),
+        strict_cas_fields=frozenset({"decision"}),
+    )
+
+    cas_conflicts = 0
+    conflict_lock = threading.Lock()
+
+    def _worker(wid: int) -> None:
+        nonlocal cas_conflicts
+        for i in range(items_per_writer):
+            snap = bb.read()
+            bb.commit_delta(f"agent_{wid}", snap.version, {"findings": f"{wid}:{i}"})
+        # Concurrent write against a strict CAS field using potentially stale version
+        stale_snap = bb.read()
+        try:
+            bb.commit_delta(f"agent_{wid}", stale_snap.version, {"decision": f"proposal_{wid}"})
+        except VersionConflictError:
+            with conflict_lock:
+                cas_conflicts += 1
+
+    threads = [threading.Thread(target=_worker, args=(w,)) for w in range(num_writers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    final_snap = bb.read()
+    expected_findings = num_writers * items_per_writer
+    assert len(final_snap.data["findings"]) == expected_findings, "Lost update detected in append field!"
+    return {
+        "expected_findings": expected_findings,
+        "actual_findings": len(final_snap.data["findings"]),
+        "cas_conflicts_caught": cas_conflicts,
+        "final_version": final_snap.version,
+    }
+```
+
+## 19.28 实战：多租户噪声邻居压力指标与公平性审计（`fairness_audit.py`） {#sec-ch19-fairness}
+
+在共享集群里，“平均值好看”往往掩盖了部分租户被严重饿死的事实。定期按租户统计排队等待时间的 **Jain's Fairness Index（杰恩公平性指数）** 与 **P95 排队延迟比**，就能第一时间发现配额配置失衡：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class FairnessReport:
+    jains_index: float  # 1.0 = perfectly fair, 1/N = maximally skewed
+    max_to_min_ratio: float
+    tenant_count: int
+
+
+def compute_jains_fairness(per_tenant_served_counts: dict[str, int]) -> FairnessReport:
+    """Compute Jain's fairness index across tenant throughput counts."""
+    vals = [float(max(0, v)) for v in per_tenant_served_counts.values()]
+    n = len(vals)
+    if n == 0 or sum(vals) == 0.0:
+        return FairnessReport(1.0, 1.0, n)
+    sum_x = sum(vals)
+    sum_x2 = sum(v * v for v in vals)
+    idx = (sum_x * sum_x) / (n * sum_x2) if sum_x2 > 0 else 1.0
+    pos = [v for v in vals if v > 0]
+    ratio = (max(vals) / min(pos)) if pos else float("inf")
+    return FairnessReport(round(idx, 4), round(ratio, 2), n)
+```
+
+## 19.29 分布式多 Agent 故障演练手册（Cluster Game Day） {#sec-ch19-gameday}
+
+和第 13 章的单机安全演练一样，分布式集群每季度建议跑一次 90 分钟的故障注入演练，重点覆盖四个场景：
+1. **主力模型区域故障**：手动将主供应商 Endpoint 返回 503，验证 `FallbackModelRouter` 与 `CircuitBreaker` 在 15 秒内自动切流至备用模型且无级联雪崩。
+2. **租户突发流量冲击**：压测脚本用单一测试租户并发打入 200 个 P2 批处理任务，验证 `TenantQuotaEnforcer` 与 `AgingPriorityQueue` 保护其他租户的 P0 交互式任务 P95 排队延迟波动不超过 10%。
+3. **Worker Pod 滚动升级**：在有 20 个运行中任务时执行 `kubectl rollout restart`，验证 `WorkerDrainController` 零任务丢失、未完成任务平滑检查点落盘并由新 Pod 续跑。
+4. **毒丸任务隔离**：向队列注入 3 条畸形载荷，验证它们在失败后精准落入 `DeadLetterQueue` 而不会拖慢健康队列吞吐。
+
+## 19.30 平台治理与运维成本归因最佳实践 {#sec-ch19-finops}
+
+当平台同时支撑几十个业务团队时，建立清晰的 **Showback / Chargeback（成本展示与内部核算）** 机制至关重要。每条完成任务在 `MultiAgentControlPlane.dispatch_one()` 的 `finally` 块里，同时记录 `tenant_id`、`project_tag`、`pool_name`、`tokens` 和 `usd`。按周输出各团队的 `Cost per Successful Task` 排行榜，往往无需管理员强行下达削减指标，各业务方自己就会主动优化提示词冗余、开启前缀缓存并收敛不必要的并发环路。
+
+
+## 19.31 实战：确定性事件溯源与时间旅行回放引擎（`event_replay.py`） {#sec-ch19-replay}
+
+动态 `StateGraph` 一旦上线，排障难度会比静态流水线高出一个量级：同样的输入因为模型采样波动或并发调度顺序不同，第二次跑未必复现第一次的故障。要真正做到“线上出一次事故，本地能 100% 复盘”，仅靠打文本日志远远不够，需要在控制平面底层引入**事件溯源（Event Sourcing）与时间旅行回放（Time-Travel Replay）**。
+
+核心思路很朴素：**把每次节点执行的输入快照、状态增量（Delta）与外部工具返回值都写入只追加（Append-Only）的事件日志**。排障时不需要重新调用昂贵且不确定的真实大模型，而是沿事件流逐条重建黑板状态，甚至可以从任意历史步骤 `seq` 分叉（Fork）出一套新的测试分支来验证新提示词或新路由策略。
+
+```python
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class GraphEvent:
+    seq: int
+    run_id: str
+    node_name: str
+    event_type: str  # "node_enter" | "node_exit" | "route_selected" | "error"
+    payload: dict[str, Any]
+    input_digest: str
+    timestamp: float = field(default_factory=time.time)
+
+
+def compute_state_digest(state: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of the current blackboard state."""
+    canonical = json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+class EventReplayLog:
+    """Append-only event log supporting snapshot reconstruction and time-travel fork."""
+
+    def __init__(self, run_id: str) -> None:
+        self.run_id = run_id
+        self._events: list[GraphEvent] = []
+
+    def append(
+        self,
+        node_name: str,
+        event_type: str,
+        state_before: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> GraphEvent:
+        event = GraphEvent(
+            seq=len(self._events) + 1,
+            run_id=self.run_id,
+            node_name=node_name,
+            event_type=event_type,
+            payload=copy.deepcopy(payload),
+            input_digest=compute_state_digest(state_before),
+        )
+        self._events.append(event)
+        return event
+
+    def replay_until(self, target_seq: int) -> dict[str, Any]:
+        """Reconstruct blackboard state deterministically up to and including target_seq."""
+        if target_seq < 0 or target_seq > len(self._events):
+            raise ValueError(f"target_seq out of range: 0..{len(self._events)}")
+        state: dict[str, Any] = {}
+        for event in self._events[:target_seq]:
+            if event.event_type == "node_exit":
+                delta = event.payload.get("state_delta", {})
+                if isinstance(delta, dict):
+                    for k, v in delta.items():
+                        state[k] = copy.deepcopy(v)
+        return state
+
+    def fork_from(self, target_seq: int, new_run_id: str) -> tuple["EventReplayLog", dict[str, Any]]:
+        """Create a new replay log branched at target_seq for counterfactual debugging."""
+        branch = EventReplayLog(run_id=new_run_id)
+        for event in self._events[:target_seq]:
+            branch._events.append(
+                GraphEvent(
+                    seq=event.seq,
+                    run_id=new_run_id,
+                    node_name=event.node_name,
+                    event_type=event.event_type,
+                    payload=copy.deepcopy(event.payload),
+                    input_digest=event.input_digest,
+                    timestamp=event.timestamp,
+                )
+            )
+        return branch, self.replay_until(target_seq)
+```
+
+在存储策略上，不需要把每一步的完整大文件都塞进事件表。对于超过 16 KB 的状态字段（例如完整代码 Patch、测试日志或检索语料），采用**内容寻址对象存储（CAS）**只存引用哈希；事件日志本身保持小巧紧凑，这样即使单条工作流跑满 100 个节点，回放加载耗时也能控制在 50 毫秒以内。
+
+## 19.32 实战：自适应并发控制与背压调节器（`adaptive_concurrency.py`） {#sec-ch19-backpressure}
+
+静态写死的并发度（例如 `max_workers = 32`）在多 Agent 集群里非常脆弱：白天模型网关响应快（P95 1.2s），32 并发跑得很轻松；傍晚高峰期模型网关延迟飙升到 9s，如果 Worker 池仍强行保持 32 并发，重试队列和超时连接会迅速把整个控制平面打到雪崩。
+
+成熟的分布式调度器会引入类似 TCP 拥塞控制的**AIMD（加性增、乘性减）自适应并发调节器**：
+
+- 每次成功响应且延迟低于目标阈值（`target_latency_ms`）时，说明系统仍有余量，并发上限小步线性增加（`limit += step_up`）。
+- 一旦出现限流错误（429）、超时或 P95 延迟超过警戒阈值（`high_latency_ms`），立即按比例乘性收缩并发上限（`limit *= backoff_ratio`），迅速释放上游压力。
+- 始终夹紧在 `[min_limit, max_limit]` 区间内，防止极端抖动把并发降到 0（彻底饿死）或无上限膨胀。
+
+```python
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ConcurrencySnapshot:
+    limit: int
+    inflight: int
+    accepted: int
+    shed: int
+
+
+class AdaptiveConcurrencyLimiter:
+    """AIMD-based adaptive concurrency controller for heterogeneous Agent worker pools."""
+
+    def __init__(
+        self,
+        initial_limit: int = 8,
+        min_limit: int = 1,
+        max_limit: int = 64,
+        target_latency_ms: float = 2000.0,
+        high_latency_ms: float = 6000.0,
+        backoff_ratio: float = 0.7,
+    ) -> None:
+        if not (1 <= min_limit <= initial_limit <= max_limit):
+            raise ValueError("Invalid concurrency bounds")
+        self._lock = threading.Lock()
+        self._limit = float(initial_limit)
+        self._min_limit = min_limit
+        self._max_limit = max_limit
+        self._target_latency_ms = target_latency_ms
+        self._high_latency_ms = high_latency_ms
+        self._backoff_ratio = backoff_ratio
+        self._inflight = 0
+        self._accepted = 0
+        self._shed = 0
+
+    @property
+    def current_limit(self) -> int:
+        with self._lock:
+            return max(self._min_limit, min(self._max_limit, int(self._limit)))
+
+    def try_acquire(self) -> bool:
+        with self._lock:
+            if self._inflight >= int(self._limit):
+                self._shed += 1
+                return False
+            self._inflight += 1
+            self._accepted += 1
+            return True
+
+    def release(self, latency_ms: float, overloaded: bool = False) -> int:
+        """Update concurrency limit based on observed latency and upstream backpressure."""
+        with self._lock:
+            self._inflight = max(0, self._inflight - 1)
+            if overloaded or latency_ms >= self._high_latency_ms:
+                self._limit = max(float(self._min_limit), self._limit * self._backoff_ratio)
+            elif latency_ms <= self._target_latency_ms:
+                self._limit = min(float(self._max_limit), self._limit + 0.5)
+            return int(self._limit)
+
+    def snapshot(self) -> ConcurrencySnapshot:
+        with self._lock:
+            return ConcurrencySnapshot(
+                limit=int(self._limit),
+                inflight=self._inflight,
+                accepted=self._accepted,
+                shed=self._shed,
+            )
+```
+
+配合第 19.13 节的优先级队列，当 `try_acquire()` 返回 `False`（触发背压）时，不要无差别拒绝所有请求，而是执行**分级丢弃（Load Shedding）**：优先保证线上交互式用户的低延迟请求通过，把批处理评估、后台文档索引和低优先级异步重试任务顺延到下一轮窗口。
+
+## 19.33 实战：分布式租约与防脑裂任务认领器（`lease_manager.py`） {#sec-ch19-lease}
+
+多副本 Worker 集群中最隐蔽的数据损坏来源是**脑裂（Split-Brain）与过期写入**：Worker A 认领了任务 `T-104`，随即发生一次长达 15 秒的 GC 停顿或网络抖动，租约到期后控制平面把 `T-104` 重新分配给了 Worker B；当 Worker A 苏醒时，它以为自己仍然持有任务，于是把过时的计算结果覆盖写入了黑板，抹掉了 Worker B 的最新进展。
+
+工程界解决这个问题的经典方案是**单调递增的 Fencing Token（栅栏令牌）**：
+
+1. 每次认领或续租成功，协调器分配一个严格单调递增的整数 `fence_token`。
+2. 写入共享黑板或提交最终 `Artifact` 时，Worker 必须同时出示 `fence_token`。
+3. 存储层原子检查 `incoming_token >= current_max_token`；任何携带旧令牌的“僵尸 Worker”写入都会被直接拒绝，彻底消除脑裂覆盖。
+
+```python
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TaskLease:
+    task_id: str
+    worker_id: str
+    fence_token: int
+    expires_at: float
+
+
+class StaleLeaseError(PermissionError):
+    """Raised when a worker attempts to renew or commit with an expired/stale fence token."""
+
+
+class LeaseCoordinator:
+    """In-memory fencing-token lease coordinator modeling distributed task ownership."""
+
+    def __init__(self, lease_ttl_sec: float = 30.0) -> None:
+        self._ttl = lease_ttl_sec
+        self._lock = threading.Lock()
+        self._token_seq = 0
+        self._leases: dict[str, TaskLease] = {}
+        self._highest_committed: dict[str, int] = {}
+
+    def acquire(self, task_id: str, worker_id: str, now: float | None = None) -> TaskLease | None:
+        """Claim a task if unowned or expired, issuing a strictly monotonic fence token."""
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            current = self._leases.get(task_id)
+            if current is not None and current.expires_at > ts and current.worker_id != worker_id:
+                return None
+            self._token_seq += 1
+            lease = TaskLease(
+                task_id=task_id,
+                worker_id=worker_id,
+                fence_token=self._token_seq,
+                expires_at=ts + self._ttl,
+            )
+            self._leases[task_id] = lease
+            return lease
+
+    def renew(self, task_id: str, worker_id: str, fence_token: int, now: float | None = None) -> TaskLease:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            current = self._leases.get(task_id)
+            if (
+                current is None
+                or current.worker_id != worker_id
+                or current.fence_token != fence_token
+                or current.expires_at <= ts
+            ):
+                raise StaleLeaseError(f"Cannot renew stale lease for {task_id} (token={fence_token})")
+            updated = TaskLease(
+                task_id=task_id,
+                worker_id=worker_id,
+                fence_token=fence_token,
+                expires_at=ts + self._ttl,
+            )
+            self._leases[task_id] = updated
+            return updated
+
+    def validate_write(self, task_id: str, fence_token: int) -> None:
+        """Reject writes from stale workers whose fence token lags behind the committed epoch."""
+        with self._lock:
+            high = self._highest_committed.get(task_id, 0)
+            if fence_token < high:
+                raise StaleLeaseError(
+                    f"Rejected stale write on {task_id}: token={fence_token} < high_watermark={high}"
+                )
+            self._highest_committed[task_id] = fence_token
+```
+
+在生产环境落库时，可以把 `validate_write` 直接写成一条 SQL 条件更新：`UPDATE blackboard SET payload = ?, fence_token = ? WHERE task_id = ? AND fence_token <= ?`，把防脑裂保证下沉到数据库的 ACID 事务层。
+
+## 19.34 实战：多 Agent 工作流灰度发布与影子流量比对（`shadow_runner.py`） {#sec-ch19-shadow}
+
+把新版本的编排图（例如更换了路由提示词或把单步评审拆成并发双审）直接全量推给真实用户风险极高；而只靠离线测试集又往往覆盖不到线上千奇百怪的长尾输入。更稳妥的做法是采用**影子流量（Shadow Execution）**：线上流量仍由 `v1` 稳定图响应用户，同时异步按采样比例（例如 5%）把请求镜像给 `v2` 候选图运行，并把 `v2` 的所有写操作替换成只记录不执行的桩（Dry-run Stub）。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+
+@dataclass(frozen=True)
+class ShadowComparison:
+    trace_id: str
+    primary_steps: int
+    shadow_steps: int
+    primary_latency_ms: float
+    shadow_latency_ms: float
+    primary_cost_usd: float
+    shadow_cost_usd: float
+    output_match: bool
+    risk_flags: list[str]
+
+
+def compare_shadow_execution(
+    trace_id: str,
+    primary: dict[str, Any],
+    shadow: dict[str, Any],
+    latency_ratio_limit: float = 1.5,
+    cost_ratio_limit: float = 1.3,
+) -> ShadowComparison:
+    """Compare v1 primary execution against v2 dry-run shadow output."""
+    p_lat = max(1.0, float(primary.get("latency_ms", 1.0)))
+    s_lat = max(1.0, float(shadow.get("latency_ms", 1.0)))
+    p_cost = max(1e-6, float(primary.get("cost_usd", 1e-6)))
+    s_cost = max(1e-6, float(shadow.get("cost_usd", 1e-6)))
+
+    flags: list[str] = []
+    if s_lat > p_lat * latency_ratio_limit:
+        flags.append(f"latency_regression:{s_lat/p_lat:.2f}x")
+    if s_cost > p_cost * cost_ratio_limit:
+        flags.append(f"cost_regression:{s_cost/p_cost:.2f}x")
+    if shadow.get("error"):
+        flags.append("shadow_error")
+
+    output_match = primary.get("verdict") == shadow.get("verdict")
+    if not output_match:
+        flags.append("verdict_divergence")
+
+    return ShadowComparison(
+        trace_id=trace_id,
+        primary_steps=int(primary.get("steps", 0)),
+        shadow_steps=int(shadow.get("steps", 0)),
+        primary_latency_ms=p_lat,
+        shadow_latency_ms=s_lat,
+        primary_cost_usd=p_cost,
+        shadow_cost_usd=s_cost,
+        output_match=output_match,
+        risk_flags=flags,
+    )
+
+
+def evaluate_canary_gate(
+    comparisons: list[ShadowComparison],
+    min_match_rate: float = 0.90,
+    max_error_rate: float = 0.02,
+) -> tuple[bool, dict[str, float]]:
+    """Decide whether a shadow candidate passes promotion gates for canary rollout."""
+    if not comparisons:
+        return False, {"sample_size": 0.0, "match_rate": 0.0, "error_rate": 1.0}
+    total = len(comparisons)
+    matches = sum(1 for c in comparisons if c.output_match)
+    errors = sum(1 for c in comparisons if "shadow_error" in c.risk_flags)
+    match_rate = matches / total
+    error_rate = errors / total
+    passed = match_rate >= min_match_rate and error_rate <= max_error_rate
+    return passed, {
+        "sample_size": float(total),
+        "match_rate": round(match_rate, 4),
+        "error_rate": round(error_rate, 4),
+    }
+```
+
+灰度晋级时建议设置明确的“三道闸门”：影子阶段（0% 用户感知，验证稳定性与成本比率）→ 内部金丝雀（5% 内部员工流量，收集真实交互反馈）→ 分批放量（10% → 50% → 100%，每档至少观察 24 小时并绑定自动回滚告警）。
+
+## 19.35 深度专题：从编排引擎到企业 Agent 平台的产品化边界 {#sec-ch19-platform}
+
+写完一套能跑的 `StateGraph` 引擎只是起点。当公司里有十个业务线都想接入多 Agent 编排时，平台团队最容易犯的错误是把所有业务提示词、工具逻辑和基础设施调度全揉进一个巨型仓库，最终沦为所有团队的发版瓶颈。
+
+合理的企业级 Agent 平台应当清晰切分三层权责边界：
+
+| 平台分层 | 核心职责 | 归属团队 | 典型交付物与契约 |
+| :--- | :--- | :--- | :--- |
+| 控制平面（Control Plane） | 调度、租约、限流、预算封顶、事件溯源、灰度闸门 | 平台基础设施团队 | 稳定 REST/gRPC API、SLO 仪表盘、配额策略 |
+| 数据与协议平面（Data / Protocol Plane） | MCP 网关、A2A 注册中心、沙箱执行池、CAS 黑板存储 | 平台中间件与安全团队 | `AgentCard` 规范、OAuth 2.1 受众校验、出站白名单 |
+| 应用编排平面（App / Domain Plane） | 业务 `StateGraph` 定义、领域提示词、评测集与业务 SLA | 各业务线研发团队 | 声明式工作流配置、离线回归基准、影子比对报告 |
+
+一旦这三层边界划清，新业务团队接入平台时就不需要重新造轮子去写断路器、幂等键、W3C 追踪或防脑裂租约——他们只需专注在“领域工具封装（MCP）+ 协作契约（A2A）+ 业务状态图与评测集”这三件真正创造业务价值的事情上。而这，也正是第四篇从开放协议到分布式控制平面的核心工程落脚点。
+
+## 19.36 实战：多 Agent 动态图的成本—延迟帕累托选型器（`pareto_planner.py`） {#sec-ch19-pareto}
+
+在真实生产环境里，“最好”的编排策略往往不是准确率最高的那个，而是**在当前 SLA 延迟窗口与单任务成本预算内，综合收益最高的帕累托前沿（Pareto Frontier）节点**。例如：
+
+- 高优先级线上故障定位任务（SLA 15s，预算 \$0.20）：允许并行拉起 `Log Analyzer` + `Diff Reviewer` 两个高能力模型节点，以换取最低定位耗时。
+- 夜间批量代码风格巡检任务（SLA 10min，预算 \$0.01）：降级到单路轻量模型串行执行，只在置信度低于阈值时才升级调用强模型复核。
+
+下面给出 `pareto_planner.py`，用于在已知候选编排配置（模型组合、并发度、平均延迟、平均成本、基准通过率）时，自动筛选非支配解（Pareto-optimal plans）并按当前任务约束选出最优执行计划：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class OrchestrationProfile:
+    plan_id: str
+    quality_score: float   # 0.0..1.0 higher is better
+    p95_latency_ms: float  # lower is better
+    avg_cost_usd: float    # lower is better
+    concurrency: int
+
+
+def is_dominated(candidate: OrchestrationProfile, other: OrchestrationProfile) -> bool:
+    """Return True if `other` is at least as good on all axes and strictly better on one."""
+    no_worse = (
+        other.quality_score >= candidate.quality_score
+        and other.p95_latency_ms <= candidate.p95_latency_ms
+        and other.avg_cost_usd <= candidate.avg_cost_usd
+    )
+    strictly_better = (
+        other.quality_score > candidate.quality_score
+        or other.p95_latency_ms < candidate.p95_latency_ms
+        or other.avg_cost_usd < candidate.avg_cost_usd
+    )
+    return no_worse and strictly_better
+
+
+def pareto_frontier(profiles: list[OrchestrationProfile]) -> list[OrchestrationProfile]:
+    """Keep only non-dominated orchestration plans."""
+    frontier: list[OrchestrationProfile] = []
+    for cand in profiles:
+        if not any(is_dominated(cand, other) for other in profiles if other.plan_id != cand.plan_id):
+            frontier.append(cand)
+    return sorted(frontier, key=lambda p: (-p.quality_score, p.avg_cost_usd, p.p95_latency_ms))
+
+
+def select_plan_for_budget(
+    profiles: list[OrchestrationProfile],
+    max_latency_ms: float,
+    max_cost_usd: float,
+) -> OrchestrationProfile | None:
+    """Pick the highest-quality Pareto-optimal plan within hard SLA and cost bounds."""
+    eligible = [
+        p
+        for p in pareto_frontier(profiles)
+        if p.p95_latency_ms <= max_latency_ms and p.avg_cost_usd <= max_cost_usd
+    ]
+    if not eligible:
+        return None
+    return max(eligible, key=lambda p: (p.quality_score, -p.avg_cost_usd, -p.p95_latency_ms))
+```
+
+把这套选型器接在控制平面的入口路由器上，再结合第 19.34 节的影子流量数据定期刷新每个 `plan_id` 的实测延迟、成本与通过率，集群就能形成一个可持续自校准的**闭环成本—质量优化器**。
+
+## 19.37 实战：多 Agent 集群值班排障手册与应急降级表（`runbook_engine.py`） {#sec-ch19-runbook}
+
+凌晨三点值班工程师接到告警时，最不需要的是一篇长篇大论的架构白皮书，而是一张**症状 → 根因排查 → 一键止血动作 → 恢复验证**的确定性应急表。更重要的是，可以把常见故障模式的判断规则固化为一段轻量诊断脚本，在告警推送时同步附上推荐的止血等级：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ClusterMetrics:
+    error_rate_429: float
+    p95_latency_ms: float
+    dlq_depth: int
+    avg_loop_hops: float
+    budget_burn_ratio: float  # actual hourly burn / planned hourly burn
+
+
+@dataclass(frozen=True)
+class IncidentAction:
+    severity: str   # "SEV1" | "SEV2" | "SEV3" | "OK"
+    symptom: str
+    mitigation: str
+
+
+def diagnose_cluster(metrics: ClusterMetrics) -> list[IncidentAction]:
+    """Map live cluster telemetry to deterministic on-call mitigation steps."""
+    actions: list[IncidentAction] = []
+
+    if metrics.budget_burn_ratio >= 2.0:
+        actions.append(
+            IncidentAction(
+                severity="SEV1",
+                symptom=f"Hourly token burn at {metrics.budget_burn_ratio:.1f}x baseline",
+                mitigation="Activate global cost breaker; cap max_loop_hops to 3; shift non-urgent jobs to batch queue.",
+            )
+        )
+    if metrics.error_rate_429 >= 0.15:
+        actions.append(
+            IncidentAction(
+                severity="SEV1",
+                symptom=f"Upstream 429 rate reached {metrics.error_rate_429:.1%}",
+                mitigation="Enable fallback model route; tighten AIMD backoff_ratio to 0.5; shed P3 eval traffic.",
+            )
+        )
+    if metrics.avg_loop_hops >= 6.0:
+        actions.append(
+            IncidentAction(
+                severity="SEV2",
+                symptom=f"Average dynamic graph hops elevated ({metrics.avg_loop_hops:.1f})",
+                mitigation="Inspect convergence guard logs for oscillating reviewer/coder pairs; pin last stable prompt version.",
+            )
+        )
+    if metrics.dlq_depth >= 100:
+        actions.append(
+            IncidentAction(
+                severity="SEV2",
+                symptom=f"DLQ backlog grew to {metrics.dlq_depth} tasks",
+                mitigation="Pause automatic DLQ replay; sample top 10 error traces via EventReplayLog before bulk retry.",
+            )
+        )
+    if metrics.p95_latency_ms >= 12_000.0:
+        actions.append(
+            IncidentAction(
+                severity="SEV3",
+                symptom=f"Cluster P95 latency degraded to {metrics.p95_latency_ms:.0f} ms",
+                mitigation="Check Worker pool queue wait vs LLM TTFT; drain unhealthy pods and scale stateless routers.",
+            )
+        )
+
+    if not actions:
+        actions.append(
+            IncidentAction(severity="OK", symptom="All redline metrics within nominal bounds", mitigation="No action required.")
+        )
+    return actions
+```
+
+在生产环境值班手册中，建议把“止血优先于根因分析”写进第一条原则：**先通过降级路由、收敛环路硬上限和分级丢弃把燃烧率与错误率拉回安全线，再用第 19.31 节的 `EventReplayLog` 从容复盘根因**。这样既能守住业务 SLA，又能避免在高压下做出误删数据或误回滚正常服务的二次事故。
+
+## 19.38 第四篇工程收官：从开放协议到自治集群的能力自检矩阵 {#sec-ch19-part4-check}
+
+至此，第四篇（第 17–19 章）已经完整构建了现代多 Agent 工程体系的三根支柱：
+
+| 层次 | 对应章节 | 核心解决的问题 | 关键代码模块 |
+| :--- | :--- | :--- | :--- |
+| 纵向工具开放层 | 第 17 章（MCP） | Agent 与工具/数据源的标准化接入、权限最小化与多租户隔离 | `mini_mcp_server.py`、`mcp_bridge.py`、`mcp_idempotency.py`、`mcp_tenant_env.py` |
+| 横向协作通信层 | 第 18 章（A2A） | 跨团队/跨组织 Agent 的发现、异步任务状态机、追踪与合规委托 | `a2a_engine.py`、`a2a_tracing.py`、`a2a_budget.py`、`a2a_cancel.py`、`a2a_fuzz_check.py` |
+| 动态编排与控制平面 | 第 19 章（StateGraph） | 有界环路调度、共享黑板防脑裂、自适应并发、回放与灰度发布 | `state_graph.py`、`event_replay.py`、`adaptive_concurrency.py`、`lease_manager.py`、`shadow_runner.py` |
+
+读完这三章，你不仅能够解释 MCP 与 A2A 的协议边界，更重要的是手里已经拥有一整套可直接裁剪进企业内部平台的 Python 参考实现。下一篇（第五篇，第 20 章起）将把这些通用底座真正带进高价值垂直领域，系统拆解领域知识注入、评测飞轮、FinOps 成本治理与持续进化机制。
+
+## 19.39 实战：动态编排图节点超时与取消级联器（`node_timeout_guard.py`） {#sec-ch19-timeout-guard}
+
+在并发扇出（Fan-out）或嵌套环路场景下，一个迟迟不返回的慢节点会像栓在船尾的锚一样拖垮整张 `StateGraph`。即使你在外层设置了 60 秒总超时，如果内层各个节点的局部超时预算没有按剩余时间动态收紧，外层超时后仍可能留下大量还在后台消耗 Token 的“幽灵执行”。
+
+工程上应当为每次节点调度计算**有效超时（Effective Deadline）**：取“节点自身配置的默认超时”与“整张图当前剩余总预算减去收尾缓冲”两者的最小值，并通过共享的 `CancellationToken` 把取消信号逐层广播到所有并行分支。
+
+```python
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class EffectiveBudget:
+    timeout_sec: float
+    remaining_graph_sec: float
+    canceled: bool
+
+
+class CancellationToken:
+    """Thread-safe cooperative cancellation token shared across graph fan-out branches."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._reason: str = ""
+
+    def cancel(self, reason: str) -> None:
+        if not self._event.is_set():
+            self._reason = reason
+            self._event.set()
+
+    @property
+    def is_canceled(self) -> bool:
+        return self._event.is_set()
+
+    @property
+    def reason(self) -> str:
+        return self._reason
+
+
+class GraphDeadlineGuard:
+    """Computes strictly clamped per-node timeouts and cascades cancellation signals."""
+
+    def __init__(self, graph_timeout_sec: float, wrap_up_reserve_sec: float = 2.0) -> None:
+        if graph_timeout_sec <= 0:
+            raise ValueError("graph_timeout_sec must be positive")
+        self._deadline = time.monotonic() + graph_timeout_sec
+        self._reserve = max(0.0, wrap_up_reserve_sec)
+        self.token = CancellationToken()
+
+    def compute_node_budget(self, node_default_timeout_sec: float) -> EffectiveBudget:
+        remaining = max(0.0, self._deadline - time.monotonic())
+        if self.token.is_canceled:
+            return EffectiveBudget(timeout_sec=0.0, remaining_graph_sec=remaining, canceled=True)
+        usable = max(0.0, remaining - self._reserve)
+        if usable <= 0.0:
+            self.token.cancel("Graph deadline exhausted")
+            return EffectiveBudget(timeout_sec=0.0, remaining_graph_sec=remaining, canceled=True)
+        clamped = min(max(0.1, node_default_timeout_sec), usable)
+        return EffectiveBudget(timeout_sec=round(clamped, 3), remaining_graph_sec=round(remaining, 3), canceled=False)
+```
+
+在网关与 Worker 之间，建议把 `EffectiveBudget.timeout_sec` 直接映射为底层 HTTP 客户端的 `read_timeout` 与 RPC 的 `deadline` 头。只要每个分支都遵循**收紧而不放宽**的原则，整张动态图就能在异常慢请求出现时准时收口、释放线程并保留可读的部分结果给上层降级逻辑。
+
+
+| 预算层级 | 推荐默认值 | 触发动作 | 上报信号 |
+| :--- | :--- | :--- | :--- |
+| 整图总超时（Graph Deadline） | 45–120 s（交互式） | 广播 `CancellationToken` 并返回已有最佳结果 | `graph.deadline_exceeded` |
+| 单节点默认超时（Node Timeout） | 10–25 s（随工具复杂度调整） | 仅终止该分支并允许降级路由重试一次 | `node.timeout_clamped` |
+| 收尾缓冲窗口（Wrap-up Reserve） | 2–5 s | 阻止新节点启动，预留时间落盘检查点与释放租约 | `graph.wrapup_entered` |
+
+实践中最容易忽略的是“收尾缓冲窗口”：如果把 100% 的超时时间都留给模型推理，等到超时那一毫秒才触发取消，检查点落盘、审计事件写入与分布式租约释放很可能来不及完成。固定预留 2–5 秒缓冲，能把长尾超时场景下的脏状态概率压到最低。
+
+## 19.40 本章小结与练习 {#sec-ch19-summary}
+
+本章完成了第四篇 **多 Agent 协作、开放协议与动态编排** 的收官拼图：用零依赖 **`StateGraph`** 支撑条件路由与有界环路，用 **`OptimisticBlackboard`** 解决并发黑板脏写，并通过 **`CircuitBreaker`**、**`TenantQuotaEnforcer`** 和 **异构 Worker 池架构** 为企业级规模化部署立起了坚固的治理围栏。
+
+::: {.callout-note collapse="true"}
+## 自检与练习
+
+1. **图论与安全性**：如果 `StateGraph.run()` 只保留 `max_steps=12` 而移除了 `max_node_visits=4`，可能会出现什么不够直观的浪费行为？
+2. **并发模型**：请说明 `OptimisticBlackboard` 中为什么 `append_fields` 无需在版本过期时抛 `VersionConflictError`，而 `strict_cas_fields` 必须抛？
+3. **编码实践**：基于 `StateGraph`，搭建一个 4 节点的“起草（`draft`）→ 评审（`review`）→ 若分数 < 80 回跳修订（`revise`，最多 2 次）→ 输出（`END`）”有界反思工作流并编写断言测试。
+4. **集群设计**：当 `Pool B`（沙箱编码 Worker）出现 CPU 100% 满载时，为什么异构 Worker 池隔离能保证 `Pool A`（轻量问答）用户的延迟不受明显影响？
+:::
+
+::: {.callout-tip collapse="true"}
+## 练习解答要点与工程提示
+
+1. 某个失败节点（如 `fix_lint`）可能在 12 步内被反复空转执行 10 次而完全没有推进任务进展，直到撞上总步数才被迫终止；加上 `max_node_visits` 能更早在局部卡死点及时止损降级。
+2. 追加操作（集合并/列表拼接）满足交换或无覆盖语义，不会丢失其他并发写入者的信息；而排他决策字段（如最终补丁哈希）涉及“后者覆盖前者”，如果基于过期状态盲写会直接破坏业务一致性。
+3. 使用 `append_list_reducer` 管理 `history` 字段，在 `review` 节点后挂载条件边 `lambda s: END if s["score"] >= 80 else "revise"`，并传入 `max_node_visits=3` 验证超限退出原因。
+4. 因为两类池运行在独立的节点组/容器配额与独立队列里，互不抢占 CPU、内存、I/O 与进程池槽位，实现故障爆炸半径物理隔离（Bulkhead Pattern）。
+:::

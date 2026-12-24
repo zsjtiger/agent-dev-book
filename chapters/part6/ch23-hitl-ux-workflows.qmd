@@ -1,0 +1,1709 @@
+# HITL 人机协作交互与产品级工作流 {#sec-ch23}
+
+::: {.callout-tip title="本章学习目标"}
+读完本章后，你将能够：
+
+1. 设计完整的“中断—检查点持久化—审批卡片—恢复执行”HITL 异步状态机（@fig-hitl-state-machine），彻底摆脱阻塞线程等人工的脆弱实现。
+2. 依据任务风险与可逆性，在自主度光谱（Copilot / Supervised Actor / Bounded Autonomous / Scheduled Fleet）中为产品选定恰当的人机分工边界（@fig-autonomy-spectrum）。
+3. 搭建面向 Web / IDE 的流式事件归约管道（@fig-streaming-ux-pipeline），把 `plan_delta`、`tool_progress`、`citation_anchor` 与 `approval_request` 渲染为透明、可控、可撤销的交互界面。
+4. 编写可复用的 Python 模块：异步中断调度器、审批卡片 Diff 摘要器、审批疲劳监测器、引用锚点校验器以及撤销/回滚操作栈。
+:::
+
+## 23.1 为什么“全自动”往往不如“可控的半自动”好用 {#sec-ch23-why}
+
+许多团队在立项之初都会喊出“端到端 100% 全自动无人值守”的口号，但产品真正交给工程师、分析师或客服专员使用后，很快就会撞上一堵信任高墙：**只要系统在黑盒里犯过一次让人擦半天屁股的大错，用户就会彻底关掉它。**
+
+优秀 Agent 产品的秘诀不是消灭人类参与，而是把人类最宝贵的注意力放在**高杠杆决策点**上——让 Agent 负责枯燥的搜集、起草、运行测试与准备 Diff，把最终的边界拍板、外部副作用授权和异常升级干净利落地交给人类。
+
+![HITL 中断—审批—恢复异步状态机](../../figures/ch23/fig-23-01-hitl-state-machine.jpg){#fig-hitl-state-machine width="100%"}
+
+如 @fig-hitl-state-machine 所示，生产级 HITL（Human-in-the-Loop）不是一个阻塞 HTTP 请求的 `input("y/n?")`，而是一条**可持久化、可跨进程恢复、带超时收口**的异步状态机：
+
+1. Agent 即将触发受控动作时，风险门禁拦截调用并把完整上下文序列化的检查点落盘。
+2. 后端向前端/IM/PR 评论推送一张结构化审批卡片（明确展示将要改变什么、影响范围、回滚难度与过期时间）。
+3. 执行线程立即释放资源去服务其他请求；人类可能在 10 秒后审批，也可能在 4 小时后才点开通知。
+4. 人类做出三类决策之一：**批准**（签发绑定参数摘要的一次性 Nonce 令牌并恢复执行）、**修改参数后批准**（重新过一遍策略校验再恢复）或**拒绝/超时**（安全终止并向用户解释原因）。
+
+## 23.2 自主度光谱：给产品选对人机分工档位 {#sec-ch23-spectrum}
+
+不同业务场景对容错率和速度的要求截然不同。如 @fig-autonomy-spectrum 所示，可以把 Agent 产品划分为四个自主度档位：
+
+![Agent 自主度光谱与所需 Harness 严谨度](../../figures/ch23/fig-23-02-autonomy-spectrum.jpg){#fig-autonomy-spectrum width="100%"}
+
+| 自主度档位 | 典型产品形态 | Agent 权限边界 | 人类角色 | 主要 UX 风险 |
+| :--- | :--- | :--- | :--- | :--- |
+| L1 Copilot（仅建议） | 行内代码补全、邮件草稿 | 只读检索 + 生成草稿 | 审阅并手动执行 | 采纳成本过高导致用户嫌麻烦 |
+| L2 Supervised Actor（受监护执行） | IDE 聊天修复、工单回复助手 | 自动只读；写操作弹窗审批 | 逐次批准关键动作 | **审批疲劳（Approval Fatigue）** |
+| L3 Bounded Autonomous（有界自治） | 沙箱测试自修复、Draft PR 机器人 | 隔离沙箱内读写测试，合并需人工 | 审阅最终产物与关键异常 | 中间黑盒过程缺乏透明感 |
+| L4 Scheduled Fleet（定时自治舰队） | 夜间依赖升级、自动化巡检报告 | 严格受评测门禁与预算封顶约束 | 仅处理异常升级工单 | 静默漂移与无人察觉的持续浪费 |
+
+::: {.callout-important title="一条反直觉的产品设计经验"}
+刚上线的新功能应当从 **L1 或 L2** 起步，积累真实通过率与用户信任；只有当离线 `pass^3` 和线上零事故周期双双达标后，才按模块逐步向右升档到 **L3**。不要用用户的生产环境去强行试错 L4。
+:::
+
+## 23.3 实战：异步 HITL 中断与检查点恢复引擎（`hitl_workflow.py`） {#sec-ch23-workflow}
+
+下面的 `HitlWorkflowEngine` 演示了如何将中断挂起、过期清理、参数修改再校验以及一次性令牌恢复串联成一个完整的异步协作状态机：
+
+```python
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class PendingApproval:
+    approval_id: str
+    run_id: str
+    tool_name: str
+    proposed_args: dict[str, Any]
+    summary: str
+    risk_tier: str
+    created_at: float
+    expires_at: float
+    status: str = "pending"  # "pending" | "approved" | "edited_approved" | "rejected" | "expired"
+    decided_by: str | None = None
+    final_args: dict[str, Any] | None = None
+    resume_nonce: str | None = None
+    note: str = ""
+
+
+def _args_hash(tool_name: str, args: dict[str, Any]) -> str:
+    raw = json.dumps({"tool": tool_name, "args": args}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+class HitlWorkflowEngine:
+    """Manages non-blocking HITL interrupts, approval decisions, edits, and expirations."""
+
+    def __init__(self, default_ttl_sec: float = 3600.0) -> None:
+        self._ttl = default_ttl_sec
+        self._pending: dict[str, PendingApproval] = {}
+
+    def interrupt(
+        self,
+        run_id: str,
+        tool_name: str,
+        proposed_args: dict[str, Any],
+        summary: str,
+        risk_tier: str = "R2_WRITE_EXTERNAL",
+    ) -> PendingApproval:
+        aid = f"apr-{secrets.token_hex(6)}"
+        now = time.time()
+        record = PendingApproval(
+            approval_id=aid,
+            run_id=run_id,
+            tool_name=tool_name,
+            proposed_args=dict(proposed_args),
+            summary=summary,
+            risk_tier=risk_tier,
+            created_at=now,
+            expires_at=now + self._ttl,
+        )
+        self._pending[aid] = record
+        return record
+
+    def approve(self, approval_id: str, actor_id: str, edited_args: dict[str, Any] | None = None, note: str = "") -> PendingApproval:
+        rec = self._pending.get(approval_id)
+        if rec is None:
+            raise KeyError(f"Unknown approval_id: {approval_id}")
+        if rec.status != "pending":
+            raise RuntimeError(f"Approval {approval_id} already finalized as {rec.status}")
+        if time.time() >= rec.expires_at:
+            rec.status = "expired"
+            raise TimeoutError(f"Approval {approval_id} has expired")
+
+        if edited_args is not None and edited_args != rec.proposed_args:
+            rec.status = "edited_approved"
+            rec.final_args = dict(edited_args)
+        else:
+            rec.status = "approved"
+            rec.final_args = dict(rec.proposed_args)
+
+        rec.decided_by = actor_id
+        rec.note = note
+        rec.resume_nonce = f"{_args_hash(rec.tool_name, rec.final_args)}-{secrets.token_hex(8)}"
+        return rec
+
+    def reject(self, approval_id: str, actor_id: str, note: str = "") -> PendingApproval:
+        rec = self._pending.get(approval_id)
+        if rec is None:
+            raise KeyError(f"Unknown approval_id: {approval_id}")
+        if rec.status != "pending":
+            raise RuntimeError(f"Approval {approval_id} already finalized as {rec.status}")
+        rec.status = "rejected"
+        rec.decided_by = actor_id
+        rec.note = note
+        return rec
+
+    def sweep_expired(self, now: float | None = None) -> list[str]:
+        ts = time.time() if now is None else now
+        expired_ids: list[str] = []
+        for aid, rec in self._pending.items():
+            if rec.status == "pending" and ts >= rec.expires_at:
+                rec.status = "expired"
+                expired_ids.append(aid)
+        return expired_ids
+```
+
+特别注意 `edited_approved` 分支：人类经常会在点击批准前手动改小某个数字、删掉一个不该发邮件的抄送人或调整文件路径。后端在恢复执行前**必须对 `final_args` 重新计算参数哈希并重新跑一遍 `tool_authz` 与 Schema 校验**，防止无意中输入非法值。
+
+## 23.4 流式 UX 事件归约架构与透明化设计 {#sec-ch23-ux}
+
+用户在等待一个耗时 25 秒的 Agent 任务时，最焦虑的不是“慢了几秒”，而是**不知道它现在到底在干嘛、是不是卡死了**。如 @fig-streaming-ux-pipeline 所示，优秀的流式交互界面把后端 SSE 事件拆成四条语义清晰的数据车道，再由前端状态归约器（Client State Reducer）合并成四个克制、直观的视觉区块：
+
+- **可折叠进度条（Collapsible Progress Rail）**：实时展示当前正在执行第几步（例如“检索 3 个文件 → 修改 `auth.py` → 运行 `pytest`”），默认紧凑不刷屏，用户想看细节随时点开。
+- **带可追溯引用的流式回答（Live Answer with `[1]` Citations）**：每个关键事实都能点击跳转回原始文档或代码行号，大幅降低用户核验成本。
+- **交互式 Diff 与审批卡片（Interactive Diff & Approve Card）**：清晰标红删除、标绿新增，附带“批准 / 编辑后批准 / 拒绝”三枚按钮。
+- **步数与成本页脚（Cost / Step Telemetry Footer）**：低调展示本轮耗时、调用步数与估算成本，培养团队对系统效率的直觉。
+
+![SSE 流式事件渲染与前端状态归约架构](../../figures/ch23/fig-23-03-streaming-ux-pipeline.jpg){#fig-streaming-ux-pipeline width="100%"}
+
+## 23.5 实战：前端流式状态归约器原型（`ux_state_reducer.py`） {#sec-ch23-reducer}
+
+下面的 Python 参考实现精准映射了前端 Reducer 的纯函数逻辑，既可用于端到端契约测试，也方便团队前后端对齐 SSE 事件 Schema：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class UiSessionState:
+    run_id: str
+    phase: str = "idle"  # "idle" | "running" | "awaiting_approval" | "completed" | "error"
+    steps: list[dict[str, str]] = field(default_factory=list)
+    answer_chunks: list[str] = field(default_factory=list)
+    citations: dict[str, dict[str, str]] = field(default_factory=dict)
+    pending_approval: dict[str, Any] | None = None
+    total_tokens: int = 0
+    cost_usd: float = 0.0
+    error_message: str = ""
+
+
+def reduce_ux_event(state: UiSessionState, event_type: str, data: dict[str, Any]) -> UiSessionState:
+    """Pure-style reducer translating typed SSE events into renderable UI state."""
+    if event_type == "run_started":
+        state.phase = "running"
+    elif event_type == "plan_delta":
+        state.steps.append({"kind": "plan", "text": str(data.get("text", ""))})
+    elif event_type == "tool_progress":
+        state.steps.append({"kind": "tool", "text": f"{data.get('tool', 'tool')}: {data.get('status', 'running')}"})
+    elif event_type == "token_chunk":
+        state.answer_chunks.append(str(data.get("delta", "")))
+    elif event_type == "citation_anchor":
+        cid = str(data.get("id", ""))
+        if cid:
+            state.citations[cid] = {
+                "title": str(data.get("title", "")),
+                "source": str(data.get("source", "")),
+            }
+    elif event_type == "approval_request":
+        state.phase = "awaiting_approval"
+        state.pending_approval = dict(data)
+    elif event_type == "approval_resolved":
+        state.pending_approval = None
+        state.phase = "running"
+    elif event_type == "usage_footer":
+        state.total_tokens = int(data.get("total_tokens", state.total_tokens))
+        state.cost_usd = float(data.get("cost_usd", state.cost_usd))
+    elif event_type == "completed":
+        state.phase = "completed"
+        state.pending_approval = None
+    elif event_type == "error":
+        state.phase = "error"
+        state.error_message = str(data.get("message", "Unknown error"))
+    return state
+```
+
+## 23.6 实战：审批卡片摘要与 Diff 影响面评估器（`approval_card.py`） {#sec-ch23-card}
+
+一张糟糕的审批弹窗会把 400 行原始 JSON 参数直接砸到用户脸上，逼着用户闭眼点“同意”；一张好的审批卡片必须回答三个问题：**要做什么？会影响哪些具体对象？能不能撤销？**
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ApprovalCardView:
+    title: str
+    risk_badge: str   # "LOW" | "MEDIUM" | "HIGH" | "CRITICAL"
+    target_summary: str
+    reversible: bool
+    impact_lines: list[str]
+    preview_snippet: str
+
+
+def build_approval_card(
+    tool_name: str,
+    arguments: dict[str, Any],
+    risk_tier: str,
+    reversible: bool = True,
+) -> ApprovalCardView:
+    """Format raw tool call intent into a concise, scannable HITL approval card."""
+    badge_map = {
+        "R0_READ": "LOW",
+        "R1_WRITE_LOCAL": "LOW",
+        "R2_WRITE_EXTERNAL": "HIGH",
+        "R3_DESTRUCTIVE": "CRITICAL",
+    }
+    badge = badge_map.get(risk_tier, "MEDIUM")
+    keys_preview = ", ".join(f"{k}={str(v)[:40]}" for k, v in list(arguments.items())[:4])
+    impact = [
+        f"工具名称：{tool_name}",
+        f"可逆性：{'支持回滚/撤销' if reversible else '不可逆（请仔细核对目标）'}",
+        f"参数键数量：{len(arguments)}",
+    ]
+    return ApprovalCardView(
+        title=f"请求批准执行 {tool_name}",
+        risk_badge=badge,
+        target_summary=keys_preview or "无参数",
+        reversible=reversible,
+        impact_lines=impact,
+        preview_snippet=str(arguments)[:240],
+    )
+```
+
+## 23.7 实战：审批疲劳（Approval Fatigue）监测器（`approval_fatigue.py`） {#sec-ch23-fatigue}
+
+当某类审批弹窗每天弹出一百次、批准率高达 99.6%、且用户平均只停留 **0.6 秒** 就直接点击“允许”时，这道审批门禁就已经名存实亡——它唯一的作用就是拖慢研发效率并麻痹用户对真正高危弹窗的警觉。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ApprovalTelemetry:
+    tool_name: str
+    approved: bool
+    dwell_time_sec: float
+
+
+def detect_approval_fatigue(
+    records: list[ApprovalTelemetry],
+    min_samples: int = 20,
+    fast_click_sec: float = 1.2,
+    auto_approve_threshold: float = 0.95,
+) -> list[dict[str, object]]:
+    """Flag tools whose approval prompts suffer from rubber-stamping fatigue."""
+    by_tool: dict[str, list[ApprovalTelemetry]] = {}
+    for r in records:
+        by_tool.setdefault(r.tool_name, []).append(r)
+
+    warnings: list[dict[str, object]] = []
+    for tool, items in sorted(by_tool.items()):
+        if len(items) < min_samples:
+            continue
+        approve_rate = sum(1 for x in items if x.approved) / len(items)
+        avg_dwell = sum(x.dwell_time_sec for x in items) / len(items)
+        fast_rate = sum(1 for x in items if x.dwell_time_sec <= fast_click_sec) / len(items)
+
+        if approve_rate >= auto_approve_threshold and fast_rate >= 0.60:
+            warnings.append(
+                {
+                    "tool_name": tool,
+                    "samples": len(items),
+                    "approve_rate": round(approve_rate, 4),
+                    "avg_dwell_sec": round(avg_dwell, 2),
+                    "fast_click_rate": round(fast_rate, 4),
+                    "recommendation": "Consider moving low-risk calls to auto-allow with post-hoc undo.",
+                }
+            )
+    return warnings
+```
+
+发现审批疲劳后，正确的做法不是把弹窗字号改大，而是**降噪分层**：把低风险、可逆操作改为“默认执行 + 通知条 + 一键撤销（Undo）”，把宝贵的同步阻断弹窗严格留给真正不可逆的高危动作。
+
+## 23.8 实战：可撤销操作栈（Undo Stack）与软删除模式（`undo_stack.py`） {#sec-ch23-undo}
+
+在用户心理安全感上，“随时能点一下撤销回到 30 秒前”比“每次动手前弹三次确认框”强十倍。对于修改本地文件、打标签、挪动看板卡片或更新草稿等可逆操作，维护一个轻量的**逆操作栈（Undo Stack）**即可：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+
+@dataclass
+class UndoableAction:
+    action_id: str
+    description: str
+    undo_fn: Callable[[], None]
+    undone: bool = False
+
+
+class AgentUndoStack:
+    """Maintains reversible Agent actions so users can roll back mistakes in one click."""
+
+    def __init__(self, max_depth: int = 20) -> None:
+        self._max_depth = max_depth
+        self._stack: list[UndoableAction] = []
+
+    def push(self, action_id: str, description: str, undo_fn: Callable[[], None]) -> None:
+        self._stack.append(UndoableAction(action_id, description, undo_fn))
+        if len(self._stack) > self._max_depth:
+            self._stack.pop(0)
+
+    def undo_last(self) -> tuple[bool, str]:
+        while self._stack:
+            item = self._stack.pop()
+            if item.undone:
+                continue
+            item.undo_fn()
+            item.undone = True
+            return True, f"Undid action '{item.description}' ({item.action_id})"
+        return False, "No undoable actions remaining"
+```
+
+## 23.9 实战：可追溯引用锚点校验器（`citation_guard.py`） {#sec-ch23-citation}
+
+带引用的 RAG/研发问答一旦出现“点了 `[3]` 却跳到不存在的文档或完全无关的章节”，用户对整个系统的信任会瞬间清零。下面这段校验器在响应推给前端前检查所有 `[n]` 标记是否都在已注册引用字典里：
+
+```python
+from __future__ import annotations
+
+import re
+
+
+CITATION_TAG_RE = re.compile(r"\[(\d+)\]")
+
+
+def validate_citation_anchors(answer_text: str, registered_ids: set[str]) -> dict[str, object]:
+    """Verify every inline [n] citation marker maps to a real retrieved evidence anchor."""
+    used = set(CITATION_TAG_RE.findall(answer_text))
+    dangling = sorted(used - registered_ids, key=lambda x: int(x))
+    unused = sorted(registered_ids - used, key=lambda x: int(x))
+    return {
+        "valid": len(dangling) == 0,
+        "used_count": len(used),
+        "dangling_ids": dangling,
+        "unused_ids": unused,
+    }
+```
+
+## 23.10 实战：多通道审批通知路由器（`approval_router.py`） {#sec-ch23-router}
+
+企业里用户未必一直盯着 Web 控制台；有的研发习惯直接在 Slack/企微/飞书卡片里点批准，有的安全负责人只认工单系统里的留痕。下面的轻量路由器根据风险等级与用户偏好把审批请求派发到合适通道：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class NotificationTarget:
+    channel: str  # "web_ui" | "im_card" | "ticket_system" | "pager"
+    priority: str
+
+
+def route_approval_channel(risk_tier: str, user_online_in_ui: bool) -> list[NotificationTarget]:
+    """Select delivery channels for HITL approval requests based on risk and user presence."""
+    if risk_tier == "R3_DESTRUCTIVE":
+        return [
+            NotificationTarget("ticket_system", "high"),
+            NotificationTarget("im_card", "high"),
+            NotificationTarget("pager", "critical"),
+        ]
+    if risk_tier == "R2_WRITE_EXTERNAL":
+        primary = "web_ui" if user_online_in_ui else "im_card"
+        return [NotificationTarget(primary, "normal"), NotificationTarget("ticket_system", "normal")]
+    return [NotificationTarget("web_ui" if user_online_in_ui else "im_card", "low")]
+```
+
+## 23.11 实战：渐进式澄清问题（Clarification Gate）设计器（`clarify_gate.py`） {#sec-ch23-clarify}
+
+很多时候用户指令其实含糊不清（例如“帮我把上周那个接口修一下”），此时最差的行为是 Agent 盲目猜一个文件开始改，最烦的行为是反问用户一长串 10 个开放式问题。更好的做法是**当关键槽位缺失时，一次性给出 2–4 个结构化单选项**供用户一键点击确认：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ClarificationQuestion:
+    slot_name: str
+    prompt: str
+    options: list[str]
+
+
+def build_clarification_card(missing_slots: dict[str, list[str]]) -> list[ClarificationQuestion]:
+    """Generate concise bounded multiple-choice clarification prompts for missing critical inputs."""
+    questions: list[ClarificationQuestion] = []
+    for slot, candidates in list(missing_slots.items())[:3]:
+        bounded = list(candidates[:4])
+        questions.append(
+            ClarificationQuestion(
+                slot_name=slot,
+                prompt=f"请选择要操作的 {slot}：",
+                options=bounded,
+            )
+        )
+    return questions
+```
+
+## 23.12 实战：用户采纳与修正反馈事件收集器（`ux_feedback.py`） {#sec-ch23-feedback}
+
+相比冰冷的“点赞/点踩”，**用户把 Agent 的草稿改了多少个字（Edit Distance / Acceptance Ratio）**和**是否直接采纳了生成的 PR** 才是更真实的隐式质量信号：
+
+```python
+from __future__ import annotations
+
+
+def compute_edit_acceptance(draft_text: str, final_user_text: str) -> dict[str, float]:
+    """Measure how much of an Agent draft survived user editing as an implicit quality metric."""
+    d_lines = draft_text.splitlines()
+    f_lines = final_user_text.splitlines()
+    if not d_lines and not f_lines:
+        return {"exact_accept": 1.0, "line_retention": 1.0}
+    exact = 1.0 if draft_text.strip() == final_user_text.strip() else 0.0
+    d_set = set(line.strip() for line in d_lines if line.strip())
+    f_set = set(line.strip() for line in f_lines if line.strip())
+    retention = (len(d_set & f_set) / len(d_set)) if d_set else 0.0
+    return {
+        "exact_accept": exact,
+        "line_retention": round(retention, 4),
+    }
+```
+
+## 23.13 实战：审批超时自动升级与安全收口策略（`approval_escalation.py`） {#sec-ch23-escalation}
+
+如果一张高优变更审批在 IM 里挂了 30 分钟没人理，是永远无限期干等、自动通过还是自动拒绝？**在生产安全领域，超时永远只能“拒绝或升级提醒”，绝不允许“超时默认通过（Fail-Open）”**！
+
+```python
+from __future__ import annotations
+
+
+def decide_timeout_action(risk_tier: str, elapsed_minutes: float, reminder_sent: bool) -> str:
+    """Fail-closed timeout policy for pending HITL approvals."""
+    if elapsed_minutes >= 60.0:
+        return "EXPIRE_AND_ABORT"
+    if risk_tier in {"R2_WRITE_EXTERNAL", "R3_DESTRUCTIVE"} and elapsed_minutes >= 15.0 and not reminder_sent:
+        return "SEND_REMINDER"
+    return "KEEP_WAITING"
+```
+
+## 23.14 HITL 交互设计十大反模式与替代方案 {#sec-ch23-antipatterns}
+
+| 反模式 | 为什么伤体验/伤安全 | 推荐替代方案 |
+| :--- | :--- | :--- |
+| 一次性把全部思考链原样刷满屏幕 | 信息噪音爆炸，用户找不到重点 | 使用可折叠进度条 + 最终精炼结论 |
+| 对所有工具调用一视同仁弹审批框 | 引发审批疲劳，用户闭眼乱点 | 低风险自动执行 + 一键撤销，高危强审批 |
+| 审批卡只展示原始 JSON 字符串 | 非研发用户根本看不懂影响面 | 用 `approval_card.py` 翻译成目标、影响与可逆性 |
+| 长时间任务没有任何中间状态反馈 | 用户以为页面卡死而反复刷新重试 | SSE 推送 `tool_progress` 与 10–15s 心跳 |
+| 审批超时后默认自动执行 | 典型 Fail-Open 安全漏洞 | 严格 Fail-Closed：超时提醒 → 过期终止 |
+| 出现歧义时直接盲猜并修改生产文件 | 返工成本极高 | 一次性给出 2–4 个单选澄清项 |
+| 不给用户手动修改参数的机会 | 要么全盘接受、要么全部重来 | 支持 `edited_approved` 改后重验恢复 |
+| 回答里附带打不开的虚假引用号 | 彻底摧毁用户信任 | 上线前经 `citation_guard.py` 校验锚点完整性 |
+| 隐藏步数、耗时与消耗状态 | 无法建立合理等待预期 | 页脚简洁展示 `Steps / Latency / Cost` |
+| 拒绝后只冷冰冰关闭弹窗 | 用户不知道如何调整指令继续 | 保留检查点并说明拒绝原因与可行的替代路径 |
+
+## 23.15 实战：多用户协作会话锁与并发操作防冲突（`session_collab_lock.py`） {#sec-ch23-collab}
+
+在团队共享的运维排查频道或 PR 审查会话里，可能同时有两位工程师在同一个任务上点“批准”和“拒绝”。下面这段轻量乐观锁确保每项审批决策严格“先到先得、后到收到明确状态提示”，避免竞态双执行：
+
+```python
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+
+
+@dataclass
+class VersionedDecision:
+    approval_id: str
+    version: int
+    status: str
+    actor_id: str | None = None
+
+
+class OptimisticApprovalLock:
+    """Prevents double-approve or approve/reject races in collaborative team channels."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._records: dict[str, VersionedDecision] = {}
+
+    def register(self, approval_id: str) -> VersionedDecision:
+        with self._lock:
+            rec = VersionedDecision(approval_id=approval_id, version=1, status="pending")
+            self._records[approval_id] = rec
+            return rec
+
+    def try_decide(self, approval_id: str, expected_version: int, new_status: str, actor_id: str) -> tuple[bool, str]:
+        with self._lock:
+            rec = self._records.get(approval_id)
+            if rec is None:
+                return False, "Approval not found"
+            if rec.version != expected_version or rec.status != "pending":
+                return False, f"Conflict: already '{rec.status}' by {rec.actor_id}"
+            rec.version += 1
+            rec.status = new_status
+            rec.actor_id = actor_id
+            return True, "ok"
+```
+
+## 23.16 实战：产品级 Agent UX 验收评分卡 {#sec-ch23-ux-scorecard}
+
+上线任何带 UI 的 Agent 工作流前，建议让 3 位非研发或目标业务用户实际跑完 5 个典型任务，对照下表记录真实体验数据：
+
+| 体验维度 | 核心观测项 | 合格基线 |
+| :--- | :--- | :--- |
+| 透明感 | 用户能否在 3 秒内看懂 Agent 当前执行阶段 | `>= 90%` 任务可口头准确描述 |
+| 可控性 | 是否提供“停止生成”“撤销上次操作”与“修改参数后批准” | 三项全部可用且响应 `< 500 ms` |
+| 抗疲劳 | 审批弹窗平均停留时间与盲点率 | 无明显橡胶图章式连点（`fast_click < 40%`） |
+| 可追溯 | 点击内联引用是否 100% 跳转至真实证据原文 | `dangling_ids = 0` |
+| 容错沟通 | 拒绝或超时后是否给出清晰的恢复/改写指引 | 无原始堆栈或裸错误码直接暴露给终端用户 |
+
+## 23.17 实战：会话回放与用户操作审计导出器（`ux_transcript.py`） {#sec-ch23-transcript}
+
+当客服或研发用户反馈“刚才那个按钮点了没反应”或“Agent 擅自改了我的文档”时，把整轮 SSE 事件流与人工审批决策按时间轴整理成紧凑的 Markdown 对话实录，能把排查沟通时间从半天压缩到五分钟：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TranscriptEntry:
+    timestamp_str: str
+    role: str   # "user" | "agent" | "tool" | "approval" | "system"
+    summary: str
+
+
+def export_session_transcript(session_id: str, entries: list[TranscriptEntry]) -> str:
+    """Render a clean human-readable timeline transcript for support triage and auditing."""
+    lines = [f"## 会话实录：{session_id}", ""]
+    for item in entries:
+        lines.append(f"- `{item.timestamp_str}` **[{item.role.upper()}]** {item.summary}")
+    return "\n".join(lines)
+```
+
+## 23.18 实战：流式输出截断恢复与续写请求构造器（`stream_resume.py`） {#sec-ch23-resume}
+
+在长文档生成或大型代码补丁输出场景下，偶尔会因为达到单次 `max_output_tokens` 上限或移动端网络闪断而停在半截。直接让用户点“重新生成”会浪费前一半已经算好的 Token；更好的交互是提供一个**“从中断处继续”**按钮，自动携带尾部锚点发起无缝续写：
+
+```python
+from __future__ import annotations
+
+
+def build_continuation_prompt(partial_output: str, tail_chars: int = 240) -> str:
+    """Construct a safe continuation instruction anchored to the exact end of truncated text."""
+    tail = partial_output[-tail_chars:] if len(partial_output) > tail_chars else partial_output
+    return (
+        "你上一条回复因长度或网络原因中断。请紧接以下末尾片段继续输出，不要重复已生成内容：\n"
+        f"<truncated_tail>\n{tail}\n</truncated_tail>"
+    )
+```
+
+## 23.19 实战：多模态交互与富卡片组件契约校验（`card_schema.py`） {#sec-ch23-card-schema}
+
+现代 Agent 前端不再只渲染纯文本 Markdown，而是经常穿插结构化表格、Diff 视图、审批卡片与引用预览。在服务端下发富组件载荷之前过一道轻量契约校验，能彻底防止某次模型幻觉吐出缺少必填字段的组件 JSON 把前端直接白屏：
+
+```python
+from __future__ import annotations
+
+from typing import Any
+
+
+REQUIRED_CARD_FIELDS: dict[str, tuple[str, ...]] = {
+    "approval": ("approval_id", "title", "risk_badge"),
+    "citation": ("id", "title", "source"),
+    "diff": ("file_path", "patch"),
+    "clarification": ("slot_name", "options"),
+}
+
+
+def validate_ui_card(card_type: str, payload: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Validate structured UI card payloads before pushing over SSE to prevent client crashes."""
+    required = REQUIRED_CARD_FIELDS.get(card_type)
+    if required is None:
+        return False, [f"Unsupported card_type: {card_type}"]
+    missing = [field for field in required if field not in payload or payload[field] in (None, "")]
+    return (len(missing) == 0), missing
+```
+
+## 23.20 本章工程速记：好 Agent 交互的五条黄金法则 {#sec-ch23-rules}
+
+1. **状态永远比速度更重要**：只要有清晰步骤反馈，用户愿意等 20 秒；一片空白转圈 5 秒就会让人想关页面。
+2. **审批必须稀缺且可读**：把 90% 的低风险操作变成“自动做 + 一键撤销”，把同步阻断弹窗留给真正不可逆的 10%。
+3. **支持“改一下再放行”**：非黑即白的批准/拒绝会把人逼成二选一，允许编辑参数能显著提高真实采纳率。
+4. **引用必须可点击且真实存在**：用 `citation_guard.py` 消灭每一个悬空引用号。
+5. **超时永远安全收口**：绝不为图省事而开启“无人响应默认批准”。
+
+## 23.21 实战：渐进式草稿审批与多版本对比视图（`draft_compare.py`） {#sec-ch23-compare}
+
+当 Agent 为用户起草一份复杂方案（例如 SQL 迁移脚本、客服安抚邮件或 PR 修改说明）时，用户经常希望“先看改了哪几行、为什么这么改”，而不是在两百行文字里肉眼找茬。下面这段轻量工具生成结构化的行级增删摘要，直接喂给前端 Diff 审批卡片：
+
+```python
+from __future__ import annotations
+
+import difflib
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class DraftDiffSummary:
+    added_lines: int
+    removed_lines: int
+    unified_diff: str
+    is_noop: bool
+
+
+def build_draft_diff(before: str, after: str, label: str = "draft") -> DraftDiffSummary:
+    """Compute a concise unified diff summary for HITL review cards."""
+    before_lines = before.splitlines(keepends=True)
+    after_lines = after.splitlines(keepends=True)
+    diff_lines = list(difflib.unified_diff(before_lines, after_lines, fromfile=f"{label}.before", tofile=f"{label}.after", n=2))
+    added = sum(1 for ln in diff_lines if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_lines if ln.startswith("-") and not ln.startswith("---"))
+    return DraftDiffSummary(
+        added_lines=added,
+        removed_lines=removed,
+        unified_diff="".join(diff_lines),
+        is_noop=(added == 0 and removed == 0),
+    )
+```
+
+## 23.22 实战：可解释性决策轨迹摘要器（`explain_step.py`） {#sec-ch23-explain}
+
+不要把模型的原始内部草稿原样丢给业务用户，因为里面充斥着冗余自我对话与无意义的试探。更好的做法是把每一步工具调用提炼成一句人类一眼能懂的动作短语（Action Caption），比如“正在检索最近 30 天的支付报错日志”而不是 `call:search_logs({"days":30,"svc":"pay"})`：
+
+```python
+from __future__ import annotations
+
+from typing import Any
+
+
+ACTION_TEMPLATES: dict[str, str] = {
+    "search_docs": "正在知识库中检索“{query}”",
+    "read_file": "正在阅读文件 `{path}`",
+    "run_tests": "正在沙箱中运行测试套件 `{target}`",
+    "apply_patch": "正在准备对 `{path}` 的代码补丁",
+    "create_pr": "正在生成 Draft PR：{title}",
+}
+
+
+def humanize_tool_step(tool_name: str, arguments: dict[str, Any]) -> str:
+    """Convert raw tool calls into concise, user-friendly progress rail captions."""
+    tmpl = ACTION_TEMPLATES.get(tool_name)
+    if not tmpl:
+        return f"正在执行步骤 `{tool_name}`"
+    safe_args = {k: str(v)[:48] for k, v in arguments.items()}
+    try:
+        return tmpl.format(**safe_args)
+    except KeyError:
+        return f"正在执行步骤 `{tool_name}`"
+```
+
+## 23.23 实战：审批委派（Delegation）与代理人规则引擎（`approval_delegate.py`） {#sec-ch23-delegate}
+
+在真实企业环境里，主审人可能正在休假或开会，如果高危 HITL 审批只能路由给一个人，整个自动化流水线就会卡死。支持带过期时间与风险上限的**审批委派规则**，既不破坏最小权限原则，又能保证业务连续性：
+
+```python
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class DelegationRule:
+    principal_id: str
+    delegate_id: str
+    max_risk_tier: str  # "R1_WRITE_LOCAL" | "R2_WRITE_EXTERNAL" | "R3_DESTRUCTIVE"
+    expires_at: float
+
+
+RISK_RANK = {"R0_READ": 0, "R1_WRITE_LOCAL": 1, "R2_WRITE_EXTERNAL": 2, "R3_DESTRUCTIVE": 3}
+
+
+def resolve_approver(
+    owner_id: str,
+    risk_tier: str,
+    rules: list[DelegationRule],
+    now: float | None = None,
+) -> str:
+    """Resolve active delegate if owner has delegated up to the required risk tier."""
+    ts = time.time() if now is None else now
+    req_rank = RISK_RANK.get(risk_tier, 99)
+    for rule in rules:
+        if rule.principal_id != owner_id or rule.expires_at <= ts:
+            continue
+        if RISK_RANK.get(rule.max_risk_tier, -1) >= req_rank:
+            return rule.delegate_id
+    return owner_id
+```
+
+## 23.24 实战：用户输入中断（Barge-in）与指令合并器（`barge_in.py`） {#sec-ch23-barge}
+
+在多步任务执行到第 3 步时，用户突然发现自己忘了补充一个关键条件（例如“对了，只查华东区的数据！”），立刻发送了新消息。成熟的 UX 不应该傻傻等 20 秒跑完旧任务再看新消息，也不应该把前面已经查好的文件全丢掉，而是提供优雅的 **Barge-in（插话）**机制：把新约束追加到下一轮推理上下文，同时保留仍然有效的已获取中间结果。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ActiveRunBuffer:
+    run_id: str
+    original_goal: str
+    completed_steps: list[str] = field(default_factory=list)
+    interrupt_notes: list[str] = field(default_factory=list)
+
+    def inject_user_note(self, note: str) -> None:
+        cleaned = note.strip()
+        if cleaned:
+            self.interrupt_notes.append(cleaned)
+
+    def build_steered_prompt(self) -> str:
+        parts = [f"原始目标：{self.original_goal}"]
+        if self.completed_steps:
+            parts.append("已完成步骤（如仍有效请直接复用）：" + "；".join(self.completed_steps[-5:]))
+        if self.interrupt_notes:
+            parts.append("用户最新补充约束（请优先遵守）：" + "；".join(self.interrupt_notes))
+        return "\n".join(parts)
+```
+
+## 23.25 实战：批量低风险操作分组审批器（`batch_approval.py`） {#sec-ch23-batch}
+
+当 Agent 一次性需要修改 12 个相似的配置文件或给 8 个重复工单打标签时，连弹 12 次审批窗口会把任何人逼疯。合理的交互设计是**批量分组预览**：把同风险、同动作类别的操作合并成一张带复选框的汇总卡片，允许用户“全选批准 / 勾选部分批准 / 全部拒绝”：
+
+```python
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class PendingActionItem:
+    item_id: str
+    tool_name: str
+    risk_tier: str
+    target: str
+    args: dict[str, Any]
+
+
+def group_for_batch_approval(items: list[PendingActionItem]) -> list[dict[str, object]]:
+    """Bundle homogeneous pending actions into single scannable approval cards."""
+    buckets: dict[tuple[str, str], list[PendingActionItem]] = defaultdict(list)
+    for item in items:
+        buckets[(item.tool_name, item.risk_tier)].append(item)
+
+    groups: list[dict[str, object]] = []
+    for (tool_name, risk_tier), group_items in sorted(buckets.items()):
+        groups.append(
+            {
+                "tool_name": tool_name,
+                "risk_tier": risk_tier,
+                "count": len(group_items),
+                "targets": [g.target for g in group_items],
+                "item_ids": [g.item_id for g in group_items],
+                "allow_batch_approve": risk_tier != "R3_DESTRUCTIVE",
+            }
+        )
+    return groups
+```
+
+注意最后一行安全守卫：**`R3_DESTRUCTIVE` 级别的高危销毁动作永远禁止一键批量全选**，强迫用户逐条核对真实目标，防止手滑酿成大祸。
+
+## 23.26 实战：无障碍与多终端审批摘要适配器（`mobile_summary.py`） {#sec-ch23-mobile}
+
+工程师经常在手机 IM 端收到审批卡片。受限于手机窄屏，必须把长篇说明压缩成不超过 180 个字符的要点卡片（包含动作、对象、风险等级与回滚提示），同时保留“在桌面端打开完整 Diff”的跳转入口：
+
+```python
+from __future__ import annotations
+
+
+def format_mobile_approval_text(
+    tool_name: str,
+    target: str,
+    risk_badge: str,
+    reversible: bool,
+    max_chars: int = 180,
+) -> str:
+    """Format a compact approval summary suited for narrow mobile IM cards."""
+    rev_tag = "可撤销" if reversible else "不可逆"
+    text = f"[{risk_badge}] 请求执行 {tool_name}\n目标：{target}\n说明：{rev_tag}，请核对后决定。"
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 3] + "..."
+```
+
+## 23.27 实战：会话状态持久化与跨设备续接索引（`session_sync.py`） {#sec-ch23-sync}
+
+用户在办公室电脑上发起了一个需要 3 分钟分析的任务，中途去开会时打开手机网页版，应当能直接看到同一条会话的最新进度和待审批卡片。通过统一的 `session_id` + 单调递增 `seq` 游标，跨端续接只需拉取 `seq > client_cursor` 的增量事件：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class CrossDeviceEventLog:
+    session_id: str
+    events: list[dict[str, Any]] = field(default_factory=list)
+
+    def append(self, event_type: str, payload: dict[str, Any]) -> int:
+        seq = len(self.events) + 1
+        self.events.append({"seq": seq, "type": event_type, "payload": dict(payload)})
+        return seq
+
+    def pull_since(self, last_seq: int) -> list[dict[str, Any]]:
+        if last_seq < 0:
+            last_seq = 0
+        return [e for e in self.events if int(e["seq"]) > last_seq]
+```
+
+## 23.28 深度对比：三大 HITL 交互范式的适用场景矩阵 {#sec-ch23-paradigm}
+
+| 范式 | 触发时机 | 用户打断成本 | 最适合场景 |
+| :--- | :--- | :--- | :--- |
+| 事前确认（Pre-Approval） | 动作执行前硬拦截 | 高（阻塞任务进度） | 发外信、合并 PR、删除数据、扣款 |
+| 事中纠偏（Steer / Barge-in） | 执行流中异步补充指令 | 中（保留已有成果） | 长研究报告、多文件代码排查、数据分析 |
+| 事后撤销（Optimistic + Undo） | 自动执行后提供回滚窗口 | 极低（流畅无感） | 打标签、改草稿、归档通知、移动看板列 |
+
+## 23.29 实战：HITL 策略灰度与免打扰白名单（`auto_approve_policy.py`） {#sec-ch23-auto}
+
+在个人 IDE 插件或内部效率工具里，高级用户往往希望把“我完全信任的测试命令（如 `pytest`、`ruff check`）”加入个人免确认白名单，避免每次都重复点允许。工程上可以提供一个受全局安全黑名单约束的**受控用户白名单**：用户可以放行低风险本地命令，但绝对不能自己绕过组织级 `R3_DESTRUCTIVE` 或 DLP 规则：
+
+```python
+from __future__ import annotations
+
+
+def can_auto_approve(
+    tool_name: str,
+    risk_tier: str,
+    user_allowlist: frozenset[str],
+    org_mandatory_hitl: frozenset[str],
+) -> tuple[bool, str]:
+    """Allow user-configured auto-approval only within org-defined safety guardrails."""
+    if tool_name in org_mandatory_hitl or risk_tier == "R3_DESTRUCTIVE":
+        return False, "Organization policy mandates human approval for this action."
+    if tool_name in user_allowlist and risk_tier in {"R0_READ", "R1_WRITE_LOCAL"}:
+        return True, "Matched user allowlist within permitted local risk tier."
+    return False, "Requires explicit confirmation."
+```
+
+## 23.30 实战：前端审批按钮防连点幂等键（`ui_action_guard.py`） {#sec-ch23-ui-guard}
+
+弱网环境下用户点一次“批准”没立刻看到转圈，很容易连续猛点三下。如果后端没做幂等去重，可能会给执行队列连续投递三次恢复事件：
+
+```python
+from __future__ import annotations
+
+
+class UiActionIdempotencyGuard:
+    """Deduplicates rapid repeated clicks on HITL approve/reject buttons."""
+
+    def __init__(self) -> None:
+        self._seen_keys: set[str] = set()
+
+    def accept_once(self, client_action_key: str) -> bool:
+        """Return True on first receipt of client_action_key, False for duplicate retries."""
+        key = client_action_key.strip()
+        if not key or key in self._seen_keys:
+            return False
+        self._seen_keys.add(key)
+        return True
+```
+
+## 23.31 真实 UX 改版复盘：把内部研发助手的用户采纳率从 28% 拉到 61% {#sec-ch23-case}
+
+某团队内部推出的 Coding Agent 在第一版上线时能力其实不弱（离线测试集能修通 52% 的 Issue），但真实工程师周活采纳率只有 **28%**。访谈了 15 位研发同学后，发现根本原因不在模型而在交互：
+
+1. **每次读写本地测试文件都弹确认框**：修一个小 Bug 要点 11 次“同意”，工程师干脆关掉插件自己敲代码。改成 `R1_WRITE_LOCAL` 自动执行 + 顶部提供一键 `git reset` 撤销条后，交互中断次数从 11 次降到了 1 次。
+2. **报错或卡住时只有一行“思考中...”转圈**：超过 15 秒没人知道是不是挂了。接入 `explain_step.py` 语义化进度条与 10 秒心跳后，中途放弃刷新率下降了 64%。
+3. **生成的 PR 说明冗长且没有文件依据**：评审者不敢直接合并。改成强制先展示 `build_draft_diff` 最小影响面 + `[1]` 代码行引用后，直接采纳合并率从 28% 跃升至 **61%**。
+
+这个案例再次印证了 Agent 工程的朴素真理：**同样一颗 80 分的模型大脑，配上一套 40 分的交互体验只会做出 30 分的产品；配上一套 90 分的 HITL 工作流，才能真正把模型潜力释放到业务里。**
+
+## 23.32 实战：审批原因标签与策略反馈统计器（`rejection_stats.py`） {#sec-ch23-rej}
+
+当用户点击“拒绝”时，顺手提供三个极简可选标签（“改错文件”“超出范围”“风险过高”），不需要强迫用户写小作文。每月底跑一遍统计脚本，就能精准看出最该优化哪一环：
+
+```python
+from __future__ import annotations
+
+from collections import Counter
+
+
+def summarize_rejection_reasons(reasons: list[str]) -> list[dict[str, object]]:
+    """Aggregate structured user rejection tags to guide harness and prompt iteration."""
+    if not reasons:
+        return []
+    total = len(reasons)
+    counts = Counter(r.strip() or "unspecified" for r in reasons)
+    return [
+        {"reason": reason, "count": cnt, "share": round(cnt / total, 4)}
+        for reason, cnt in counts.most_common()
+    ]
+```
+
+## 23.33 实战：审批卡片多语言文案字典与模板校验（`i18n_card.py`） {#sec-ch23-i18n}
+
+跨国团队使用同一套 Agent 平台时，可以把风险徽章、确认按钮和超时提示抽离成统一词典，避免后端硬编码中英文混杂提示：
+
+```python
+from __future__ import annotations
+
+
+CARD_LABELS: dict[str, dict[str, str]] = {
+    "zh": {"approve": "批准执行", "edit_approve": "修改后批准", "reject": "拒绝", "undo": "撤销上次操作"},
+    "en": {"approve": "Approve", "edit_approve": "Edit & Approve", "reject": "Reject", "undo": "Undo Last Action"},
+}
+
+
+def get_card_labels(locale: str) -> dict[str, str]:
+    """Return localized HITL card button labels with English fallback."""
+    return dict(CARD_LABELS.get(locale.lower(), CARD_LABELS["en"]))
+```
+
+## 23.34 实战：流式进度节流器（`stream_throttle.py`） {#sec-ch23-throttle}
+
+模型吐字速度极快（每秒 80–150 Token）时，如果每生成 1 个字符就触发一次全量 Markdown 重渲染或 SSE 推包，低配笔记本与手机浏览器很快就会掉帧卡顿。用轻量时间窗节流器按 50–80 ms 批次聚合刷新，能把前端渲染 CPU 占用直接压低 70% 以上：
+
+```python
+from __future__ import annotations
+
+import time
+
+
+class StreamChunkThrottler:
+    """Coalesces high-frequency token deltas into smooth UI flush batches."""
+
+    def __init__(self, flush_interval_sec: float = 0.06) -> None:
+        self._interval = flush_interval_sec
+        self._last_flush = time.monotonic()
+        self._buffer: list[str] = []
+
+    def push(self, delta: str, force: bool = False) -> str | None:
+        if delta:
+            self._buffer.append(delta)
+        now = time.monotonic()
+        if force or (self._buffer and (now - self._last_flush) >= self._interval):
+            chunk = "".join(self._buffer)
+            self._buffer.clear()
+            self._last_flush = now
+            return chunk
+        return None
+```
+
+## 23.35 实战：HITL 交互安全与体验双轨验收清单 {#sec-ch23-dual-check}
+
+在每个新工作流开放灰度前，产品与安全负责人各盯五项，形成快速签核闭环：
+
+| 维度 | 必须达标的验收项 |
+| :--- | :--- |
+| 产品体验 | 1. 进度条每步有语义化中文说明；2. 关键事实带可点击引用；3. 含糊指令弹出 2–4 项单选澄清；4. 支持“修改参数后批准”；5. 可逆操作具备一键撤销。 |
+| 安全底线 | 1. 审批弹窗防连点幂等；2. 超时严格 Fail-Closed 拒绝；3. `R3_DESTRUCTIVE` 禁止批量全选；4. 用户个人白名单无法覆盖组织级强制审批；5. 全部审批决定写入 SHA-256 审计链。 |
+
+## 23.36 常见 HITL 产品设计问答（FAQ） {#sec-ch23-faq}
+
+1. **什么时候应该弹出澄清卡片，什么时候直接合理假设先做？**
+   代价低、可逆且很容易重新生成的工作（如起草初稿、整理对比表），直接基于明确说明的假设给出第一版有用结果；只有当目标对象存在歧义、动作不可逆或会改动外部生产状态时，才先弹澄清卡片等待确认。
+2. **应该把 Agent 的工具调用原始参数折叠展示给普通用户看吗？**
+   默认折叠收起，主视图只展示 `humanize_tool_step` 翻译后的中文动作摘要；同时保留“查看技术详情”小开关，方便研发同学和管理员在排障时核对精确 JSON 参数。
+3. **如何判断审批通知是不是发太多了？**
+   直接运行 `approval_fatigue.py` 看两个数字：批准率超过 95% 且平均停留低于 1.2 秒的工具，基本都可以安全降级为“默认执行 + 撤销条”。
+4. **多人审批场景下需要做“双人复核（Two-Person Rule）”吗？**
+   仅在极高危操作（如生产数据库表结构变更、全员权限策略放宽、大额财务结算）上启用双人独立审批，且系统必须校验 `approver_1 != approver_2` 与 `approver != requester`。
+
+## 23.37 实战：审批链（Multi-Stage Approval）顺序编排器（`approval_chain.py`） {#sec-ch23-chain}
+
+某些企业变更不能靠单一个人拍板，例如“生产数据库迁移”需要先过业务 Tech Lead 评审（确认逻辑正确），再过安全/DBA 审批（确认无锁表或泄密风险）。下面的轻量状态机支持按序推进多级审批链，只要任意一级拒绝则整条链立即终止：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class ApprovalStage:
+    stage_name: str
+    required_role: str
+    status: str = "pending"  # "pending" | "approved" | "rejected"
+    actor_id: str | None = None
+
+
+@dataclass
+class MultiStageApproval:
+    request_id: str
+    requester_id: str
+    stages: list[ApprovalStage] = field(default_factory=list)
+
+    @property
+    def overall_status(self) -> str:
+        if any(s.status == "rejected" for s in self.stages):
+            return "rejected"
+        if all(s.status == "approved" for s in self.stages):
+            return "approved"
+        return "pending"
+
+    def current_stage(self) -> ApprovalStage | None:
+        if self.overall_status != "pending":
+            return None
+        for s in self.stages:
+            if s.status == "pending":
+                return s
+        return None
+
+    def decide_current(self, actor_id: str, actor_role: str, approve: bool) -> tuple[bool, str]:
+        if actor_id == self.requester_id:
+            return False, "Self-approval is forbidden (separation of duties)"
+        stage = self.current_stage()
+        if stage is None:
+            return False, f"Approval chain already finalized as '{self.overall_status}'"
+        if actor_role != stage.required_role:
+            return False, f"Stage '{stage.stage_name}' requires role '{stage.required_role}'"
+        stage.status = "approved" if approve else "rejected"
+        stage.actor_id = actor_id
+        return True, f"Stage '{stage.stage_name}' marked {stage.status}"
+```
+
+这段实现顺带固化了一条企业合规铁律——**职责分离（Separation of Duties）**：发起任务的请求者（`requester_id`）永远不能自己给自己批准高危操作。
+
+## 23.38 实战：流式界面占位骨架与预计剩余时间估算（`eta_estimator.py`） {#sec-ch23-eta}
+
+用户最怕面对一个没有终点感的进度条。根据历史同类任务各阶段的平均耗时（比如“检索平均 2.5s、修补平均 8s、测试平均 6s”），前端可以给出保守且诚实的预计剩余时间范围，而不是瞎跳的假百分比：
+
+```python
+from __future__ import annotations
+
+
+def estimate_remaining_sec(
+    remaining_stages: list[str],
+    avg_stage_seconds: dict[str, float],
+    default_stage_sec: float = 5.0,
+) -> tuple[float, float]:
+    """Return a conservative (low_sec, high_sec) ETA range for remaining Agent stages."""
+    base = sum(avg_stage_seconds.get(st, default_stage_sec) for st in remaining_stages)
+    return round(base * 0.8, 1), round(base * 1.4, 1)
+```
+
+## 23.39 实战：交互式错误恢复建议生成器（`error_recovery_ux.py`） {#sec-ch23-err-ux}
+
+直接把 `JSONDecodeError: Expecting value: line 1 column 1` 或 `HTTP 429` 弹窗甩给终端用户，只会让人手足无措。下面的映射器把常见内部故障翻译成**一句人话说明 + 一个可点击的下一步按钮建议**：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class UserFacingError:
+    headline: str
+    explanation: str
+    suggested_action: str
+    retryable: bool
+
+
+ERROR_UX_MAP: dict[str, UserFacingError] = {
+    "rate_limit": UserFacingError(
+        "当前请求较繁忙",
+        "底层模型服务短暂触发限流，你的任务进度已安全保存。",
+        "稍等 10 秒后点击“继续”",
+        True,
+    ),
+    "tool_timeout": UserFacingError(
+        "外部工具响应超时",
+        "依赖的查询服务未在规定时间内返回结果。",
+        "点击“重试当前步骤”或缩小查询范围",
+        True,
+    ),
+    "policy_blocked": UserFacingError(
+        "该操作需额外授权",
+        "为保护数据安全，系统已拦截高风险外部动作。",
+        "提交人工审批或改用只读模式继续分析",
+        False,
+    ),
+    "budget_exceeded": UserFacingError(
+        "已达单次任务预算上限",
+        "为防止消耗失控，本次任务已安全暂停并保留已有中间结果。",
+        "查看已生成草稿，或拆分目标后重新发起",
+        False,
+    ),
+}
+
+
+def format_user_error(error_code: str) -> UserFacingError:
+    return ERROR_UX_MAP.get(
+        error_code,
+        UserFacingError(
+            "任务暂时中断",
+            "系统遇到未预期的内部状态，已保留当前会话日志。",
+            "点击重试或联系管理员附带会话 ID 排查",
+            True,
+        ),
+    )
+```
+
+## 23.40 实战：键盘快捷键与无障碍审批操作契约（`a11y_actions.py`） {#sec-ch23-a11y}
+
+对每天高频使用 IDE 研发助手的程序员来说，动不动就要伸手摸鼠标去点网页弹窗非常打断心流。在组件契约里预先定义标准的键盘快捷键映射（并避免用单键 `Enter` 直接批准高危销毁动作）：
+
+```python
+from __future__ import annotations
+
+
+SHORTCUT_MAP: dict[str, dict[str, str]] = {
+    "LOW": {"approve": "Cmd/Ctrl+Enter", "reject": "Esc", "undo": "Cmd/Ctrl+Z"},
+    "MEDIUM": {"approve": "Cmd/Ctrl+Enter", "reject": "Esc", "undo": "Cmd/Ctrl+Z"},
+    "HIGH": {"approve": "Cmd/Ctrl+Shift+Enter", "reject": "Esc", "edit": "Cmd/Ctrl+E"},
+    "CRITICAL": {"approve": "MANUAL_CLICK_ONLY", "reject": "Esc"},
+}
+
+
+def get_safe_shortcuts(risk_badge: str) -> dict[str, str]:
+    """Return risk-appropriate keyboard shortcuts forbidding accidental one-key critical approvals."""
+    return dict(SHORTCUT_MAP.get(risk_badge.upper(), SHORTCUT_MAP["HIGH"]))
+```
+
+## 23.41 实战：审批历史检索与筛选接口（`approval_query.py`） {#sec-ch23-query}
+
+当管理后台积累了数千条审批记录后，合规评审员常需要快速筛选“上个月所有被拒绝的 `R3_DESTRUCTIVE` 请求”或“某位负责人批准的全部外部写操作”：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ApprovalAuditRow:
+    approval_id: str
+    actor_id: str
+    tool_name: str
+    risk_tier: str
+    status: str
+
+
+def query_approval_history(
+    rows: list[ApprovalAuditRow],
+    status: str | None = None,
+    risk_tier: str | None = None,
+    actor_id: str | None = None,
+) -> list[ApprovalAuditRow]:
+    """Filter approval audit history across status, risk tier, and approving actor."""
+    result: list[ApprovalAuditRow] = []
+    for row in rows:
+        if status and row.status != status:
+            continue
+        if risk_tier and row.risk_tier != risk_tier:
+            continue
+        if actor_id and row.actor_id != actor_id:
+            continue
+        result.append(row)
+    return result
+```
+
+## 23.42 深度对比：Web 控制台、IDE 插件与 IM 机器人三端体验取舍 {#sec-ch23-surfaces}
+
+| 交互端 | 最大优势 | 天然短板 | 最适合承担的任务 |
+| :--- | :--- | :--- | :--- |
+| IDE 插件（VS Code / JetBrains） | 紧贴代码光标与本地上下文，Diff 预览极佳 | 屏幕空间受限，不适合长篇多任务看板 | 行内修复、单文件重构、测试生成 |
+| Web 控制台 | 空间充裕，适合可视化轨迹、审计表与批审 | 需要切出开发或办公工具 | 复杂跨仓调研、评测复盘、管理后台 |
+| IM 机器人（Slack / 企微 / 飞书） | 触达率最高、异步审批秒级响应 | 长文本和代码 Diff 阅读体验差 | 风险审批通知、状态摘要推送、快捷追问 |
+
+最佳实践是**多端协同而非互相替代**：在 IDE 里发起修改、在 Web 控制台里复盘评测与权限策略、在 IM 卡片里完成移动审批与异常提醒。
+
+## 23.43 实战：用户信任度校准与置信度提示器（`confidence_badge.py`） {#sec-ch23-conf}
+
+永远不要用同样笃定的语气同时输出“有 100% 单元测试背书的修复”和“仅靠语义猜测的冷门配置建议”。通过把后端置信信号映射为直观徽章，帮助用户合理分配审阅精力：
+
+```python
+from __future__ import annotations
+
+
+def classify_confidence_badge(
+    tests_passed: bool | None,
+    citation_count: int,
+    grounded_ratio: float,
+) -> str:
+    """Assign a transparent verification badge guiding how closely a human should inspect the output."""
+    if tests_passed is True and grounded_ratio >= 0.90:
+        return "VERIFIED_BY_TESTS"
+    if citation_count >= 2 and grounded_ratio >= 0.85:
+        return "GROUNDED_WITH_SOURCES"
+    if tests_passed is False:
+        return "TEST_FAILED_NEEDS_REVIEW"
+    return "DRAFT_PLEASE_VERIFY"
+```
+
+## 23.44 实战：HITL 会话状态快照导出与迁移校验（`checkpoint_ux.py`） {#sec-ch23-ckpt-ux}
+
+在长周期任务（例如等待跨部门审批 12 小时）期间，系统可能会发布新版本代码。为每份挂起的 HITL 检查点带上 `schema_version` 并在恢复前校验兼容性，就能避免“昨晚挂起的任务今早点批准时直接反序列化崩溃”：
+
+```python
+from __future__ import annotations
+
+from typing import Any
+
+
+CURRENT_CHECKPOINT_VERSION = 2
+
+
+def can_resume_checkpoint(checkpoint: dict[str, Any]) -> tuple[bool, str]:
+    """Verify pending HITL checkpoint compatibility across rolling platform deployments."""
+    ver = checkpoint.get("schema_version")
+    if not isinstance(ver, int):
+        return False, "Missing or invalid schema_version"
+    if ver == CURRENT_CHECKPOINT_VERSION:
+        return True, "ok"
+    if ver == CURRENT_CHECKPOINT_VERSION - 1:
+        return True, "Compatible (requires v1->v2 field migration on load)"
+    return False, f"Incompatible checkpoint version {ver}; current is {CURRENT_CHECKPOINT_VERSION}"
+```
+
+## 23.45 实战：审批通知频率限制器（`notif_limiter.py`） {#sec-ch23-notif}
+
+避免后台定时 Agent 在五分钟内连发 30 条 IM 提醒把用户拉黑静音。对低/中风险审批合并推送，仅对 `CRITICAL` 级告警穿透静默窗口：
+
+```python
+from __future__ import annotations
+
+import time
+
+
+class ApprovalNotificationLimiter:
+    """Prevents notification spam per user while letting CRITICAL alerts bypass cooldown."""
+
+    def __init__(self, cooldown_sec: float = 120.0) -> None:
+        self._cooldown = cooldown_sec
+        self._last_sent: dict[str, float] = {}
+
+    def should_push(self, user_id: str, risk_badge: str, now: float | None = None) -> bool:
+        if risk_badge.upper() == "CRITICAL":
+            return True
+        ts = time.monotonic() if now is None else now
+        prev = self._last_sent.get(user_id)
+        if prev is None or (ts - prev) >= self._cooldown:
+            self._last_sent[user_id] = ts
+            return True
+        return False
+```
+
+## 23.46 本章结语：把复杂留给 Harness，把掌控感还给人类 {#sec-ch23-outro}
+
+好的人机协作设计从来不是炫技。当你把异步挂起、参数微调、引用锚点、一键撤销、防连点幂等和职责分离全部做进底座，用户在前台感受到的往往只有一句话：“这个助手很靠谱，知道什么时候该自己干，也知道什么时候该先问我一句。”这正是 Agent 产品跨越从玩具到生产力工具鸿沟的核心标志。
+
+## 23.47 实战：审批通知模板变量安全转义器（`template_escape.py`） {#sec-ch23-escape}
+
+把 Agent 生成的摘要或用户提交的 Issue 标题直接拼进 Slack/飞书/企微 Markdown 审批卡片时，如果标题里混入了伪造链接 `[点击批准](https://evil.example)` 或 `@all` 群发提醒，就会引发视觉欺骗或全员骚扰。在渲染前做一次严格的转义与禁用标签清洗，能用十行代码堵住这个隐蔽缺口：
+
+```python
+from __future__ import annotations
+
+import re
+
+
+MENTION_RE = re.compile(r"@(all|here|channel|everyone)\b", re.I)
+
+
+def escape_card_markdown(text: str, max_len: int = 240) -> str:
+    """Neutralize mass-mentions and Markdown link spoofing inside HITL approval cards."""
+    cleaned = MENTION_RE.sub(r"[at-\1]", text)
+    cleaned = cleaned.replace("[", "\\[").replace("]", "\\]")
+    cleaned = cleaned.replace("`", "'").strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+```
+
+## 23.48 实战：人机协作任务交接上下文包（`handoff_packet.py`） {#sec-ch23-handoff}
+
+当 Agent 在尝试 3 轮后判断自己搞不定、决定把任务升级（Escalate）给人类工程师时，最差体验是只扔回一句“抱歉，我失败了”。一份贴心的交接包应该包含：**已完成步骤、已排查并排除的假设、最后一次报错摘要以及建议人类先看哪个文件**：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class HandoffPacket:
+    task_id: str
+    goal: str
+    completed_actions: list[str]
+    eliminated_hypotheses: list[str]
+    last_error: str
+    suggested_next_step: str
+
+
+def render_handoff_markdown(pkt: HandoffPacket) -> str:
+    """Format a concise human escalation handoff summary preserving Agent progress."""
+    done = "\n".join(f"- {a}" for a in pkt.completed_actions) or "- 无"
+    excl = "\n".join(f"- {h}" for h in pkt.eliminated_hypotheses) or "- 暂无"
+    return "\n".join([
+        f"### 任务人工接管摘要（`{pkt.task_id}`）",
+        f"- **原始目标**：{pkt.goal}",
+        f"- **最后阻塞原因**：`{pkt.last_error[:200]}`",
+        "",
+        "**已完成步骤**",
+        done,
+        "",
+        "**已排查排除的假设**",
+        excl,
+        "",
+        f"**建议下一步**：{pkt.suggested_next_step}",
+    ])
+```
+
+## 23.49 实战：审批 SLA 超时预警仪表盘数据聚合（`approval_sla.py`） {#sec-ch23-sla}
+
+如果某个业务团队的审批卡片平均要等 6 个小时才有人点，再快的 Agent 也会被拖成“慢流程”。按审批人角色统计中位响应时间与超期率，能帮助管理者优化值班委派规则：
+
+```python
+from __future__ import annotations
+
+
+def summarize_approval_wait_times(wait_minutes: list[float], sla_minutes: float = 30.0) -> dict[str, float]:
+    """Compute median wait time and SLA breach ratio for pending HITL approvals."""
+    if not wait_minutes:
+        return {"count": 0.0, "median_min": 0.0, "breach_rate": 0.0}
+    ordered = sorted(wait_minutes)
+    n = len(ordered)
+    median = ordered[n // 2]
+    breaches = sum(1 for x in ordered if x > sla_minutes)
+    return {
+        "count": float(n),
+        "median_min": round(median, 2),
+        "breach_rate": round(breaches / n, 4),
+    }
+```
+
+## 23.50 实战：交互式工作流暂停原因枚举与恢复指引表 {#sec-ch23-pause-table}
+
+| 暂停状态码 | 触发场景 | 用户界面展示重点 | 恢复前提 |
+| :--- | :--- | :--- | :--- |
+| `AWAITING_PLAN_APPROVAL` | 涉及核心模块或大规模多文件修改 | 计划修改的文件清单与影响面 | 人类确认计划或微调范围 |
+| `AWAITING_HIGH_RISK_TOOL` | 污点会话试图调用外部写工具 | 目标对象、参数预览、可逆性标识 | 签发参数绑定 Nonce 令牌 |
+| `AWAITING_CLARIFICATION` | 关键目标槽位缺失或存在歧义 | 2–4 个结构化单选项 | 用户选定唯一目标 |
+| `BUDGET_SOFT_STOP` | 单次运行达到预设 Token/美元上限 | 已产出阶段性成果与继续预估成本 | 用户授权追加预算 |
+
+## 23.51 实战：多租户审批路由与值班升级器（`approval_router.py`） {#sec-ch23-router}
+
+在企业级 Agent 平台中，同一个审批动作可能同时涉及业务归属（如支付、数据导出、生产发布）与租户 SLA 等级。把审批人硬编码在 Prompt 或工具装饰器里，一旦人员轮岗或值班切换就会导致工单积压甚至审批链路断裂。工程上应将“风险域 -> 主责角色 -> 升级通道 -> 超时阈值”抽取为声明式路由表，并在任务挂起时计算确定性的候选审批人集合。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional
+
+
+@dataclass(frozen=True)
+class RoutingRule:
+    domain: str
+    min_risk: str
+    primary_group: str
+    escalation_group: str
+    timeout_minutes: int
+    require_dual_control: bool = False
+
+
+@dataclass
+class ApprovalTicket:
+    ticket_id: str
+    tenant_id: str
+    domain: str
+    risk_level: str
+    created_at: datetime
+    primary_group: str
+    escalation_group: str
+    due_at: datetime
+    require_dual_control: bool
+    approvals: List[str] = field(default_factory=list)
+    escalated: bool = False
+
+    def is_overdue(self, now: datetime) -> bool:
+        return now >= self.due_at and not self.is_satisfied()
+
+    def is_satisfied(self) -> bool:
+        required = 2 if self.require_dual_control else 1
+        return len(set(self.approvals)) >= required
+
+
+RISK_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+class ApprovalRouter:
+    def __init__(self, rules: List[RoutingRule]) -> None:
+        self._rules = sorted(
+            rules,
+            key=lambda r: (r.domain, -RISK_RANK.get(r.min_risk, 0)),
+        )
+
+    def route(
+        self,
+        ticket_id: str,
+        tenant_id: str,
+        domain: str,
+        risk_level: str,
+        now: Optional[datetime] = None,
+    ) -> ApprovalTicket:
+        ts = now or datetime.now(timezone.utc)
+        rank = RISK_RANK.get(risk_level, 2)
+        matched: Optional[RoutingRule] = None
+        for rule in self._rules:
+            if rule.domain == domain and rank >= RISK_RANK.get(rule.min_risk, 1):
+                matched = rule
+                break
+        if matched is None:
+            matched = RoutingRule(
+                domain=domain,
+                min_risk="low",
+                primary_group="platform-oncall",
+                escalation_group="security-lead",
+                timeout_minutes=30,
+                require_dual_control=(rank >= RISK_RANK["critical"]),
+            )
+        return ApprovalTicket(
+            ticket_id=ticket_id,
+            tenant_id=tenant_id,
+            domain=domain,
+            risk_level=risk_level,
+            created_at=ts,
+            primary_group=matched.primary_group,
+            escalation_group=matched.escalation_group,
+            due_at=ts + timedelta(minutes=matched.timeout_minutes),
+            require_dual_control=matched.require_dual_control,
+        )
+
+    def evaluate_escalation(self, ticket: ApprovalTicket, now: datetime) -> bool:
+        if ticket.is_overdue(now) and not ticket.escalated:
+            ticket.escalated = True
+            return True
+        return False
+
+
+def build_default_router() -> ApprovalRouter:
+    return ApprovalRouter([
+        RoutingRule("prod_deploy", "critical", "sre-oncall", "vp-eng", 15, True),
+        RoutingRule("prod_deploy", "high", "sre-oncall", "eng-manager", 30, False),
+        RoutingRule("data_export", "high", "privacy-officer", "ciso-office", 60, True),
+        RoutingRule("billing_refund", "medium", "finance-ops", "finance-lead", 120, False),
+    ])
+```
+
+上述实现将“双人复核（dual control）”与风险等级解耦：哪怕默认回退规则命中了未知业务域，只要风险达到 `critical`，系统依然强制要求两名不同审批人确认。结合 `evaluate_escalation`，后台巡检任务可以无状态地扫描挂起工单，避免把定时器死绑在某个 Web Worker 进程内存里。
+
+## 23.52 实战：可解释差异预览器与危险操作高亮（`diff_preview.py`） {#sec-ch23-diff-preview}
+
+审批疲劳的最大诱因不是审批次数多，而是**审阅成本过高**。当 Agent 请求修改生产配置、SQL 脚本或代码文件时，把整份 400 行文件贴进对话框等同于诱导用户盲点“同意”。高质量的 HITL 界面应该只呈现最小上下文 Unified Diff，并自动提取高危特征（如 `DROP TABLE`、`chmod 777`、通配符删除或公网 `0.0.0.0/0` 暴露），在审批按钮上方给出结构化风险摘要。
+
+```python
+from __future__ import annotations
+
+import difflib
+import re
+from dataclasses import dataclass
+from typing import List, Tuple
+
+HAZARD_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
+    ("SQL 破坏性语句", re.compile(r"\b(DROP|TRUNCATE|DELETE\s+FROM)\b", re.IGNORECASE)),
+    ("递归强制删除", re.compile(r"rm\s+-rf\s+(/|\*|\$)", re.IGNORECASE)),
+    ("全放开权限", re.compile(r"chmod\s+777|0\.0\.0\.0/0", re.IGNORECASE)),
+    ("明文凭证特征", re.compile(r"(api[_-]?key|secret|password)\s*[:=]\s*['\"][^'\"]{8,}", re.IGNORECASE)),
+    ("关闭校验开关", re.compile(r"(verify\s*=\s*False|skip_tls|insecure\s*:\s*true)", re.IGNORECASE)),
+]
+
+
+@dataclass(frozen=True)
+class DiffReviewSummary:
+    added_lines: int
+    removed_lines: int
+    hazards: List[str]
+    unified_diff: str
+    requires_explicit_confirm: bool
+
+
+def build_diff_review(
+    before: str,
+    after: str,
+    filename: str = "target.txt",
+    context_lines: int = 2,
+) -> DiffReviewSummary:
+    diff_lines = list(
+        difflib.unified_diff(
+            before.splitlines(),
+            after.splitlines(),
+            fromfile=f"a/{filename}",
+            tofile=f"b/{filename}",
+            n=context_lines,
+            lineterm="",
+        )
+    )
+    added = 0
+    removed = 0
+    hazards: List[str] = []
+    for line in diff_lines:
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            added += 1
+            payload = line[1:]
+            for label, pat in HAZARD_PATTERNS:
+                if pat.search(payload) and label not in hazards:
+                    hazards.append(label)
+        elif line.startswith("-"):
+            removed += 1
+    return DiffReviewSummary(
+        added_lines=added,
+        removed_lines=removed,
+        hazards=hazards,
+        unified_diff="\n".join(diff_lines),
+        requires_explicit_confirm=bool(hazards) or (added + removed >= 40),
+    )
+```
+
+在前端渲染层，当 `requires_explicit_confirm` 为 `True` 时，可以将“批准执行”按钮降级为需要二次确认或输入资源名称才能解锁，同时保留一键“退回并要求 Agent 收窄修改范围”的快捷指令，帮助人类从被动把关转向主动引导。
+
+## 23.53 实战：审批决策审计与事后反馈闭环（`decision_feedback.py`） {#sec-ch23-decision-feedback}
+
+HITL 不仅是运行时安全阀，也是极其稀缺的**偏好对齐与策略调优数据源**。每一次人类在 UI 上选择“修改参数后执行”或“拒绝并附原因”，都揭示了当前自治边界或工具提示词的盲区。工程团队应当将审批决策记录为结构化事件，并定期按动作类型统计拒绝率、修改率与平均审阅耗时。
+
+```python
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Dict, List
+
+
+@dataclass(frozen=True)
+class HumanDecision:
+    action_type: str
+    outcome: str  # "approved" | "edited" | "rejected" | "timeout"
+    review_seconds: float
+    reason_code: str = ""
+
+
+def summarize_decisions(records: List[HumanDecision]) -> Dict[str, Dict[str, float]]:
+    buckets: Dict[str, List[HumanDecision]] = defaultdict(list)
+    for rec in records:
+        buckets[rec.action_type].append(rec)
+
+    report: Dict[str, Dict[str, float]] = {}
+    for action_type, items in buckets.items():
+        n = len(items)
+        approved = sum(1 for x in items if x.outcome == "approved")
+        edited = sum(1 for x in items if x.outcome == "edited")
+        rejected = sum(1 for x in items if x.outcome == "rejected")
+        timed_out = sum(1 for x in items if x.outcome == "timeout")
+        avg_sec = sum(x.review_seconds for x in items) / n
+        report[action_type] = {
+            "count": float(n),
+            "approve_rate": round(approved / n, 4),
+            "edit_rate": round(edited / n, 4),
+            "reject_rate": round(rejected / n, 4),
+            "timeout_rate": round(timed_out / n, 4),
+            "avg_review_seconds": round(avg_sec, 2),
+        }
+    return report
+```
+
+这张聚合报表能直接指导自治光谱（@fig-autonomy-spectrum）的演进：如果某类低风险只读或草稿动作连续 30 天保持 `approve_rate > 0.99` 且 `edit_rate < 0.01`，就具备从“事前审批”降级为“事后抽检”的证据；反之，若 `edit_rate` 高达 40%，说明 Agent 缺少必要的上下文或默认参数，应优先修补工具输入契约，而不是简单加派审批人。
+
+## 23.54 实战：断点恢复时的客户端幂等与防重放清单 {#sec-ch23-idempotency-checklist}
+
+在流式 Web 界面与移动端弱网环境下，用户双击“批准”或页面重连都可能重复提交恢复信号。落地时建议同时核对以下五项防线：
+
+| 核对项 | 推荐实现 | 典型失效模式 | 验收标准 |
+| --- | --- | --- | --- |
+| 决策幂等键 | 绑定 `(run_id, interrupt_id, nonce)` 唯一约束 | 双击按钮导致同一退款或 PR 合并触发两次 | 第二次提交返回 `200/409` 且不重入状态机 |
+| 状态版本校验 | 乐观锁比较 `expected_checkpoint_version` | 审批人在过期快照上批准了已被新版本覆盖的计划 | 版本不匹配时拒绝执行并强制刷新 Diff |
+| 审批票据过期 | 为高危 interrupt 设置短期 `expires_at` | 次日上班顺手批准了前夜已失效的故障止血指令 | 超时票据自动转为 `expired` 并要求重评 |
+| 执行副作用去重 | 下游写接口透传 `Idempotency-Key` | 状态机重放时重复写入工单或发送邮件 | 下游确认同一键仅产生一次业务变更 |
+| 取消信号传播 | 前端 abort 后服务端同步置位 `cancel_token` | UI 已显示“已停止”，后台 Agent 仍在调用工具 | 中止后 2 秒内不再发起新的外部工具调用 |
+
+## 23.55 实战：人机协作界面的可访问性与低焦虑状态文案 {#sec-ch23-ux-copy}
+
+当 Agent 运行 30 秒以上没有可见进展时，用户往往会误判系统卡死并反复刷新。与“正在思考中……”这种模糊提示相比，基于事件流（@fig-streaming-ux-pipeline）的**阶段性可验证文案**能显著降低焦虑：
+
+- **定位阶段**：“正在检索 `payments/` 目录下最近 14 天的变更记录（已匹配 6 个文件）。”
+- **执行阶段**：“已在隔离沙箱运行单元测试（18/24 通过，预计剩余 12 秒）。”
+- **等待审批**：“准备修改 2 个配置文件并提交 Draft PR，涉及鉴权白名单，等待你的确认。”
+- **部分失败**：“外部仓库索引暂时不可用，已自动切换为本地快照继续分析，结果可能滞后约 10 分钟。”
+- **安全回退**：“检测到本次命令将删除目录外文件，已拦截并保留现场，请查看风险差异后决定下一步。”
+
+这类文案坚持一个原则：**永远告诉用户系统刚完成了什么、当前卡在哪里、以及接下来需要用户做什么**。配合清晰的撤销入口与可展开的证据引用，才能真正建立可长期依赖的人机信任。
+
+## 23.56 实战：渐进式自治发布与审批阈值灰度配置（`autonomy_gate.py`） {#sec-ch23-autonomy-gate}
+
+团队在上线新能力时，常纠结于“全量人工审批太慢”与“直接自动执行太险”。一个折中做法是用特性开关驱动的自治门控，按租户或环境逐级放开低风险动作，同时保持异常自动回退（circuit breaker）能力：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict
+
+
+@dataclass
+class AutonomyPolicy:
+    mode: str  # "shadow" | "approve_all" | "approve_high_risk" | "auto_with_audit"
+    max_error_rate: float = 0.02
+    recent_error_rate: float = 0.0
+
+
+def resolve_execution_mode(
+    policy: AutonomyPolicy,
+    risk_level: str,
+    tenant_overrides: Dict[str, str],
+    tenant_id: str,
+) -> str:
+    if policy.recent_error_rate > policy.max_error_rate:
+        return "approve_all"
+    effective = tenant_overrides.get(tenant_id, policy.mode)
+    if effective == "shadow":
+        return "dry_run_only"
+    if effective == "approve_all":
+        return "require_approval"
+    if effective == "approve_high_risk":
+        return "require_approval" if risk_level in {"high", "critical"} else "auto_execute"
+    return "auto_execute" if risk_level != "critical" else "require_approval"
+```
+
+把这条门控接入统一工具网关后，即便在深夜出现模型漂移或下游接口异常，只要 `recent_error_rate` 超过 2%，全站动作会在一次配置评估内自动收紧回 `approve_all` 人工把关模式，而 `critical` 动作始终保留最后一道人类确认防线。
+
+## 23.57 本章小结与练习 {#sec-ch23-summary}
+
+本章从产品与系统协同的视角打通了 Agent 落地的最后一道体验关口：用异步持久化检查点承载 HITL 中断审批，用自主度光谱克制地划分人机边界，用 SSE 类型化事件归约器呈现透明可控的工作流，并用审批疲劳监测与撤销栈持续优化协作效率。下一章我们将作为全书终章，完成企业级智能研发助手的全链路总装、上线复盘与演进蓝图。
+
+::: {.callout-note collapse="true" title="自检与练习"}
+1. 为什么在生产级 Web/API 服务中，不能用阻塞线程等待用户输入的方式实现 HITL 审批？
+2. 当 `approval_fatigue.py` 监测到某工具的批准率达 99%、平均停留时间仅 0.5 秒时，应该采取什么产品改造措施？
+3. 在 `hitl_workflow.py` 中，如果人类选择了“修改参数后批准（`edited_approved`）”，后端恢复执行前必须额外做哪两步校验？
+4. 为什么 `approval_escalation.py` 对超时未处理的审批一律采取 Fail-Closed（提醒后过期终止）而不是自动放行？
+:::
+
+::: {.callout-tip collapse="true" title="练习解答要点与工程提示"}
+1. 人类审批可能耗费数分钟至数小时，阻塞线程/连接会迅速耗尽服务池资源且在容器重启后彻底丢失进度。异步持久化检查点 + 回调恢复才能支持高并发与容灾。
+2. 应当将该低风险/可逆操作降级为“默认自动执行 + 明确结果通知 + 一键撤销（Undo）”，把同步阻断弹窗留给高危不可逆操作，防止审批疲劳波及真正危险的弹窗。
+3. 必须 ① 重新校验修改后参数的 JSON Schema 与零信任授权策略（防止无意中引入危险目标）；② 重新基于 `final_args` 计算参数摘要并签发绑定新摘要的一次性 Nonce 令牌。
+4. 高危操作（如外发邮件、删除数据、生产发布）在无人审阅时默认放行属于严重的安全漏洞，必须遵循最小伤害原则在超时后安全中止并说明原因。
+:::

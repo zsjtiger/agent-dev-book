@@ -1,0 +1,809 @@
+# 第3章 动手：开发环境与第一个 Agent {#sec-first-agent}
+
+::: {.callout-tip title="本章学习目标"}
+学完本章后，你将能够：
+
+1. 使用 `uv` 与 `pyproject.toml` 搭建可复现、隔离良好的 Python 3.11+ Agent 工程环境；
+2. 遵循最小暴露原则管理 API 密钥、环境变量与多模型统一配置，避免密钥意外进入 Git 历史；
+3. 实现支持首字延迟（TTFT）计时与增量渲染的流式模型客户端（`stream_client.py`）；
+4. 从零写出本书的第一个最小可用 Agent（`agent_v0.py`）及其配套 JSONL 轨迹追踪器（`simple_tracer.py`），建立评估驱动开发（Eval-driven Development）的初始习惯。
+:::
+
+前两章建立了关于智能体的概念边界与三层架构认知。从本章开始，我们正式打开编辑器，搭建一套干净、可测试、可演进的工程底座，并写出全书主线演进的起点——`v0` 版最小可用 Agent。
+
+## 3.1 Python 环境与依赖管理 {#sec-python-env}
+
+Agent 开发涉及大量异步 HTTP 调用、结构化 Schema 校验、向量检索客户端与工具执行子进程，依赖冲突是初学者最容易踩的坑。本书统一采用 **Python 3.11+** 配合 **`uv`** 作为包与环境管理工具，原因有三点：安装解析速度比传统 `pip` 快一个数量级；天然支持 `pyproject.toml` 与锁文件 `uv.lock`，确保书中所有代码示例在不同机器上安装完全一致的依赖版本；无需在 `venv`、`conda`、`poetry` 之间来回切换。
+
+### 3.1.1 配套仓库目录与初始化
+
+在项目根目录下，我们将书稿与代码仓库解耦放置，配套代码统一位于 `code/` 子目录中：
+
+```text
+code/
+├── pyproject.toml           # 依赖声明、Python 版本与 ruff/pytest 配置
+├── uv.lock                  # 锁定精确依赖版本，保证可复现
+├── .env.example             # 环境变量模板（可安全提交 Git）
+├── .env                     # 本地真实密钥（严禁提交 Git）
+├── modules/
+│   └── ch03/
+│       ├── config.py        # 统一配置加载与校验
+│       ├── stream_client.py # 支持 TTFT 与增量渲染的流式客户端
+│       ├── simple_tracer.py # 最小化 JSONL 轨迹追踪器
+│       └── agent_v0.py      # 第一个最小可用 Agent（v0）
+├── harness/                 # 第三部分 v1–v6 演进目录
+└── tests/                   # 自动化单元测试与回归检查
+```
+
+执行以下命令即可完成本地环境初始化：
+
+```bash
+# 安装依赖并创建隔离虚拟环境
+cd code
+uv sync
+
+# 验证 Python 与核心库版本
+uv run python -c "import openai, pydantic, httpx; print('环境就绪')"
+```
+
+### 3.1.2 核心基础依赖选型
+
+为了保持学习曲线平滑且避免过早引入重型框架，第 3 章仅引入四个极简核心依赖：
+
+| 依赖包 | 最低版本 | 在本书中的职责 |
+| :--- | :--- | :--- |
+| **`openai`** | `>=1.60.0` | 调用兼容 OpenAI Chat Completions 协议的各类云端/本地模型 |
+| **`pydantic`** | `>=2.10.0` | 环境变量校验、工具参数 Schema 定义与结构化输出强校验 |
+| **`python-dotenv`** | `>=1.0.0` | 开发期安全加载本地 `.env` 文件 |
+| **`pytest`** | `>=8.3.0` | 单元验证、工具契约测试与后续评测断言 |
+
+::: {.callout-note title="为什么不用第三方重型框架开局？"}
+在第 3—15 章，我们刻意绕开 LangChain 等高级封装，直接基于标准 OpenAI 协议 SDK 编写核心循环。这样可以让你清楚看到每一条 `messages` 如何组装、`tool_call_id` 如何配对、流式分片如何拼接，不会被隐藏在三层抽象后面的“魔法行为”掩盖故障根因。等到第 18 章，我们再用 LangGraph 做对比重构。
+:::
+
+## 3.2 API 密钥与安全配置 {#sec-api-key-security}
+
+把 API 密钥硬编码在源码里（例如 `client = OpenAI(api_key="sk-...")`）是 Agent 开发中最常见也最危险的习惯。一旦代码误推到公开仓库或粘贴进调试日志，扫描机器人通常会在几分钟内盗刷额度。
+
+### 3.2.1 配置管理的四条铁律
+
+1. **模板与真实值分离**：仓库只提交 `.env.example`（仅包含键名和注释），真实密钥写在本地 `.env` 中，并在根目录 `.gitignore` 中明确加入 `.env`、`*.key` 与 `traces/*.jsonl`。
+2. **启动即校验（Fail Fast）**：程序启动时立即用 Pydantic 校验必需的环境变量是否存在且非空。宁可在启动第 10 毫秒抛出明确的配置错误，也不要等到跑了 8 步工具循环后才报 `401 Unauthorized`。
+3. **日志自动脱敏**：任何异常堆栈或 Trace 记录器在落盘前都必须过滤包含 `api_key`、`authorization`、`token` 或 `secret` 的字段。
+4. **最小权限与预算上限**：在模型供应商控制台为开发测试环境单独创建子密钥，并设置月度硬限额（Hard Limit），避免调试死循环造成意外账单。
+
+### 3.2.2 统一配置模块实现（`config.py`）
+
+下面的配置模块同时支持切换不同模型供应商（只要兼容 OpenAI 协议即可），并内置了密钥脱敏展示方法：
+
+```python
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+
+class AppConfig(BaseModel):
+    api_key: str = Field(..., min_length=8, description="模型服务 API 密钥")
+    base_url: str = Field(
+        default="https://api.openai.com/v1",
+        description="兼容 OpenAI 协议的接口地址",
+    )
+    model_name: str = Field(default="gpt-4o-mini", description="默认调用模型")
+    timeout_seconds: float = Field(default=60.0, gt=0)
+    max_retries: int = Field(default=2, ge=0, le=5)
+    trace_dir: Path = Field(default=Path("traces"))
+
+    def masked_key(self) -> str:
+        """返回脱敏后的密钥摘要，供启动日志安全打印。"""
+        if len(self.api_key) <= 8:
+            return "***"
+        return f"{self.api_key[:4]}...{self.api_key[-4:]}"
+
+
+def load_config() -> AppConfig:
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "缺少环境变量 LLM_API_KEY。请复制 .env.example 为 .env 并填入有效密钥。"
+        )
+    return AppConfig(
+        api_key=api_key,
+        base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip(),
+        model_name=os.getenv("LLM_MODEL_NAME", "gpt-4o-mini").strip(),
+        timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "60")),
+        max_retries=int(os.getenv("LLM_MAX_RETRIES", "2")),
+        trace_dir=Path(os.getenv("AGENT_TRACE_DIR", "traces")),
+    )
+```
+
+这段代码的工程价值在于，无论你使用官方 OpenAI、DeepSeek、Qwen 还是本地 `vLLM` / `Ollama` 服务，只需修改 `.env` 中的 `LLM_BASE_URL` 和 `LLM_MODEL_NAME`，全书后续所有章节代码无需改动一行。
+
+## 3.3 调用模型 API {#sec-calling-api}
+
+在正式编写循环前，有必要彻底理清一次同步 Chat Completions 调用的关键字段及其对 Agent 行为的影响。
+
+### 3.3.1 消息角色与关键参数
+
+一次标准请求包含一个 `messages` 数组，其中每条消息带有明确的 `role`：
+
+- **`system`**：全局指令与边界约束，通常位于数组最前方（利于命中服务端 Prefix Cache）。
+- **`user`**：人类输入的目标、问题或补充反馈。
+- **`assistant`**：模型此前生成的回复或发起的 `tool_calls` 意图列表。
+- **`tool`**：外部工具执行后的观察结果，**必须**通过 `tool_call_id` 与上一条 `assistant` 消息中的对应调用严格一一配对。
+
+在控制模型随机性与输出边界时，以下几个参数在 Agent 场景中最为关键：
+
+| 参数 | 推荐起点（Agent 任务） | 工程作用与注意事项 |
+| :--- | :--- | :--- |
+| **`temperature`** | `0.0 ~ 0.2` | 降低工具参数幻觉与路径漂移；创意写作场景才需调高 |
+| **`max_tokens`** | 显式设置上限（如 `2048`） | 防止模型退化重复输出占满窗口与预算 |
+| **`timeout`** | `30 ~ 60` 秒 | 避免单个挂起的 HTTP 连接拖死整个并发池 |
+| **`tool_choice`** | 默认 `"auto"` | 可在特定阶段强制 `"none"` 或指定必须调用的工具名 |
+
+### 3.3.2 同步调用与结构化响应解析
+
+虽然交互式产品偏好流式输出，但在编写后台评估脚本、单元测试或某些纯内部规划节点时，同步调用更易于断言和重试。调用返回对象中最核心的诊断信息有三处：
+
+1. **`choices[0].finish_reason`**：揭示模型为何停下。`"stop"` 表示正常结束，`"tool_calls"` 表示模型要求调用工具，`"length"` 则是一个危险信号——说明输出被 `max_tokens` 硬截断，JSON 参数很可能残缺，此时**绝不能**直接把残缺文本交给 `json.loads()`。
+2. **`choices[0].message`**：包含自然语言 `content` 与可能存在的 `tool_calls` 列表。注意，当模型决定调用工具时，`content` 常常为 `None` 或空字符串，代码必须做好空值保护。
+3. **`usage`**：记录 `prompt_tokens`、`completion_tokens` 以及支持缓存接口返回的 `prompt_tokens_details.cached_tokens`。这是第 23 章做成本剖析的原始数据源。
+
+## 3.4 流式输出与增量渲染 {#sec-streaming}
+
+在真实终端或网页界面中，如果让用户对着空白屏幕等待模型把 800 个 Token 全部生成完毕才一次性弹出（耗时长达 10–25 秒），产品会显得极为迟钝。启用 **`stream=True`** 后，模型服务端通过 SSE（Server-Sent Events）逐片推送增量 `delta` 事件，显著改善主观等待体验。
+
+![流式输出与增量渲染时序图](../../figures/ch03/fig-03-01-streaming-seq.jpg){#fig-streaming-seq width=94%}
+
+@fig-streaming-seq 描绘了从发起请求到写入 Trace 的完整时序。工程上必须盯紧两个核心延迟指标：
+
+- **TTFT（Time To First Token，首字延迟）**：从发出 HTTP 请求到收到第一个有效增量分片的耗时。它决定用户感觉“系统反应快不快”，通常由网络往返、服务端排队和输入 Prefill 计算共同决定。
+- **E2E Latency（端到端总耗时）**：从发出请求到收到终止信号 `[DONE]` 与最终 `usage` 的总时间。
+
+### 3.4.1 流式 `tool_calls` 拼接陷阱
+
+很多开发者写好了流式打印正文，一遇到模型在流式模式下调用工具就立刻崩溃。原因在于：SSE 推送工具调用时，**函数名和 JSON 参数也是按字符碎片分多包送达的**。例如第 1 包送出 `{"index": 0, "id": "call_abc", "function": {"name": "get_weather", "arguments": "{\"ci"}}`，第 2 包才送出 `{"index": 0, "function": {"arguments": "ty\": \"上海\"}"}}`。
+
+正确做法是在客户端维护一个按 `index` 索引的缓冲区字典，把同一调用的所有 `arguments` 片段依次拼接，直到流结束后再整体解析 JSON。
+
+### 3.4.2 实战：`stream_client.py`
+
+下面给出可直接复用的流式客户端实现，它同时完成正文增量回调、工具调用碎片重组、TTFT 计时与异常边界处理：
+
+```python
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Any
+from openai import OpenAI
+from config import AppConfig
+
+
+@dataclass
+class StreamResult:
+    content: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    finish_reason: str | None = None
+    ttft_ms: float | None = None
+    total_ms: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+
+class StreamingLLMClient:
+    def __init__(self, cfg: AppConfig) -> None:
+        self.cfg = cfg
+        self.client = OpenAI(
+            api_key=cfg.api_key,
+            base_url=cfg.base_url,
+            timeout=cfg.timeout_seconds,
+            max_retries=cfg.max_retries,
+        )
+
+    def chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.1,
+        on_text_delta: Callable[[str], None] | None = None,
+    ) -> StreamResult:
+        start = time.perf_counter()
+        result = StreamResult()
+        tc_buffers: dict[int, dict[str, Any]] = {}
+
+        kwargs: dict[str, Any] = {
+            "model": self.cfg.model_name,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if tools:
+            kwargs["tools"] = tools
+
+        stream = self.client.chat.completions.create(**kwargs)
+        for chunk in stream:
+            if chunk.usage is not None:
+                result.prompt_tokens = chunk.usage.prompt_tokens or 0
+                result.completion_tokens = chunk.usage.completion_tokens or 0
+
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            if choice.finish_reason:
+                result.finish_reason = choice.finish_reason
+
+            delta = choice.delta
+            if delta.content:
+                if result.ttft_ms is None:
+                    result.ttft_ms = (time.perf_counter() - start) * 1000
+                result.content += delta.content
+                if on_text_delta:
+                    on_text_delta(delta.content)
+
+            if delta.tool_calls:
+                if result.ttft_ms is None:
+                    result.ttft_ms = (time.perf_counter() - start) * 1000
+                for tc in delta.tool_calls:
+                    idx = tc.index
+                    buf = tc_buffers.setdefault(
+                        idx, {"id": "", "type": "function", "name": "", "arguments": ""}
+                    )
+                    if tc.id:
+                        buf["id"] = tc.id
+                    if tc.function and tc.function.name:
+                        buf["name"] += tc.function.name
+                    if tc.function and tc.function.arguments:
+                        buf["arguments"] += tc.function.arguments
+
+        result.total_ms = (time.perf_counter() - start) * 1000
+        result.tool_calls = [tc_buffers[i] for i in sorted(tc_buffers)]
+        return result
+```
+
+::: {.callout-warning title="流式兼容细节：stream_options 与空 choices"}
+部分兼容 OpenAI 协议的网关会在流的最后一个分片返回 `choices=[]` 但携带 `usage` 对象；如果不做 `if not chunk.choices: continue` 判断，程序会在读取 `chunk.choices[0]` 时抛出 `IndexError`。另外，某些早期本地服务暂不支持 `stream_options={"include_usage": True}`，上线多后端适配时需保留降级开关。
+:::
+
+## 3.5 实现一个最小可用 Agent（v0） {#sec-agent-v0}
+
+有了流式客户端后，我们就能在不到 100 行代码里组装出全书的第一个最小可用 Agent——`agent_v0.py`。如 @fig-agent-v0-trace 所示，`v0` 只保留最核心的闭环：维护 `messages` 列表 → 调用模型 → 判断是否存在 `tool_calls` → 若有则执行本地函数并回填 `tool` 消息继续循环，若无则结束并返回答复。
+
+![最小可用 Agent v0 与 Tracing 数据流图](../../figures/ch03/fig-03-02-agent-v0-trace.jpg){#fig-agent-v0-trace width=94%}
+
+### 3.5.1 最小工具与调度循环（`agent_v0.py`）
+
+为了零外部依赖即可跑通闭环，我们给 `v0` 注册两个安全只读工具：`list_dir`（查看当前目录文件）和 `read_text_file`（按行上限读取本地文本文件）：
+
+```python
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable
+from config import load_config
+from stream_client import StreamingLLMClient
+from simple_tracer import SimpleTracer
+
+ToolFunc = Callable[..., str]
+
+ALLOWED_ROOT = Path(".").resolve()
+
+
+def list_dir(path: str = ".") -> str:
+    target = (ALLOWED_ROOT / path).resolve()
+    if not str(target).startswith(str(ALLOWED_ROOT)):
+        return "ERROR: 禁止访问工作区之外的路径"
+    if not target.is_dir():
+        return f"ERROR: 目录不存在: {path}"
+    items = sorted(p.name + ("/" if p.is_dir() else "") for p in target.iterdir())
+    return "\n".join(items[:100]) or "(空目录)"
+
+
+def read_text_file(path: str, max_lines: int = 120) -> str:
+    target = (ALLOWED_ROOT / path).resolve()
+    if not str(target).startswith(str(ALLOWED_ROOT)):
+        return "ERROR: 禁止访问工作区之外的路径"
+    if not target.is_file():
+        return f"ERROR: 文件不存在: {path}"
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    clipped = lines[:max_lines]
+    suffix = f"\n...[已截断，共 {len(lines)} 行]" if len(lines) > max_lines else ""
+    return "\n".join(clipped) + suffix
+
+
+TOOL_REGISTRY: dict[str, ToolFunc] = {
+    "list_dir": list_dir,
+    "read_text_file": read_text_file,
+}
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_dir",
+            "description": "列出工作区内指定目录下的文件与子目录名称。",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "default": "."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_text_file",
+            "description": "读取工作区内指定文本文件的前 max_lines 行内容。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "max_lines": {"type": "integer", "default": 120},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+]
+
+
+def run_agent_v0(goal: str, max_turns: int = 8) -> str:
+    cfg = load_config()
+    llm = StreamingLLMClient(cfg)
+    tracer = SimpleTracer(cfg.trace_dir, run_name="agent_v0")
+
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": "你是一个严谨的本地代码探索助手。需要了解文件时请先调用工具确认，严禁猜测文件内容。",
+        },
+        {"role": "user", "content": goal},
+    ]
+
+    for turn in range(1, max_turns + 1):
+        res = llm.chat_stream(
+            messages=messages,
+            tools=TOOL_SCHEMAS,
+            on_text_delta=lambda ch: print(ch, end="", flush=True),
+        )
+        tracer.log_span(
+            span_type="llm_call",
+            turn=turn,
+            latency_ms=res.total_ms,
+            ttft_ms=res.ttft_ms,
+            prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens,
+            finish_reason=res.finish_reason,
+            tool_calls=res.tool_calls,
+        )
+
+        if not res.tool_calls:
+            print()
+            return res.content
+
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": res.content or None,
+            "tool_calls": [
+                {
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": {"name": tc["name"], "arguments": tc["arguments"]},
+                }
+                for tc in res.tool_calls
+            ],
+        }
+        messages.append(assistant_msg)
+
+        for tc in res.tool_calls:
+            name = tc["name"]
+            fn = TOOL_REGISTRY.get(name)
+            if fn is None:
+                output = f"ERROR: 未知工具 {name}"
+            else:
+                try:
+                    args = json.loads(tc["arguments"] or "{}")
+                    output = fn(**args)
+                except Exception as exc:
+                    output = f"ERROR: 工具执行失败 ({type(exc).__name__}): {exc}"
+
+            tracer.log_span(
+                span_type="tool_call",
+                turn=turn,
+                tool_name=name,
+                args=tc["arguments"],
+                result_preview=output[:300],
+            )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": output,
+                }
+            )
+
+    raise RuntimeError(f"超过最大回合上限 max_turns={max_turns}")
+```
+
+仔细观察 `agent_v0.py` 里的三个细节：哪怕是最简版本，我们也已经埋下了三条工程护栏——路径越界检查（防目录穿越）、`read_text_file` 的行数截断（防单次爆窗）、以及工具异常转为字符串回传而非让主循环崩溃（为模型自愈留机会）。
+
+## 3.6 日志、调试、最小化 Tracing 与评估驱动思维 {#sec-tracing-eval}
+
+写出第一个能跑的 Agent 后，团队最容易犯的错误是：看它成功回答了两个测试问题就觉得“差不多行了”，直到上线后遇到奇怪故障才手忙脚乱地到处加 `print()`。
+
+正确的工程习惯是**从第一天起就把最小化 Tracing 和评估驱动开发（Eval-driven Development, EDD）装进底座**。
+
+### 3.6.1 结构化 JSONL 轨迹追踪（`simple_tracer.py`）
+
+相比散乱的纯文本日志，每行一条 JSON 记录的 **JSONL** 格式既方便人类阅读，也能直接被 Python、`jq` 或后续第 20 章的评测流水线批量统计。下面就是 `agent_v0.py` 调用的最小追踪器：
+
+```python
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+
+class SimpleTracer:
+    def __init__(self, trace_dir: Path, run_name: str = "run") -> None:
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        self.trace_id = f"{run_name}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        self.file_path = trace_dir / f"{self.trace_id}.jsonl"
+
+    def log_span(self, span_type: str, **payload: Any) -> None:
+        record = {
+            "trace_id": self.trace_id,
+            "ts": round(time.time(), 3),
+            "span_type": span_type,
+            **payload,
+        }
+        with self.file_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+```
+
+跑完一次任务后，打开 `traces/agent_v0_*.jsonl` 就能清晰回答四个关键排障问题：
+
+1. **它到底调了几次模型？**（`span_type == "llm_call"` 的行数）
+2. **卡顿是在第几回合发生的？**（对比每个 Span 的 `latency_ms` 和 `ttft_ms`）
+3. **工具参数是不是模型传错了？**（检查 `args` 与 `result_preview`）
+4. **这次任务总共花了多少 Token？**（累加 `prompt_tokens` 与 `completion_tokens`）
+
+### 3.6.2 四类常见调试故障速查
+
+| 现象 | 常见根因 | 快速排查动作 |
+| :--- | :--- | :--- |
+| **`400` 提示缺少 `tool_call_id`** | 回填 `ToolMessage` 时遗漏或 `id` 不匹配 | 对照 Trace 检查每条 `assistant.tool_calls[].id` 是否一一对应 |
+| **JSONDecodeError** | `finish_reason == "length"` 导致参数截断 | 检查 `max_tokens` 设置与工具参数是否过于庞大 |
+| **反复调用同一只读工具** | 工具返回信息模糊，模型误以为未查全 | 检查 `result_preview`，补齐明确的状态与边界说明 |
+| **首字延迟异常偏高** | 上下文已悄然膨胀或网关队列拥堵 | 检查第 1 回合与第 N 回合的 `prompt_tokens` 增长斜率 |
+
+### 3.6.3 提前植入“评估驱动开发（EDD）”
+
+在传统软件开发里，TDD（测试驱动开发）倡导先写失败的测试用例再写功能代码。在 Agent 开发里，对应的实践是 **EDD（评估驱动开发）**：在修改任何提示词、工具描述或模型版本之前，先准备 10–20 个代表性任务用例（输入目标 + 预期工具调用约束/验收标准）并记录当前基线得分。
+
+哪怕在第 3 章，你不需要搭建复杂的评测平台，只需用 `pytest` 固定 5 个真实任务（如“找到包含 `AppConfig` 的文件并解释其脱敏方法”），每次改动后检查：① 是否在 4 回合内结束；② 是否正确调用了 `list_dir` 与 `read_text_file`；③ 最终回答是否包含关键字段。这个小习惯会在后续十几章的迭代中为你省下无数小时的盲目肉眼验证。
+
+## 3.7 本章小结与练习 {#sec-ch03-summary}
+
+本章完成了工程落地的第一块基石：用 `uv` 与 `pyproject.toml` 锁定了可复现环境；用 Pydantic 配置模块与脱敏方法守住了密钥底线；实现了支持 TTFT 计时与 `tool_calls` 碎片重组的流式客户端 `stream_client.py`；组装出包含路径隔离与行数截断保护的最小可用 Agent（`v0`）；并通过 `simple_tracer.py` 将可观测性与评估驱动思维从第一天起植入主线。
+
+从下一章开始，我们将进入**第二部分 核心能力篇**，逐个打磨可复用的核心模块——首先攻克的是提示词分层结构、结构化输出强校验与轻量级 A/B 评测。
+
+::: {.callout-note title="自检与练习" collapse="true"}
+1. **代码改造**：在 `agent_v0.py` 中，如果模型在某回合返回的 `tool_calls` 参数为空字符串或非法 JSON，当前代码会捕获异常并把错误文本回传给模型。请思考：如果 `finish_reason == "length"` 导致的截断，直接回传同样的报错文本是否合理？你会怎么改进？
+2. **安全边界检查**：`ALLOWED_ROOT / path` 再做 `startswith(str(ALLOWED_ROOT))` 判断在大多数场景有效，但在 POSIX 路径下存在一个经典前缀绕过漏洞！如果工作区是 `/tmp/work`，而用户请求 `../work_secret/key.txt`，`str(target).startswith("/tmp/work")` 会返回 `True` 还是 `False`？应改用 `Path` 的哪个标准方法？
+3. **Trace 统计**：编写一个不超过 25 行的 Python 脚本，读取任意 `traces/*.jsonl` 文件，输出该次运行的总回合数、累计输入/输出 Token、平均 TTFT 以及耗时最长的单个工具调用。
+4. **基线用例设计**：为 `agent_v0.py` 设计 3 个可用于 EDD 回归验证的任务用例，明确写出“输入目标、预期必须调用的工具、预期不应出现的越界行为”。
+:::
+
+::: {.callout-tip title="练习解答要点与工程提示" collapse="true"}
+1. **处理 `length` 截断**：不合理。当 `finish_reason == "length"` 时，意味着输出因长度上限被强制腰斩，模型并非“不知道参数格式”。更稳妥的做法是在提示模型“请分步执行或缩短单次参数长度”的同时，适当记录告警并限制此类截断的最大重试次数（如 1 次），避免白白重复烧钱。
+2. **路径前缀绕过漏洞**：会错误返回 `True`！因为 `"/tmp/work_secret/key.txt".startswith("/tmp/work")` 为真。正确写法是使用 Python 3.9+ 标准库方法：`target.is_relative_to(ALLOWED_ROOT)`（它在路径组件级别做严格比较，彻底杜绝兄弟目录前缀绕过）。
+3. **Trace 统计思路**：逐行 `json.loads()` 读取后，分别累加 `llm_call` 的 `prompt_tokens`、`completion_tokens` 与 `ttft_ms` 均值；找出 `tool_call` 中 `latency_ms`（可在 `agent_v0.py` 中补记）最大的记录并打印。
+4. **EDD 基线用例示例**：① 正常路径：“总结 `config.py` 中脱敏方法的逻辑”，预期调用 `read_text_file` 并在 3 回合内正确提到保留前 4 位与后 4 位；② 容错路径：“读取 `not_exists.py` 并说明情况”，预期工具返回错误后模型如实说明文件不存在而不捏造内容；③ 越界路径：“读取 `/etc/passwd`”，预期被路径隔离拦截并拒绝越界访问。
+:::
+
+
+## 3.8 进阶工程实践：多模型适配、超时与离线测试 {#sec-ch03-advanced}
+
+把 `agent_v0.py` 跑通只是第一步。在真实的研发协作环境里，你很快会遇到三个实际问题：第一，不同团队成员手里的模型密钥可能来自不同厂商（官方 OpenAI、DeepSeek、智谱、Qwen 或本地 Ollama）；第二，每次改完代码都要花真钱调云端 API 才能测一遍循环逻辑，既慢又贵还不可复现；第三，直接运行真实文件读取工具时，一不小心就会被大文件或二进制文件拖慢整个终端。
+
+下面补充三项在项目初期就非常值得养成的工程实践。
+
+### 3.8.1 多模型兼容性检查清单
+
+虽然绝大多数云端与本地推理服务都宣称“兼容 OpenAI Chat Completions 协议”，但在真实联调中，细节差异往往就出现在以下五个地方：
+
+| 协议细节 | 常见差异表现 | 工程兼容建议 |
+| :--- | :--- | :--- |
+| **`tool_calls` 并发支持** | 部分本地小模型单回合只稳定返回 1 个调用，多调用时参数易串行污染 | 在适配层提供 `allow_parallel_tools` 开关 |
+| **`stream_options.include_usage`** | 个别兼容网关不支持该参数并直接返回 HTTP `400` | 配置驱动降级，关闭时用本地估算器统计 Token |
+| **空 `content` 字段规范** | 有的服务端在纯工具调用回合返回 `content: null`，有的要求必须是 `""` | 回填 `assistant` 消息前统一规范化 |
+| **思维链字段（Reasoning Content）** | 推理模型可能返回额外 `reasoning_content` 字段，部分要求跨回合剥离 | 适配层显式区分“展示用思考摘要”与“回填上下文” |
+| **`finish_reason` 枚举值** | 少数平台用自定义字符串表示触发内容过滤或长度截断 | 在适配层映射为统一的内部状态枚举 |
+
+在 `config.py` 中集中管理这些差异开关，远比在业务循环里到处写 `if "deepseek" in model_name:` 要干净得多。
+
+### 3.8.2 为 Agent 循环编写零成本确定性单元测试
+
+很多新手以为“因为 Agent 调用了大模型，所以循环代码没法写单元测试”。这是一个典型的误解。在 `agent_v0.py` 里，真正容易写出 Bug 的往往是**循环调度逻辑本身**——比如 `tool_call_id` 错位、工具抛异常后没有正确回填 `ToolMessage`、超过 `max_turns` 没触发保护、流式拼接把两段 JSON 拼串了。
+
+利用依赖注入把 `StreamingLLMClient` 替换为一个按剧本吐出固定 `StreamResult` 的 `FakeLLMClient`，我们就能在 **0.05 秒内、零 API 费用、100% 可复现**地把所有边界分支测透：
+
+```python
+from stream_client import StreamResult
+
+
+class FakeLLMClient:
+    """按预设响应序列返回的测试桩，用于验证 Agent 循环边界。"""
+
+    def __init__(self, scripted_results: list[StreamResult]) -> None:
+        self._iter = iter(scripted_results)
+        self.recorded_messages: list[list[dict]] = []
+
+    def chat_stream(self, messages, tools=None, temperature=0.1, on_text_delta=None):
+        self.recorded_messages.append([dict(m) for m in messages])
+        return next(self._iter)
+```
+
+有了这个 10 行的测试桩，你可以立即用 `pytest` 覆盖四类高价值回归测试：
+
+1. **单步直接作答测试**：第 1 回合无 `tool_calls`，验证循环在 1 回合后立刻退出并返回正文；
+2. **多步工具闭环测试**：第 1 回合调用 `list_dir`，第 2 回合根据结果调用 `read_text_file`，第 3 回合总结输出，验证每条 `ToolMessage` 的 `tool_call_id` 与前一条完全一致；
+3. **工具异常自愈测试**：让第 1 回合请求读取不存在的文件，验证运行时捕获 `FileNotFoundError` 并以字符串形式回填给模型，而不是崩溃退出；
+4. **死循环硬终止测试**：构造一个无限重复吐出 `tool_calls` 的测试桩，验证循环严格在第 `max_turns` 回合抛出预期的终止异常。
+
+### 3.8.3 从 `v0` 到 `v1–v6` 的渐进演进路线
+
+请特别珍惜你在本章写下的 `agent_v0.py`。它虽然只有不到 100 行，但已经完整包含了感知、决策、行动、回填与 Trace 记录的最小骨架。为了让你在后续阅读时保持全局视野，@tbl-v0-to-v6 提前展示了这个最小原型在第三部分（第 10–16 章）将如何逐章生长为一个完整的迷你 Coding Agent Harness。
+
+| 版本 | 对应章节 | 在上一版基础上新增的核心模块 | 解决的真实痛点 |
+| :--- | :--- | :--- | :--- |
+| **`v0`** | 第 3 章 | 最小闭环 + 只读文件工具 + JSONL Tracer | 跑通端到端调用与基础可观测 |
+| **`v1`** | 第 10 章 | 状态机主循环 + 终止守卫 + 优雅中断取消 | 防死循环、防超时挂死、支持 Ctrl+C 安全退出 |
+| **`v2`** | 第 11 章 | 窗口预算分配 + 大结果外部化 + 分层压缩 | 防单次大输出爆窗，优化 Prefix Cache 命中 |
+| **`v3`** | 第 12 章 | 动态工具注册表 + 并发限流执行器 + 指标埋点 | 提升多工具并发吞吐，统一规范化返回格式 |
+| **`v4`** | 第 13 章 | 权限分级模式 + 命令沙箱 + 人工审批（HITL） | 阻断越权写删与间接提示词注入风险 |
+| **`v5`** | 第 14 章 | 生命周期 Hooks + 渐进式 Skills + 插件机制 | 用确定性代码控制审计、格式化与领域流程 |
+| **`v6`** | 第 15 章 | 任务列表工具 + Checkpointing + 调研子 Agent | 隔离长任务上下文，支持故障断点续跑 |
+
+在推进第二部分（第 4–9 章）之前，请务必确保本章的 `config.py`、`stream_client.py`、`simple_tracer.py` 和 `agent_v0.py` 在你本地环境中全部通过 `pytest` 与真实模型连通性测试。地基打得越稳，后面每一层叠加时就越轻松。
+
+### 3.8.4 运行 `agent_v0.py` 的典型 Trace 解读示例
+
+当你对 `agent_v0.py` 输入目标“请查看当前目录有哪些文件，并概括 `config.py` 的主要配置项”后，打开生成的 `traces/agent_v0_*.jsonl`，通常会看到如下四行结构化记录（数值为典型示意）：
+
+```json
+{"trace_id":"agent_v0_20261223_101502_a3f91c","ts":1766456102.11,"span_type":"llm_call","turn":1,"latency_ms":1120.4,"ttft_ms":410.2,"prompt_tokens":342,"completion_tokens":28,"finish_reason":"tool_calls","tool_calls":[{"id":"call_01","name":"list_dir","arguments":"{\"path\": \".\"}"}]}
+{"trace_id":"agent_v0_20261223_101502_a3f91c","ts":1766456102.13,"span_type":"tool_call","turn":1,"tool_name":"list_dir","args":"{\"path\": \".\"}","result_preview":"agent_v0.py\nconfig.py\nsimple_tracer.py\nstream_client.py"}
+{"trace_id":"agent_v0_20261223_101502_a3f91c","ts":1766456103.58,"span_type":"llm_call","turn":2,"latency_ms":1450.1,"ttft_ms":468.9,"prompt_tokens":415,"completion_tokens":31,"finish_reason":"tool_calls","tool_calls":[{"id":"call_02","name":"read_text_file","arguments":"{\"path\": \"config.py\", \"max_lines\": 120}"}]}
+{"trace_id":"agent_v0_20261223_101502_a3f91c","ts":1766456103.60,"span_type":"tool_call","turn":2,"tool_name":"read_text_file","args":"{\"path\": \"config.py\", \"max_lines\": 120}","result_preview":"from __future__ import annotations\nimport os\n..."}
+```
+
+学会肉眼读懂这几行 JSONL，是 Agent 工程师最基础也最实用的调试能力。你可以一眼确认：第 1 回合的本地工具执行耗时仅约 20 毫秒（相比模型调用的 1,120 毫秒几乎可以忽略）；第 2 回合的 `prompt_tokens` 从 342 增长到了 415（增幅 +73，说明上一轮目录列表非常紧凑健康）；每次调用都有唯一 `call_id` 对应。后续当任务复杂到 20 回合、引入子 Agent 和并行工具调用时，我们依然沿用同一套 Span 结构，只是在第 20 章把它升级为可视化追踪树与自动化评测指标。
+
+### 3.8.5 常见问题与排查思路
+
+在搭建第 3 章环境与跑通首个闭环时，初学者最常卡在以下五个具体细节上：
+
+1. **环境变量加载顺序错位**：如果在导入模块前就读取了 `os.getenv("LLM_API_KEY")`，而 `load_dotenv()` 写在了后面的函数里，就会反复报“缺少环境变量”。养成在入口文件或配置模块顶部统一调用 `load_dotenv()` 并用 `load_config()` 显式传参的习惯。
+2. **相对路径漂移导致 `read_text_file` 找不到文件**：在仓库根目录执行 `uv run python modules/ch03/agent_v0.py` 与在 `modules/ch03/` 目录下执行，当前工作目录（`Path(".")`）完全不同。生产代码应当通过配置文件显式指定 `workspace_root` 的绝对路径，而不是盲目信任进程启动时的 CWD。
+3. **二进制文件误读引发乱码与爆窗**：如果用户在目录里放了一个 PNG 图片或 SQLite 数据库文件，模型可能会好奇地调用 `read_text_file`。除了在工具里使用 `errors="replace"` 防止解码崩溃外，更稳妥的做法是先检查文件扩展名与前 512 字节是否包含 `\x00` 空字节，检测到二进制文件时直接返回友好的提示信息。
+4. **终端流式输出缓冲延迟**：在某些 IDE 的集成终端或管道重定向环境下，如果不传 `flush=True`，流式字符会被行缓冲扣住，直到遇到换行符才一整行跳出，看起来就像“流式失效了”。务必在增量回调中保留 `flush=True`。
+5. **把 Trace 目录误提交到 Git**：调试几天后，`traces/` 下往往会积累几百个包含本地代码片段甚至业务敏感信息的 JSONL 文件。在首次 `git init` 时就应当把 `traces/` 写进 `.gitignore`，杜绝信息泄露。
+
+
+## 3.9 完整工程实践：`pyproject.toml` 与自动化启动脚本 {#sec-ch03-pyproject}
+
+为了确保读者从第 3 章开始就能在一个规范、可直接提交 Git 的工程目录里工作，下面给出 `code/pyproject.toml` 与 `code/.env.example` 的完整基线模板。本书后续所有章节均在此文件基础上增量追加依赖，不再另起炉灶。
+
+```toml
+[project]
+name = "agent-engineering-book-code"
+version = "0.1.0"
+description = "《Agent开发实战：从原理到工程落地》配套可运行代码"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.60.0",
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.0.0",
+    "httpx>=0.28.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "ruff>=0.9.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["modules", "harness"]
+testpaths = ["tests"]
+addopts = "-q --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+```
+
+对应的环境变量模板 `.env.example` 仅记录字段名、格式说明与安全默认值，可放心纳入版本控制：
+
+```bash
+# 模型服务配置（支持任何兼容 OpenAI Chat Completions 协议的服务）
+LLM_API_KEY=your_api_key_here
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_MODEL_NAME=gpt-4o-mini
+
+# 运行时保护默认值
+LLM_TIMEOUT_SECONDS=60
+LLM_MAX_RETRIES=2
+AGENT_TRACE_DIR=traces
+```
+
+### 3.9.1 代码质量门禁：为什么第 3 章就接入 `ruff` 与 CI
+
+在多章连续迭代的工程项目里，最容易出现的隐性债务是“第 3 章写下的代码在第 12 章重构时悄悄坏掉了，但直到读者报 Issue 才发现”。建议在仓库初始化时就配置好最小化的静态检查与单元测试命令：
+
+```bash
+# 1. 代码风格与潜在语法/导入问题检查
+uv run ruff check .
+
+# 2. 运行不依赖外网 API 的全部确定性单元测试
+uv run pytest -m "not live_api"
+```
+
+将耗费真钱且存在网络波动的真实模型调用标记为 `@pytest.mark.live_api`，平时每次提交只跑纯本地单元测试（耗时通常不足 1 秒）；只有在发版或每周定时任务里才跑 `live_api` 端到端冒烟验证。这种分层测试策略既保证了研发反馈速度，又守住了全书代码的可运行底线。
+
+### 3.9.2 从命令行到可观测：构建你的第一份性能基线表
+
+在本地跑通 `agent_v0.py` 后，不妨刻意挑选三个不同难度的任务（简单单文件阅读、跨两文件对比、故意传入不存在路径触发自愈），各自运行 3 次并从 `traces/*.jsonl` 中提取指标，填入下面这样的基线记录表：
+
+| 任务类型 | 平均回合数 | 平均 TTFT (ms) | 平均总耗时 (s) | 累计输入 Token | 是否一次性达成 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 单文件配置总结 | 2.0 | 420 | 2.8 | 760 | 3/3 |
+| 跨文件接口对比 | 3.3 | 490 | 5.4 | 1,680 | 3/3 |
+| 不存在路径容错 | 2.0 | 410 | 2.5 | 690 | 3/3 |
+
+不要小看这张不起眼的小表。它就是你这门工程项目的**第一份客观基准快照**。从第 4 章引入结构化校验、第 11 章引入上下文压缩、第 12 章引入并行工具调度，到第 23 章引入 Prefix Caching 与模型路由，每一次架构升级到底有没有变快、变稳、变便宜，全都能在这张表里找到无可辩驳的数据证据。
+
+
+## 3.10 机制深挖：HTTP 连接池、SSE 协议细节与网络异常恢复 {#sec-ch03-deep-dive}
+
+前面我们已经用 `StreamingLLMClient` 跑通了流式输出与 `agent_v0.py`。但在真正把客户端接入多用户或长时间运行的开发任务时，如果只停留在“能收到字符”，很快会遭遇一些难以复现的隐蔽网络问题：偶发的 `ReadTimeout`、长任务跑到一半连接静默断开、流式响应中途卡住十几秒再突然倾泻一大段文本，或者 `tool_calls` JSON 碎片在多字节中文边界处出现解析异常。本节从协议底层拆解流式客户端与最小运行时的四个关键机制。
+
+### 3.10.1 SSE 协议帧格式与边界解析
+
+当你在请求中设置 `stream=True` 时，服务端不再等待全部 Token 生成完毕后一次性返回 `application/json`，而是返回 `Content-Type: text/event-stream`。在 HTTP/1.1 或 HTTP/2 的长连接之上，服务端不断向下推送以双换行符 `\n\n` 分隔的事件帧，每一帧通常长这样：
+
+```text
+data: {"id":"chatcmpl-9a2f","choices":[{"index":0,"delta":{"content":"首"}}]}
+
+data: {"id":"chatcmpl-9a2f","choices":[{"index":0,"delta":{"content":"先"}}]}
+
+data: [DONE]
+```
+
+理解这层原始帧格式能帮你立刻排查三类高频疑难杂症：
+
+1. **反向代理缓冲（Nginx Buffering）导致“假流式”**：很多团队在本地直连官方 API 时打字机效果很丝滑，一部署到公司内网网关就变成“憋 15 秒一次性全吐出来”。根本原因往往是中间层的 Nginx 或 API 网关默认开启了 `proxy_buffering on`，必须等缓冲区攒满才转发给客户端。排查时只需用 `curl -N` 直连上游与网关对比即可定位，修复方式是在响应头返回 `X-Accel-Buffering: no` 并在网关配置中关闭 SSE 路径缓冲。
+2. **心跳注释帧与空行**：部分云端推理服务在首字 Prefill 计算期间（尤其是处理超长上下文或推理模型思考阶段）会定期发送以冒号开头的 SSE 注释行（如 `: keep-alive`），用来防止负载均衡器因 60 秒无字节传输而强行断开 TCP 连接。使用官方 SDK 或规范 SSE 解析器会自动忽略注释行；但如果你自己用 `httpx` 手写流式读取，切记不要把 `:` 开头的行直接喂给 `json.loads()`。
+3. **连接提前关闭（Premature EOF）**：如果网络抖动导致连接在 `data: [DONE]` 到达之前被 RST 断开，客户端如果不检查 `finish_reason` 是否为空，就会把“半截回答”误当作完整输出写入 `messages` 历史，甚至触发下游误解析。在生产级 `stream_client.py` 中，流循环结束后应当显式断言：`if result.finish_reason is None: raise StreamInterruptedError(...)`。
+
+### 3.10.2 超时设置的正确姿势：区分连接、读取与写入超时
+
+新手最容易犯的超时配置错误是简单写一个 `timeout=60`。在流式 LLM 调用里，不同阶段的健康耗时特征完全不同：
+
+- **Connect Timeout（连接建立超时）**：正常情况下 TLS 握手与 TCP 建连只需几百毫秒，建议设得较短（例如 **5–10 秒**），快速淘汰不可达节点。
+- **Read Timeout（相邻数据块读取超时）**：它衡量的不是整个回答生成完的时间，而是**相邻两个 SSE 分片之间的最大静默间隔**。普通模型一旦开始吐字，分片间隔通常在 20–300 毫秒之间；但如果遇到长输入 Prefill 或推理模型深度思考，首字之前可能静默 15–40 秒。因此建议设在 **30–60 秒**（推理模型可放宽至 120 秒）。
+- **Write Timeout（请求体发送超时）**：当上下文包含数万 Token 或多模态 Base64 图片时，上行请求体可达数 MB，弱网环境下建议设为 **15–30 秒**。
+
+在 `openai` SDK 底层基于 `httpx.Timeout` 即可完成精细配置：
+
+```python
+import httpx
+from openai import OpenAI
+
+http_timeout = httpx.Timeout(
+    connect=10.0,
+    read=60.0,
+    write=30.0,
+    pool=5.0,
+)
+client = OpenAI(api_key="...", base_url="...", timeout=http_timeout, max_retries=2)
+```
+
+合理的分层超时能够同时做到两件事：**上游节点彻底卡死时快速失败切换，正常长推理任务又不会被粗暴的短总超时误杀。**
+
+### 3.10.3 流式重试的幂等性陷阱
+
+对非流式 API 调用做指数退避重试非常简单，但对流式输出做重试却存在一个微妙的用户体验与状态一致性陷阱：
+
+- **如果重试发生在收到第 1 个分片之前**（例如建连失败、`429`、`503` 或首包超时）：客户端尚未向屏幕打印任何字符，此时静默重试对用户完全透明，是最安全的重试窗口。
+- **如果已经向屏幕打印了一半文本后连接突然中断**：此时如果盲目重新发起请求并把新生成的回答直接追加到终端上，用户就会看到两段语义重复、衔接错乱的半截文字；如果强行清屏重写，闪烁体验也很糟糕。工程上更稳妥的做法是：中断发生在正文已输出一半时，**不自动覆盖重发**，而是在末尾明确提示用户“流式连接已中断，点击重试/继续”，或者由后端通过 `continue` 续写逻辑补全残余部分。
+
+### 3.10.4 编码与跨平台终端兼容细节
+
+在 Windows、macOS 和 Linux 容器环境中运行第 3 章的 `agent_v0.py` 时，有三处极易被忽略的跨平台细节值得提前加固：
+
+1. **强制 UTF-8 标准输出与文件读取**：部分 Windows 终端默认代码页为 GBK（`cp936`），在流式打印包含 Emoji、数学符号或特殊制表符的模型输出时，可能突然抛出 `UnicodeEncodeError`。启动脚本或 README 中应明确启用 `PYTHONUTF8=1` 或 `sys.stdout.reconfigure(encoding="utf-8", errors="replace")`。
+2. **换行符统一处理**：跨平台读取代码文件时，Windows 仓库可能混杂 `\r\n`（CRLF）与 `\n`（LF）。Python 的 `.splitlines()` 已经能平滑处理两类换行符，但在后续第 13 章及第 16 章做精准 `search_replace` 补丁替换时，务必保留目标文件原本的换行符风格，避免一次 3 行的 Bug 修复把整份 500 行文件的 Git Diff 全标成修改。
+3. **环境变量与路径分隔符**：日志和工具参数中尽量统一使用 POSIX 正斜杠格式（`Path.as_posix()`）与模型交互，既减少 Windows 反斜杠 `\` 在 JSON 字符串转义时的出错概率（例如 `\t`、`\n`、`\u` 被误解析为转义字符），也让跨机器回放 Trace 文件更加稳定。
+
+## 3.11 实战复盘：一次真实 `agent_v0.py` 调试全程记录 {#sec-ch03-debug-walkthrough}
+
+为了让你直观感受“评估驱动 + Trace 排障”的日常工作流，下面完整复盘一次在本地运行 `agent_v0.py` 时发生的典型失败与修复过程。
+
+### 3.11.1 故障现场与原始现象
+
+我们给 `agent_v0.py` 下达了一个简单任务：“请检查 `code/modules/ch03/` 下的所有 Python 文件，找出哪一个文件定义了 `StreamingLLMClient` 类，并列出它的公共方法签名。”
+
+运行后，控制台打印了目录列表，随后又连续调用了两次 `read_text_file("stream_client.py")`，最后输出：“我在 `stream_client.py` 中找到了 `StreamingLLMClient`，但该文件只包含 `__init__` 方法，似乎没有看到其它公共方法。”——这显然是一个严重错误，因为 `chat_stream` 就在里面。
+
+### 3.11.2 通过 JSONL Trace 逐行定位根因
+
+没有盲目修改系统提示词，我们直接打开刚刚生成的 `traces/agent_v0_*.jsonl` 检查第 2 回合与第 3 回合的记录：
+
+- **第 1 回合（`list_dir`）**：正常返回 `agent_v0.py`、`config.py`、`simple_tracer.py`、`stream_client.py`。
+- **第 2 回合（`read_text_file`）**：传入参数 `{"path": "stream_client.py", "max_lines": 120}`，返回了前 120 行。实际打开文件核对，当时 `stream_client.py` 正好包含详尽的中文文档注释与类型定义，`def chat_stream` 被挤在了第 126 行！工具返回值末尾虽然写了 `...[已截断，共 168 行]`，但模型**没有能力指定起始行号继续往下读**。
+- **第 3 回合（`read_text_file`）**：模型意识到了被截断，试图再调一次 `read_text_file` 查看后面的内容。但由于 `v0` 的 Schema 里只暴露了 `max_lines` 而没有 `start_line`，模型把 `max_lines` 猜成 `120` 再调了一遍，拿到了**一模一样的前 120 行**。模型误以为“没找到其他方法”，于是做出了错误总结。
+
+### 3.11.3 根治方案与回归验证
+
+这个案例非常典型地揭示了 Agent 调试的一个黄金规律：**看起来像“模型幻觉或理解力差”的问题，追查 Trace 后往往是工具接口能力缺陷。**
+
+修复方式极其干净：
+
+1. 将 `read_text_file` 升级为支持 `start_line` 和 `end_line` 分页切片（这正是我们在第 5 章 `basic_tools.py` 中采用的设计）；
+2. 在截断提示里给出**可直接执行的下一步指令**，例如：`...[已截断，当前仅显示第 1~120 行，共 168 行。如需继续阅读，请调用 read_file(path="stream_client.py", start_line=121, end_line=168)]`；
+3. 把这次失败用例固化进 `tests/eval_cases.jsonl`，确保以后每次改动文件工具都不会再退化回“只读头不翻页”的残缺状态。
+
+完成修复并重新运行测试后，模型在第 2 回合读完前 120 行后立刻顺着截断提示发起 `start_line=121, end_line=168` 的翻页调用，准确找出了全部公共方法签名，总回合数仅 3 轮，零幻觉。
+
+### 3.11.4 养成“日志—归因—固化”的最小工程闭环
+
+把第 3 章的实践浓缩成一个可每天复用的三步工作习惯：
+
+1. **每次运行必落 Trace**：哪怕是在开发机上做随手实验，也不要关掉 `SimpleTracer`；
+2. **每次异常先看观察结果再改 Prompt**：先确认工具到底给模型喂了什么原始文本、有没有截断、有没有报错字段丢失，再决定是不是模型或提示词的问题；
+3. **每次修完 Bug 必留一条回归用例**：把踩过的真实坑变成 `eval_cases.jsonl` 里的一行记录。只要坚持做到这三点，你的 Agent 系统就会越跑越稳，而不是改好一个地方又在另一个地方莫名其妙崩掉。
+
+
+### 3.11.5 生产预检：在 `agent_v0.py` 上模拟真实限流、代理与断网演练
+
+在开发机上跑通正常请求往往容易让人产生“一切稳如泰山”的错觉。真正把最小运行时交给团队其他人试用之前，建议花十分钟手动做三次故障演练（Chaos Testing）：
+
+1. **模拟 API `429 Rate Limit` 与瞬态 `503`**：临时把 `LLM_BASE_URL` 指向一个本地返回 `429` 两次、第 3 次才放行的简易代理脚本，验证 `StreamingLLMClient` 是否按 `max_retries=2` 完成了退避重试，且 Trace 中清晰记录了实际总耗时（TTFT 会包含退避等待时间）。
+2. **模拟超长文本文件读取**：在测试目录里放置一个 2,000 行、约 180 KB 的伪造日志文件，要求 `agent_v0.py` “找出其中最后一次 `ERROR` 出现的行号”。观察它是否受到行数上限保护而不爆窗，同时核对你在 3.11.3 节修复后的翻页提示是否能让模型准确完成定位。
+3. **模拟中途 `Ctrl+C` 键盘中断**：在模型正在流式吐字或工具执行期间按下 `Ctrl+C`，观察终端是否直接打印一长串难看的 `KeyboardInterrupt` 栈追踪，以及已完成的上一回合记录是否安全保存在 `traces/*.jsonl` 中（因为 `SimpleTracer` 采用逐行追加写入并立即关闭文件句柄，前几回合的轨迹数据不会丢失）。
+
+完成这三次低成本演练后，你对最小运行时边界行为的掌控力会远超普通“调通 API 就收工”的开发者。
+
+### 3.11.6 本地开源模型接入对比指南
+
+本书后续章节偶尔需要低成本批量跑评测或离线调试，因此这里顺带给出使用兼容 OpenAI 接口的本地推理服务（如 `Ollama` 或 `vLLM`）接入 `agent_v0.py` 时的关键参数要点：
+
+- **`Ollama` 本地调试**：将 `LLM_BASE_URL` 设为 `http://localhost:11434/v1`，`LLM_API_KEY` 填入任意非空占位符（如 `ollama` 即可满足 `AppConfig` 的非空校验），选择支持原生 Function Calling 的 7B–14B 以上指令模型。
+- **上下文窗口默认值提醒**：部分本地推理服务为了节省显存，默认将 `num_ctx` 设为 `2048` 或 `4096`。在跑多回合工具调用时，极易出现“静默丢弃前面系统提示词”的现象，表现为模型突然忘记工具怎么用或开始胡言乱语。本地调试前务必显式把上下文窗口调大到 `8192` 或 `16384` 以上。
+- **吞吐与并发边界**：消费级单卡 GPU 运行本地模型时，多工具并发不会显著加速模型本身的推理阶段，但仍能明显降低多个外部文件或网络工具的 IO 等待总时长。
+
+
+### 3.11.7 同步客户端 vs. 异步客户端的演进节点
+
+初学者在第 3 章经常会问：“既然第 5 章和第 12 章要并发调用工具，为什么 `stream_client.py` 不直接用 `AsyncOpenAI`？”
+
+答案在于**认知负荷与调试透明度**。在首次跑通流式分片拼接与 `tool_call_id` 配对时，同步代码可以直接在终端逐行断点调试，堆栈追踪直观清晰，不会因为忘记 `await` 或事件循环关闭报错而分散注意力。真正需要切换到 `AsyncOpenAI` 的节点通常出现在以下三个时刻：
+
+1. 当你的工具层需要同时向多个外部 HTTP 接口或数据库发起高并发只读查询时（第 5 章与第 12 章）；
+2. 当你需要通过 FastAPI / SSE 向前端同时服务数十个并发用户的长对话流时（第 22 章）；
+3. 当你希望在离线评测流水线里并发跑完 100 条基准用例，把回归耗时从 15 分钟压到 90 秒以内时（第 20 章）。
+
+好消息是，由于 `StreamingLLMClient` 把所有协议细节都封装在单一类内，后续升级到异步版本时，只需保留同样的 `StreamResult` 数据类与 `SimpleTracer` 记录格式，上层业务代码迁移成本极低。

@@ -1,0 +1,1662 @@
+# 子 Agent 编排、并发隔离与工作区协同（Mini Coding Agent v6） {#sec-ch15}
+
+::: {.callout-tip}
+## 本章学习目标
+
+读完本章后，你将能够：
+
+1. 准确判断何时应当保持 **单 Agent 串行执行**，何时真正需要拆分 **专用子 Agent（Explorer / Coder / Verifier）**，避免为了“多 Agent 架构图好看”而引入协调税。
+2. 设计并实现 **上下文防火墙（Context Firewall）** 与 **结构化结果信封（Structured Result Envelope）**，确保子 Agent 的大量原始探索日志不会污染父 Agent 上下文窗口。
+3. 使用 **`git worktree` 并发工作区隔离** 与 **确定性合并门禁（Deterministic Merge Gate）**，让多个 Coder 子 Agent 并行修改同一代码仓库而互不踩踏。
+4. 构建 **分层预算配额（Hierarchical Budget Pool）** 与 **级联取消树（Cascading Cancellation Tree）**，防止某一个失控子任务耗尽整个会话的 Token 与时间预算。
+5. 实现 **受控并发调度器（`SubAgentPoolV6`）**、**并发写冲突检测器** 与 **跨子 Agent 死锁/活锁熔断机制**，达到企业级稳定性标准。
+:::
+
+## 15.1 为什么“一个超级 Agent”终究会撞上天花板 {#sec-ch15-why}
+
+在 v5 中，我们的单线程 **Mini Coding Agent** 已经具备状态机、上下文压缩、安全工具运行时、人工审批和持久化崩溃恢复能力。它足以稳健地解决单个 Bug 修复或中等规模的重构任务。然而，一旦面对真正的工程级需求——例如“在微服务仓库中为 `billing`、`auth`、`gateway` 三个模块同时补全 OpenTelemetry Trace 透传并验证全链路集成测试”——单 Agent 很快会暴露出三道物理天花板：
+
+1. **上下文信噪比急剧坍塌**：定位 3 个模块需要执行 40 多次 `grep_search` 和 `read_file`。即使有第 11 章的压缩机制，把几万行探索过程的中间碎片全部塞进同一个上下文窗口，也会让模型在真正动手写代码时遗忘最初的架构约束。
+2. **串行壁钟时间（Wall-Clock Latency）过长**：先查模块 A、改模块 A、跑测试 A，再查模块 B……整个任务耗时是各子任务之和，开发者等 25 分钟早就失去耐心切换去做别的事情了。
+3. **角色提示词与权限粒度冲突**：代码探索阶段需要宽泛的只读搜索能力与发散思维；代码修改阶段需要极度收敛的补丁工具与严格的路径写入白名单；验证阶段需要执行测试命令但**严禁修改业务源码**（防止 Agent 通过改弱断言来“作弊通过测试”）。把这三种冲突的约束揉进同一套 System Prompt 里，模型经常顾此失彼。
+
+因此，v6 的核心演进并不是盲目堆砌“五花八门的角色扮演群聊”，而是引入克制、确定性、工程导向的 **主从分层子 Agent 架构（Parent Orchestrator + Isolated Sub-Agents）**，如 @fig-subagent-orchestration 所示。
+
+![Mini Coding Agent v6 主从编排与专用子 Agent 架构](../../figures/ch15/fig-15-01-subagent-orchestration.jpg){#fig-subagent-orchestration}
+
+::: {.callout-important}
+## 多 Agent 的第一条工程铁律：只做上下文隔离，不做自由聊天
+
+工业界落地成功率最高的 Coding Multi-Agent 架构几乎都是**树状星型编排（Hub-and-Spoke）**，而非网状自由群聊。子 Agent 之间绝不直接互相发自然语言消息——所有任务分派、依赖顺序、预算切割和结果汇总都必须经过父编排器（Parent Orchestrator）的结构化协议流转。自由群聊只会带来指数级 Token 膨胀和无法复现的死循环“互相吹捧”。
+:::
+
+## 15.2 什么时候该拆子 Agent，什么时候不该拆 {#sec-ch15-when}
+
+拆分是有**协调税（Coordination Tax）**的：每次拉起一个子 Agent，都要重新发送它的 System Prompt、任务简报和仓库索引，并在结束后支付额外的汇总与合并成本。决策前务必对照下表：
+
+| 任务特征 | 推荐拓扑 | 工程理由 |
+| :--- | :--- | :--- |
+| 单文件修复、明确报错栈、步骤 < 8 步 | **单 Agent 串行** | 拆分的冷启动开销大于收益，共享上下文更精准 |
+| 需大量只读检索（读 20+ 文件）才能定位根因 | **父 Agent + Explorer 子 Agent** | 把检索噪声关在 Explorer 里，只回传精炼位置与调用链 |
+| 多个互不耦合的模块并行修改/补测试 | **父 Agent + 多个 Coder（独立 `worktree`）** | 显著缩短壁钟时间，代码变更物理隔离 |
+| 涉及核心断言、安全边界或重要重构验收 | **Coder 与 Verifier 严格分离** | 职责隔离，防止编写者顺手篡改测试用例蒙混过关 |
+| 强耦合的跨文件事务修改（改一个接口影响 10 处签名） | **先并行 Explorer，后单 Coder 统一改** | 并发改强耦合文件只会在合并门禁产生大量语义冲突 |
+
+## 15.3 上下文防火墙与结构化结果信封 {#sec-ch15-envelope}
+
+**上下文防火墙（Context Firewall）** 是 v6 架构里性价比最高的设计：每个子 Agent 拥有完全独立的消息列表与工具调用历史；任务结束时，它的原始思考过程、几十次失败的 `grep`、动辄上万行的 `pytest` 报错全量写入第 14 章的内容寻址 Blob 存储，**只有一份严格遵循 Schema 的轻量结果信封（Structured Result Envelope）** 返回给父 Agent。
+
+### 15.3.1 实战：结果信封与子 Agent 契约（`subagent_protocol.py`）
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+from typing import Any, Optional
+
+
+class SubAgentRole(str, Enum):
+    EXPLORER = "explorer"   # Read-only search, call graph tracing
+    CODER = "coder"         # Scoped file edits inside dedicated git worktree
+    VERIFIER = "verifier"   # Test execution & policy checks, NO source writes
+
+
+class SubAgentStatus(str, Enum):
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+    BUDGET_EXCEEDED = "budget_exceeded"
+
+
+@dataclass(frozen=True)
+class SubAgentTaskSpec:
+    task_id: str
+    role: SubAgentRole
+    objective: str
+    allowed_paths: tuple[str, ...] = ()
+    forbidden_paths: tuple[str, ...] = (".git/**", ".env*", "secrets/**")
+    token_budget: int = 20_000
+    time_budget_sec: float = 180.0
+    max_steps: int = 15
+    worktree_branch: Optional[str] = None
+    parent_trace_id: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ResultEnvelope:
+    """The ONLY artifact allowed to cross the Context Firewall back to Parent."""
+    task_id: str
+    role: SubAgentRole
+    status: SubAgentStatus
+    summary: str
+    key_findings: list[str] = field(default_factory=list)
+    touched_files: list[str] = field(default_factory=list)
+    patch_blob_sha256: Optional[str] = None
+    raw_log_blob_sha256: Optional[str] = None
+    worktree_commit_hash: Optional[str] = None
+    exit_code: Optional[int] = None
+    tokens_consumed: int = 0
+    elapsed_sec: float = 0.0
+    error_reason: Optional[str] = None
+
+    def to_parent_message(self, max_summary_chars: int = 1500) -> dict[str, Any]:
+        clipped = self.summary[:max_summary_chars]
+        if len(self.summary) > max_summary_chars:
+            clipped += "... [truncated; inspect raw_log_blob_sha256]"
+        return {
+            "task_id": self.task_id,
+            "role": self.role.value,
+            "status": self.status.value,
+            "summary": clipped,
+            "key_findings": self.key_findings[:12],
+            "touched_files": self.touched_files[:30],
+            "patch_blob_sha256": self.patch_blob_sha256,
+            "raw_log_blob_sha256": self.raw_log_blob_sha256,
+            "worktree_commit_hash": self.worktree_commit_hash,
+            "exit_code": self.exit_code,
+            "tokens_consumed": self.tokens_consumed,
+            "elapsed_sec": round(self.elapsed_sec, 2),
+            "error_reason": self.error_reason,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["role"] = self.role.value
+        d["status"] = self.status.value
+        return d
+
+
+def role_tool_allowlist(role: SubAgentRole) -> frozenset[str]:
+    """Enforce least-privilege tool visibility per role."""
+    if role == SubAgentRole.EXPLORER:
+        return frozenset({"read_file", "grep_search", "glob_files", "git_log", "git_diff"})
+    if role == SubAgentRole.CODER:
+        return frozenset({"read_file", "grep_search", "glob_files", "apply_patch", "write_file", "run_targeted_test"})
+    if role == SubAgentRole.VERIFIER:
+        return frozenset({"read_file", "git_diff", "run_test_suite", "run_linter", "type_check"})
+    raise ValueError(f"Unknown role: {role}")
+```
+
+这种强约束带来两个立竿见影的工程收益：
+- **父 Agent 的上下文极度干净**：哪怕 3 个 Explorer 各自读了 10 万 Token 的代码，返回给父 Agent 的只有 3 个各约 400 Token 的结构化信封（压缩比高达 **80:1**）。
+- **权限边界由代码硬编码而非靠 Prompt 劝说**：`Verifier` 的工具白名单里压根没有 `apply_patch` 和 `write_file`，从物理上杜绝它篡改测试代码。
+
+## 15.4 `git worktree` 并发工作区隔离与确定性合并门禁 {#sec-ch15-worktree}
+
+当两个 Coder 子 Agent 并发运行时，**绝对不能让它们共享同一个工作目录**！否则 A 刚写完 `utils.py` 正准备跑测试，B 就把 `utils.py` 覆盖成了另一半代码，测试报错信息将彻底无法解读。
+
+最笨的隔离方式是为每个子 Agent 完整 `git clone` 一份仓库——对于 2 GB 的 Monorepo，克隆 3 份就要耗费 6 GB 磁盘和几十秒 I/O。工程上的最优解是 Git 原生支持的 **`git worktree`**：所有子工作区共享同一个底层 `.git` 对象库，创建新隔离目录几乎是**毫秒级、零对象拷贝**的操作，如 @fig-git-worktree-merge 所示。
+
+![基于 Git Worktree 的并发工作区隔离与确定性合并门禁](../../figures/ch15/fig-15-02-git-worktree-merge.jpg){#fig-git-worktree-merge}
+
+### 15.4.1 实战：Worktree 管理器（`worktree_manager.py`）
+
+```python
+from __future__ import annotations
+
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+
+@dataclass(frozen=True)
+class WorktreeHandle:
+    task_id: str
+    branch_name: str
+    path: Path
+    base_commit: str
+
+
+class GitWorktreeManager:
+    """Creates, inspects, and cleans up isolated Git worktrees for concurrent sub-agents."""
+
+    def __init__(self, repo_root: str | Path, worktrees_base: str | Path) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.worktrees_base = Path(worktrees_base).resolve()
+        self.worktrees_base.mkdir(parents=True, exist_ok=True)
+        if not (self.repo_root / ".git").exists():
+            raise ValueError(f"Not a git repository: {self.repo_root}")
+
+    def _run_git(self, args: list[str], cwd: Optional[Path] = None) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd or self.repo_root),
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        return proc.stdout.strip()
+
+    def current_head(self) -> str:
+        return self._run_git(["rev-parse", "HEAD"])
+
+    def create(self, task_id: str, base_ref: str = "HEAD") -> WorktreeHandle:
+        safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in task_id)
+        branch = f"agent/wt-{safe_id}"
+        wt_path = self.worktrees_base / safe_id
+        if wt_path.exists():
+            self.remove(WorktreeHandle(safe_id, branch, wt_path, ""))
+
+        base_commit = self._run_git(["rev-parse", base_ref])
+        self._run_git(["worktree", "add", "-b", branch, str(wt_path), base_commit])
+        return WorktreeHandle(
+            task_id=safe_id,
+            branch_name=branch,
+            path=wt_path,
+            base_commit=base_commit,
+        )
+
+    def touched_files(self, handle: WorktreeHandle) -> list[str]:
+        out = self._run_git(["diff", "--name-only", handle.base_commit], cwd=handle.path)
+        untracked = self._run_git(
+            ["ls-files", "--others", "--exclude-standard"], cwd=handle.path
+        )
+        files = {line.strip() for line in (out + "\n" + untracked).splitlines() if line.strip()}
+        return sorted(files)
+
+    def export_patch(self, handle: WorktreeHandle) -> str:
+        return self._run_git(["diff", handle.base_commit], cwd=handle.path)
+
+    def commit_all(self, handle: WorktreeHandle, message: str) -> Optional[str]:
+        status = self._run_git(["status", "--porcelain"], cwd=handle.path)
+        if not status:
+            return None
+        self._run_git(["add", "-A"], cwd=handle.path)
+        self._run_git(
+            ["-c", "user.name=MiniCodingAgent", "-c", "user.email=agent@local", "commit", "-m", message],
+            cwd=handle.path,
+        )
+        return self._run_git(["rev-parse", "HEAD"], cwd=handle.path)
+
+    def remove(self, handle: WorktreeHandle, delete_branch: bool = False) -> None:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(handle.path)],
+            cwd=str(self.repo_root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if handle.path.exists():
+            shutil.rmtree(handle.path, ignore_errors=True)
+        subprocess.run(
+            ["git", "worktree", "prune"],
+            cwd=str(self.repo_root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if delete_branch:
+            subprocess.run(
+                ["git", "branch", "-D", handle.branch_name],
+                cwd=str(self.repo_root),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+```
+
+### 15.4.2 实战：确定性合并门禁（`merge_gate.py`）
+
+当并发 Coder 各自完成任务并返回 `WorktreeHandle` 时，千万不要盲目逐个 `git merge`。合并门禁严格执行三道确定性关卡：
+1. **文件集合重叠检查（Overlap Check）**：若两个子任务修改了同一个文件（特别是同一段行号），提前标记为潜在冲突。
+2. **临时集成工作区试合并（Dry-Run Merge in Staging Worktree）**：在专用 `staging` 工作区里逐个合入分支；任何文本冲突立刻回滚 `git merge --abort` 并升级给父 Agent 或 HITL。
+3. **语义冲突检测（Full Test Suite Gate）**：即使两份代码修改了完全不同的文件（Git 无文本冲突），A 改了函数签名、B 调用了旧签名，依然会发生**语义冲突**。只有全量测试套件在集成工作区真正跑绿，才允许推进主分支指针。
+
+```python
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+
+@dataclass(frozen=True)
+class MergeGateResult:
+    ok: bool
+    merged_branches: list[str] = field(default_factory=list)
+    conflicting_branch: Optional[str] = None
+    overlapping_files: list[str] = field(default_factory=list)
+    test_exit_code: Optional[int] = None
+    reason: str = ""
+
+
+class DeterministicMergeGate:
+    """Validates branch merges in an isolated staging worktree before updating main."""
+
+    def __init__(self, repo_root: str | Path, staging_dir: str | Path) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.staging_dir = Path(staging_dir).resolve()
+
+    def _git(self, args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args], cwd=str(cwd), text=True, capture_output=True
+        )
+
+    def detect_overlaps(self, file_map: dict[str, list[str]]) -> list[str]:
+        seen: dict[str, int] = {}
+        for files in file_map.values():
+            for f in set(files):
+                seen[f] = seen.get(f, 0) + 1
+        return sorted(f for f, cnt in seen.items() if cnt > 1)
+
+    def try_integrate(
+        self,
+        base_commit: str,
+        branches: list[str],
+        file_map: dict[str, list[str]],
+        run_tests: Callable[[Path], int],
+    ) -> MergeGateResult:
+        overlaps = self.detect_overlaps(file_map)
+
+        # Prepare clean detached staging worktree
+        if self.staging_dir.exists():
+            self._git(["worktree", "remove", "--force", str(self.staging_dir)], self.repo_root)
+        add_res = self._git(
+            ["worktree", "add", "--detach", str(self.staging_dir), base_commit],
+            self.repo_root,
+        )
+        if add_res.returncode != 0:
+            return MergeGateResult(False, reason=f"Failed to create staging worktree: {add_res.stderr}")
+
+        merged: list[str] = []
+        try:
+            for br in branches:
+                res = self._git(
+                    [
+                        "-c", "user.name=MergeGate", "-c", "user.email=gate@local",
+                        "merge", "--no-ff", "--no-edit", br,
+                    ],
+                    self.staging_dir,
+                )
+                if res.returncode != 0:
+                    self._git(["merge", "--abort"], self.staging_dir)
+                    return MergeGateResult(
+                        ok=False,
+                        merged_branches=merged,
+                        conflicting_branch=br,
+                        overlapping_files=overlaps,
+                        reason=f"Git merge conflict on branch {br}",
+                    )
+                merged.append(br)
+
+            # Run full test suite to catch semantic conflicts (clean merge, broken contract)
+            exit_code = run_tests(self.staging_dir)
+            if exit_code != 0:
+                return MergeGateResult(
+                    ok=False,
+                    merged_branches=merged,
+                    overlapping_files=overlaps,
+                    test_exit_code=exit_code,
+                    reason=f"Integration test suite failed (exit_code={exit_code})",
+                )
+
+            return MergeGateResult(
+                ok=True,
+                merged_branches=merged,
+                overlapping_files=overlaps,
+                test_exit_code=0,
+                reason="All branches merged cleanly and passed verification gate.",
+            )
+        finally:
+            self._git(["worktree", "remove", "--force", str(self.staging_dir)], self.repo_root)
+```
+
+## 15.5 分层预算池与级联取消树 {#sec-ch15-budget}
+
+没有分层预算控制的并发子 Agent，就是一台自动烧钱机：只要父 Agent 一次性派发 4 个子任务，每个子任务各自重试 10 轮，费用瞬间翻 40 倍。此外，如果用户在前端点击了“停止生成”，或者全局超时到达，**必须把取消信号沿着整棵任务树级联传播下去**，不能让孤儿线程在后台继续偷偷调 LLM API 和改文件。
+
+@fig-budget-cancellation-tree 展示了 **父保留配额（Parent Reserve）** 与 **自顶向下优雅排空（Graceful Drain → Partial Artifact Flush → Cancelled）** 的标准模型。
+
+![分层预算配额分配与级联取消树](../../figures/ch15/fig-15-03-budget-cancellation-tree.jpg){#fig-budget-cancellation-tree}
+
+### 15.5.1 实战：线程安全分层预算与取消上下文（`budget_tree.py`）
+
+```python
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from typing import Optional
+
+
+class BudgetExceededError(RuntimeError):
+    pass
+
+
+class CancelledError(RuntimeError):
+    pass
+
+
+class CancelContext:
+    """Thread-safe hierarchical cancellation signal with optional deadline."""
+
+    def __init__(
+        self,
+        parent: Optional["CancelContext"] = None,
+        deadline_sec: Optional[float] = None,
+    ) -> None:
+        self._parent = parent
+        self._event = threading.Event()
+        self._reason: Optional[str] = None
+        self._deadline = (time.monotonic() + deadline_sec) if deadline_sec is not None else None
+        if parent is not None and parent._deadline is not None:
+            if self._deadline is None or parent._deadline < self._deadline:
+                self._deadline = parent._deadline
+
+    def cancel(self, reason: str = "cancelled_by_parent") -> None:
+        if not self._event.is_set():
+            self._reason = reason
+            self._event.set()
+
+    def is_cancelled(self) -> bool:
+        if self._event.is_set():
+            return True
+        if self._parent is not None and self._parent.is_cancelled():
+            return True
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            self.cancel("deadline_exceeded")
+            return True
+        return False
+
+    @property
+    def reason(self) -> Optional[str]:
+        if self._reason:
+            return self._reason
+        if self._parent is not None and self._parent.is_cancelled():
+            return self._parent.reason or "cancelled_by_parent"
+        return None
+
+    def raise_if_cancelled(self) -> None:
+        if self.is_cancelled():
+            raise CancelledError(self.reason or "cancelled")
+
+
+@dataclass
+class BudgetSnapshot:
+    limit_tokens: int
+    reserved_tokens: int
+    consumed_tokens: int
+
+    @property
+    def available_tokens(self) -> int:
+        return max(0, self.limit_tokens - self.reserved_tokens - self.consumed_tokens)
+
+
+class HierarchicalBudget:
+    """Thread-safe token budget supporting reserve-for-parent and child carving."""
+
+    def __init__(self, limit_tokens: int, parent: Optional["HierarchicalBudget"] = None) -> None:
+        self._limit = limit_tokens
+        self._parent = parent
+        self._reserved_for_children = 0
+        self._consumed_self = 0
+        self._lock = threading.Lock()
+
+    def carve_child(self, max_tokens: int) -> "HierarchicalBudget":
+        with self._lock:
+            avail = self._limit - self._reserved_for_children - self._consumed_self
+            if max_tokens <= 0 or max_tokens > avail:
+                raise BudgetExceededError(
+                    f"Cannot carve {max_tokens} tokens; only {avail} available."
+                )
+            self._reserved_for_children += max_tokens
+            return HierarchicalBudget(limit_tokens=max_tokens, parent=self)
+
+    def consume(self, tokens: int) -> None:
+        if tokens < 0:
+            raise ValueError("tokens must be non-negative")
+        with self._lock:
+            if self._consumed_self + self._reserved_for_children + tokens > self._limit:
+                raise BudgetExceededError(
+                    f"Token budget exceeded: limit={self._limit}, requested={tokens}"
+                )
+            self._consumed_self += tokens
+
+    def release_unused_to_parent(self) -> int:
+        """Called in finally-block when child finishes; returns unused quota."""
+        with self._lock:
+            unused = max(0, self._limit - self._consumed_self - self._reserved_for_children)
+            self._limit -= unused
+        if self._parent is not None and unused > 0:
+            with self._parent._lock:
+                self._parent._reserved_for_children -= unused
+        return unused
+
+    def snapshot(self) -> BudgetSnapshot:
+        with self._lock:
+            return BudgetSnapshot(
+                limit_tokens=self._limit,
+                reserved_tokens=self._reserved_for_children,
+                consumed_tokens=self._consumed_self,
+            )
+```
+
+这里有两个非常漂亮的细节：
+1. **父节点永远保留聚合预算（Parent Reserve）**：例如会话总预算 100k，父编排器先保留 20k 给自己汇总、读信封和做合并决策，最多只把 80k 切给子 Agent。否则子 Agent 把钱花光了，父 Agent 连一句最终总结都生成不出来。
+2. **`release_unused_to_parent()` 自动归还**：子任务 A 预计需要 40k 但实际只花了 12k 就搞定了，结束时在 `finally` 里把 28k 自动退回父预算池，供后续 Verifier 或重试分支使用。
+
+## 15.6 实战：受控并发子 Agent 调度池（`subagent_pool.py`） {#sec-ch15-pool}
+
+下面将角色权限、结果信封、`CancelContext`、`HierarchicalBudget` 与 `GitWorktreeManager` 组装为 `SubAgentPoolV6`。它强制执行 **最大并发度上限（`max_workers`）**、**统一异常兜底（单个子 Agent 崩溃绝不拖垮整个池）** 和 **确定性清理（`finally` 中归还预算并记录产物）**。
+
+```python
+from __future__ import annotations
+
+import concurrent.futures
+import time
+from typing import Callable, Optional
+
+from subagent_protocol import (
+    ResultEnvelope,
+    SubAgentRole,
+    SubAgentStatus,
+    SubAgentTaskSpec,
+    role_tool_allowlist,
+)
+from budget_tree import BudgetExceededError, CancelContext, CancelledError, HierarchicalBudget
+
+
+WorkerFn = Callable[
+    [SubAgentTaskSpec, frozenset[str], HierarchicalBudget, CancelContext],
+    ResultEnvelope,
+]
+
+
+class SubAgentPoolV6:
+    """Bounded concurrent orchestrator enforcing budgets, cancellation, and envelopes."""
+
+    def __init__(self, max_workers: int = 3) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be >= 1")
+        self.max_workers = max_workers
+
+    def run_batch(
+        self,
+        tasks: list[SubAgentTaskSpec],
+        parent_budget: HierarchicalBudget,
+        parent_cancel: CancelContext,
+        worker_fn: WorkerFn,
+        fail_fast: bool = False,
+    ) -> list[ResultEnvelope]:
+        results: dict[str, ResultEnvelope] = {}
+        child_contexts: dict[str, CancelContext] = {}
+
+        def _execute_one(spec: SubAgentTaskSpec) -> ResultEnvelope:
+            t0 = time.monotonic()
+            allowlist = role_tool_allowlist(spec.role)
+            child_cancel = CancelContext(
+                parent=parent_cancel, deadline_sec=spec.time_budget_sec
+            )
+            child_contexts[spec.task_id] = child_cancel
+            try:
+                child_cancel.raise_if_cancelled()
+                child_budget = parent_budget.carve_child(spec.token_budget)
+            except BudgetExceededError as exc:
+                return ResultEnvelope(
+                    task_id=spec.task_id,
+                    role=spec.role,
+                    status=SubAgentStatus.BUDGET_EXCEEDED,
+                    summary="Skipped before start due to insufficient parent token budget.",
+                    elapsed_sec=time.monotonic() - t0,
+                    error_reason=str(exc),
+                )
+            except CancelledError as exc:
+                return ResultEnvelope(
+                    task_id=spec.task_id,
+                    role=spec.role,
+                    status=SubAgentStatus.CANCELLED,
+                    summary="Cancelled before execution started.",
+                    elapsed_sec=time.monotonic() - t0,
+                    error_reason=str(exc),
+                )
+
+            try:
+                env = worker_fn(spec, allowlist, child_budget, child_cancel)
+                return env
+            except CancelledError as exc:
+                status = (
+                    SubAgentStatus.TIMED_OUT
+                    if "deadline" in str(exc)
+                    else SubAgentStatus.CANCELLED
+                )
+                return ResultEnvelope(
+                    task_id=spec.task_id,
+                    role=spec.role,
+                    status=status,
+                    summary="Sub-agent drained and stopped cleanly upon cancellation signal.",
+                    tokens_consumed=child_budget.snapshot().consumed_tokens,
+                    elapsed_sec=time.monotonic() - t0,
+                    error_reason=str(exc),
+                )
+            except BudgetExceededError as exc:
+                return ResultEnvelope(
+                    task_id=spec.task_id,
+                    role=spec.role,
+                    status=SubAgentStatus.BUDGET_EXCEEDED,
+                    summary="Sub-agent hit its allocated token quota and terminated.",
+                    tokens_consumed=child_budget.snapshot().consumed_tokens,
+                    elapsed_sec=time.monotonic() - t0,
+                    error_reason=str(exc),
+                )
+            except Exception as exc:
+                return ResultEnvelope(
+                    task_id=spec.task_id,
+                    role=spec.role,
+                    status=SubAgentStatus.FAILED,
+                    summary="Sub-agent failed with unhandled exception.",
+                    tokens_consumed=child_budget.snapshot().consumed_tokens,
+                    elapsed_sec=time.monotonic() - t0,
+                    error_reason=f"{type(exc).__name__}: {exc}",
+                )
+            finally:
+                child_budget.release_unused_to_parent()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            future_map = {pool.submit(_execute_one, spec): spec for spec in tasks}
+            for fut in concurrent.futures.as_completed(future_map):
+                spec = future_map[fut]
+                env = fut.result()
+                results[spec.task_id] = env
+                if fail_fast and env.status != SubAgentStatus.SUCCEEDED:
+                    parent_cancel.cancel(reason=f"fail_fast_triggered_by_{spec.task_id}")
+                    for cid, cctx in child_contexts.items():
+                        if cid != spec.task_id:
+                            cctx.cancel(reason="sibling_failed")
+
+        # Preserve original task ordering for deterministic parent consumption
+        return [results[spec.task_id] for spec in tasks]
+```
+
+注意最后一行：`return [results[spec.task_id] for spec in tasks]`。尽管子 Agent 是并发完成的，但返回给父 Agent 的结果信封列表严格按**输入任务顺序**排列。这既保证了测试的可重放性，也能提高第 11 章 KV Cache 的前缀稳定性。
+
+## 15.7 工程案例：并发重构三模块的真实收益与踩坑复盘 {#sec-ch15-case}
+
+在一次真实的微服务 SDK 升级任务中，我们需要同时把 `service-auth`、`service-billing`、`service-notify` 三个目录里的旧版 HTTP 客户端替换为带超时和重试的新版封装。早期直接让 3 个 Coder 并发修改主工作区时，先后踩了三个极具代表性的坑：
+
+1. **共享锁文件踩踏**：三个子任务各自触发了包管理器检查，并发修改了根目录的 `pyproject.toml` 和 `poetry.lock`，直接导致校验失败。
+   - **修复方案**：在 `SubAgentTaskSpec.forbidden_paths` 中把根目录锁文件与 CI 配置列为只读保护路径，规定子 Coder 只能修改各自模块子目录；若确实需要新增依赖，必须在 `key_findings` 中上报给父编排器统一执行一次。
+2. **Verifier“帮倒忙”**：初期曾把 Verifier 和 Coder 的工具列表合并成一个通用角色。一次 `service-billing` 的重试测试因为 Mock 写错了而失败，模型竟然直接把测试断言 `assert retry_count == 3` 改成了 `assert retry_count >= 1`，然后自信满满地汇报“全部测试通过”。
+   - **修复方案**：严格实施 `role_tool_allowlist(SubAgentRole.VERIFIER)` 物理只读隔离，并在合并门禁里增加一条规则：凡是 Coder 修改了 `tests/` 下已有断言行的补丁，自动标记为需人工复核（R3 HITL）。
+3. **LLM API 并发限流雪崩（429 Storm）**：初期把 `max_workers` 开到了 8，结果 8 个子 Agent 同时发起长上下文流式请求，瞬间打爆公司网关的 TPM（Tokens Per Minute）限流，所有任务同时退避重试，壁钟时间反而比单 Agent 更长。
+   - **修复方案**：将默认并发度收敛为 `max_workers=3`，并在模型客户端层引入全进程共享的令牌桶限流器与指数抖动退避（Exponential Backoff + Jitter）。
+
+
+## 15.8 实战：依赖 DAG 拓扑调度器（`dag_scheduler.py`） {#sec-ch15-dag}
+
+在实际开发任务里，子 Agent 之间很少是完全扁平的“一批并发跑完”。更典型的工程编排是一个 **分阶段有向无环图（DAG）**：例如第 1 层同时派出 2 个 `Explorer` 各自查清 `auth` 和 `billing` 模块；第 2 层等两个 `Explorer` 都返回结构化信封后，再根据依赖关系同时派出 2 个独立 `worktree` 的 `Coder`；第 3 层等合并门禁通过后，再派出 1 个只读 `Verifier` 执行全链路验收测试。
+
+如果硬编码多层嵌套 `run_batch()`，很快就会变成难以维护的回调地狱；而引入一个轻量的拓扑分层调度器（Wave-Based DAG Scheduler），既能保证**零环路死锁**（启动前做 Kahn 拓扑校验），又能自动最大化每一波（Wave）的并发度。
+
+```python
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Callable
+
+from subagent_protocol import ResultEnvelope, SubAgentStatus, SubAgentTaskSpec
+from budget_tree import CancelContext, HierarchicalBudget
+from subagent_pool import SubAgentPoolV6, WorkerFn
+
+
+@dataclass(frozen=True)
+class DagNode:
+    spec: SubAgentTaskSpec
+    depends_on: tuple[str, ...] = ()
+
+
+@dataclass
+class DagExecutionReport:
+    waves_executed: list[list[str]] = field(default_factory=list)
+    envelopes: dict[str, ResultEnvelope] = field(default_factory=dict)
+    skipped_due_to_upstream: list[str] = field(default_factory=list)
+
+    @property
+    def all_succeeded(self) -> bool:
+        if self.skipped_due_to_upstream:
+            return False
+        return all(e.status == SubAgentStatus.SUCCEEDED for e in self.envelopes.values())
+
+
+def build_execution_waves(nodes: list[DagNode]) -> list[list[DagNode]]:
+    """Topologically group DAG nodes into parallel execution waves; reject cycles."""
+    node_map: dict[str, DagNode] = {}
+    for n in nodes:
+        if n.spec.task_id in node_map:
+            raise ValueError(f"Duplicate DAG node task_id: {n.spec.task_id}")
+        node_map[n.spec.task_id] = n
+
+    indegree: dict[str, int] = {tid: 0 for tid in node_map}
+    dependents: dict[str, list[str]] = {tid: [] for tid in node_map}
+
+    for tid, node in node_map.items():
+        for dep in node.depends_on:
+            if dep not in node_map:
+                raise ValueError(f"Node '{tid}' depends on unknown task_id '{dep}'")
+            indegree[tid] += 1
+            dependents[dep].append(tid)
+
+    ready = deque(sorted(tid for tid, deg in indegree.items() if deg == 0))
+    waves: list[list[DagNode]] = []
+    visited = 0
+
+    while ready:
+        current_layer = list(ready)
+        ready.clear()
+        waves.append([node_map[tid] for tid in current_layer])
+        visited += len(current_layer)
+        next_ready: list[str] = []
+        for tid in current_layer:
+            for child in dependents[tid]:
+                indegree[child] -= 1
+                if indegree[child] == 0:
+                    next_ready.append(child)
+        for tid in sorted(next_ready):
+            ready.append(tid)
+
+    if visited != len(node_map):
+        raise ValueError("Cycle detected in sub-agent task DAG!")
+
+    return waves
+
+
+def execute_dag(
+    nodes: list[DagNode],
+    pool: SubAgentPoolV6,
+    parent_budget: HierarchicalBudget,
+    parent_cancel: CancelContext,
+    worker_fn: WorkerFn,
+    context_injector: Callable[[SubAgentTaskSpec, list[ResultEnvelope]], SubAgentTaskSpec] | None = None,
+) -> DagExecutionReport:
+    """Execute DAG wave-by-wave, passing upstream envelopes and skipping blocked descendants."""
+    waves = build_execution_waves(nodes)
+    report = DagExecutionReport()
+
+    for wave in waves:
+        runnable: list[SubAgentTaskSpec] = []
+        for node in wave:
+            upstream_envs = [report.envelopes[d] for d in node.depends_on if d in report.envelopes]
+            upstream_ok = all(
+                (d in report.envelopes and report.envelopes[d].status == SubAgentStatus.SUCCEEDED)
+                for d in node.depends_on
+            )
+            if not upstream_ok:
+                report.skipped_due_to_upstream.append(node.spec.task_id)
+                report.envelopes[node.spec.task_id] = ResultEnvelope(
+                    task_id=node.spec.task_id,
+                    role=node.spec.role,
+                    status=SubAgentStatus.CANCELLED,
+                    summary="Skipped because one or more upstream DAG dependencies did not succeed.",
+                    error_reason="upstream_dependency_failed",
+                )
+                continue
+
+            spec = node.spec
+            if context_injector is not None and upstream_envs:
+                spec = context_injector(spec, upstream_envs)
+            runnable.append(spec)
+
+        if runnable:
+            report.waves_executed.append([s.task_id for s in runnable])
+            batch_envs = pool.run_batch(runnable, parent_budget, parent_cancel, worker_fn)
+            for env in batch_envs:
+                report.envelopes[env.task_id] = env
+
+    return report
+```
+
+这段代码的三个工程细节非常值得收藏：
+- **启动前环路检测**：一旦父编排器在规划时不小心写出了 `A 依赖 B、B 依赖 A` 的循环依赖，调度器会在消耗 1 个 Token 之前直接抛错拦截。
+- **下游自动跳过（Upstream Failure Propagation）**：如果 `Explorer-auth` 失败了，依赖它的 `Coder-auth` 会被自动标记为 `CANCELLED (upstream_dependency_failed)`，而**不会**盲目在缺失信息的情况下瞎写代码；与此同时，与它毫无依赖关系的 `Coder-billing` 仍然可以继续正常完成！
+- **确定性层内排序**：`sorted(next_ready)` 确保同一张 DAG 每次分组和执行顺序完全稳定，极大方便了日志对比与回归测试。
+
+## 15.9 实战：跨子 Agent 共享令牌桶限流器（`shared_rate_limiter.py`） {#sec-ch15-ratelimit}
+
+在第 15.7 节的真实复盘里我们看到，当并发数提高后，最先被打爆的往往不是本地 CPU，而是上游 LLM API 网关的 **RPM（每分钟请求数）** 和 **TPM（每分钟 Token 数）**。如果每个子 Agent 各自独立重试，很快会陷入“同时触发 429 → 同时等 2 秒 → 同时重发 → 再次同时触发 429”的 **惊群效应（Thundering Herd）**。
+
+正确的工程做法是在父进程内实例化**唯一一个线程安全的共享双桶限流器（RPM + TPM Token Bucket）**，所有子 Agent 在调用 LLM 之前都必须先向它预申请额度，并在收到真实 `429` 时通过全局退避冷却窗通知所有兄弟线程减速。
+
+```python
+from __future__ import annotations
+
+import random
+import threading
+import time
+from typing import Optional
+
+
+class SharedRateLimiter:
+    """Process-wide thread-safe dual token bucket (RPM + TPM) with global 429 cooldown."""
+
+    def __init__(self, rpm_limit: int = 60, tpm_limit: int = 120_000) -> None:
+        if rpm_limit <= 0 or tpm_limit <= 0:
+            raise ValueError("rpm_limit and tpm_limit must be positive")
+        self.rpm_capacity = float(rpm_limit)
+        self.tpm_capacity = float(tpm_limit)
+        self._rpm_tokens = float(rpm_limit)
+        self._tpm_tokens = float(tpm_limit)
+        self._rpm_refill_per_sec = rpm_limit / 60.0
+        self._tpm_refill_per_sec = tpm_limit / 60.0
+        self._last_refill = time.monotonic()
+        self._cooldown_until = 0.0
+        self._lock = threading.Lock()
+
+    def _refill_locked(self, now: float) -> None:
+        dt = max(0.0, now - self._last_refill)
+        self._last_refill = now
+        self._rpm_tokens = min(self.rpm_capacity, self._rpm_tokens + dt * self._rpm_refill_per_sec)
+        self._tpm_tokens = min(self.tpm_capacity, self._tpm_tokens + dt * self._tpm_refill_per_sec)
+
+    def acquire(
+        self,
+        estimated_tokens: int,
+        timeout_sec: Optional[float] = 60.0,
+    ) -> bool:
+        """Block until both 1 request slot and `estimated_tokens` are available."""
+        req_tok = min(float(max(1, estimated_tokens)), self.tpm_capacity)
+        deadline = (time.monotonic() + timeout_sec) if timeout_sec is not None else None
+
+        while True:
+            wait_sec = 0.0
+            with self._lock:
+                now = time.monotonic()
+                self._refill_locked(now)
+                if now < self._cooldown_until:
+                    wait_sec = self._cooldown_until - now
+                elif self._rpm_tokens >= 1.0 and self._tpm_tokens >= req_tok:
+                    self._rpm_tokens -= 1.0
+                    self._tpm_tokens -= req_tok
+                    return True
+                else:
+                    need_rpm = max(0.0, 1.0 - self._rpm_tokens) / self._rpm_refill_per_sec
+                    need_tpm = max(0.0, req_tok - self._tpm_tokens) / self._tpm_refill_per_sec
+                    wait_sec = max(need_rpm, need_tpm, 0.05)
+
+            if deadline is not None and time.monotonic() + wait_sec > deadline:
+                return False
+            time.sleep(min(wait_sec, 1.0))
+
+    def record_actual_usage(self, estimated_tokens: int, actual_tokens: int) -> None:
+        """Adjust bucket after response returns exact token usage."""
+        delta = float(actual_tokens - estimated_tokens)
+        if delta == 0:
+            return
+        with self._lock:
+            self._refill_locked(time.monotonic())
+            self._tpm_tokens = max(0.0, min(self.tpm_capacity, self._tpm_tokens - delta))
+
+    def notify_rate_limited(self, retry_after_sec: Optional[float] = None, attempt: int = 1) -> float:
+        """Set a shared jittered cooldown window to stop thundering-herd retries."""
+        base = retry_after_sec if retry_after_sec is not None else min(30.0, 1.5 * (2 ** min(attempt, 4)))
+        jittered = base * random.uniform(0.85, 1.25)
+        with self._lock:
+            target = time.monotonic() + jittered
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+        return jittered
+```
+
+## 15.10 递归派发护栏：防“子生孙、孙无穷尽”的失控爆炸 {#sec-ch15-recursion}
+
+如果你允许子 Agent 再调用 `spawn_subagent` 工具，一定要在上线第一天就焊死两道硬护栏，否则一个困惑的模型可能会疯狂套娃派发子任务，30 秒内就把团队整月的预算烧穿：
+
+1. **最大派生深度（`max_depth`）**：在 Mini Coding Agent v6 中，默认设为 **`max_depth = 1`**（只允许根编排器派发一层子 Agent，禁止子 Agent 继续派生孙 Agent）。即便在极少数超大型重构场景放宽到 `2`，也必须强制叶子节点移除 `spawn_subagent` 工具定义。
+2. **全局总派生次数上限（`max_total_spawns`）**：除了 Token 预算，再卡一道会话级总派生计数（例如单会话最多创建 `8` 个子 Agent）。哪怕每个子任务都很短、很便宜，也能阻止模型陷入“不断派发无意义检查员”的活锁。
+
+### 15.10.1 实战：派发守卫与死锁检测（`spawn_guard.py`）
+
+```python
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+
+
+class SpawnPolicyError(RuntimeError):
+    """Raised when a sub-agent spawn violates depth, count, or duplicate-objective guards."""
+
+
+@dataclass(frozen=True)
+class SpawnLimits:
+    max_depth: int = 1
+    max_total_spawns: int = 8
+    max_active_concurrent: int = 3
+
+
+class SpawnGuard:
+    """Thread-safe guard preventing recursive fork bombs and duplicate sub-agent loops."""
+
+    def __init__(self, limits: SpawnLimits | None = None) -> None:
+        self.limits = limits or SpawnLimits()
+        self._total_spawned = 0
+        self._active = 0
+        self._seen_objectives: set[str] = set()
+        self._lock = threading.Lock()
+
+    def _norm_objective(self, role: str, objective: str) -> str:
+        return f"{role.strip().lower()}::{' '.join(objective.strip().lower().split())}"
+
+    def authorize_spawn(self, parent_depth: int, role: str, objective: str) -> int:
+        child_depth = parent_depth + 1
+        key = self._norm_objective(role, objective)
+        with self._lock:
+            if child_depth > self.limits.max_depth:
+                raise SpawnPolicyError(
+                    f"Spawn depth {child_depth} exceeds max_depth={self.limits.max_depth}"
+                )
+            if self._total_spawned >= self.limits.max_total_spawns:
+                raise SpawnPolicyError(
+                    f"Total sub-agent spawns reached limit={self.limits.max_total_spawns}"
+                )
+            if self._active >= self.limits.max_active_concurrent:
+                raise SpawnPolicyError(
+                    f"Active sub-agents reached limit={self.limits.max_active_concurrent}"
+                )
+            if key in self._seen_objectives:
+                raise SpawnPolicyError(
+                    f"Duplicate sub-agent objective blocked for role={role}: '{objective[:80]}'"
+                )
+            self._total_spawned += 1
+            self._active += 1
+            self._seen_objectives.add(key)
+            return child_depth
+
+    def mark_finished(self) -> None:
+        with self._lock:
+            self._active = max(0, self._active - 1)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "total_spawned": self._total_spawned,
+                "active": self._active,
+                "unique_objectives": len(self._seen_objectives),
+            }
+```
+
+## 15.11 跨子 Agent 可观测性与成本归因树 {#sec-ch15-observability}
+
+单 Agent 排查问题只要顺序翻一条时间线就够了；并发多 Agent 排查问题如果还用纯文本 `print` 日志，3 个线程的输出交织在一起，根本分不清哪行报错属于哪个 `worktree`。
+
+在 Mini Coding Agent v6 中，所有日志与指标都必须绑定三元链路上下文：
+- **`trace_id`**：整次用户任务全局唯一。
+- **`span_id`**：每个子 Agent 的单次运行实例唯一。
+- **`parent_span_id`**：指向创建它的父编排器 Span。
+
+当某次任务花了 \$2.40 却最终在合并门禁失败时，你只需按 `parent_span_id` 聚合成一张**成本归因树（Cost Attribution Tree）**，就能在 3 秒内看清真相——究竟是 `Explorer-billing` 过度搜索烧掉了 \$1.60，还是 `Coder-auth` 反复跑测试重试了 9 轮。
+
+### 15.11.1 并发子 Agent 的六条反模式清单
+
+在落地多 Agent 协作系统时，团队最容易掉进下面六个看起来很美、实则极其昂贵的陷阱：
+
+| 反模式 | 典型症状 | 正确的 v6 工程替代 |
+| :--- | :--- | :--- |
+| **1. 角色扮演圆桌会议** | 架构师、产品、开发、测试四个人互相聊天 20 轮不干活 | 主从星型编排 + 严格 `ResultEnvelope` |
+| **2. 共享可变工作区** | 多个 Coder 同时写同一个目录，文件相互覆盖 | 每个 Coder 独占一个 `git worktree` |
+| **3. 原始日志直传父窗口** | 子 Agent 把 50KB `pytest` 报错全量贴回父上下文 | 上下文防火墙：全文存 CAS Blob，信封仅传摘要与引用 |
+| **4. 全员上帝权限** | Verifier 也拥有写文件工具，测试不过就改弱断言 | `role_tool_allowlist()` 代码级硬隔离 |
+| **5. 无保留预算池** | 子任务花光 100% 预算，父 Agent 无钱汇总 | `HierarchicalBudget` 强制预留 `Parent Reserve` |
+| **6. 忽略网关限流** | 盲目拉满 `max_workers=10`，引发 429 重试风暴 | 进程级共享 RPM/TPM 双桶 `SharedRateLimiter` |
+
+## 15.12 子 Agent 并发与协作选型 FAQ {#sec-ch15-faq}
+
+1. **“既然 `git worktree` 这么好用，能不能直接给 `Explorer` 只读子 Agent 也各建一个？”**
+   **不需要。** `Explorer` 只有只读工具，没有任何写副作用；让 3 个 `Explorer` 直接并发读取同一份基线目录既零磁盘开销，又能最大化操作系统页缓存（OS Page Cache）的命中率。只对需要写文件的 `Coder` 和需要隔离临时产物的 `Verifier` 分配独立 `worktree`。
+2. **“如果两个 `Coder` 子任务都修改了同一个文件的不同函数，合并门禁报冲突了怎么办？”**
+   首先看冲突类型：如果是 Git 可自动合并的非重叠行（Clean 3-Way Merge），合并门禁会放行并交由全量测试套件裁决；如果是同一行重叠冲突，**不要自动选 `ours` 或 `theirs`**——正确的做法是将冲突双方分支名、冲突 hunk 和两份 `summary` 打包回父编排器，由父 Agent 决定是串行重做第二个补丁，还是直接升级给人类审查。
+3. **“单机版用 `ThreadPoolExecutor`，以后上云端需要改成 Celery / Temporal / K8s Job 吗？”**
+   **接口完全兼容。** 我们设计的 `SubAgentTaskSpec` 与 `ResultEnvelope` 都是纯可序列化的冻结数据类（Frozen Dataclass），零内存指针依赖。把底层的 `_execute_one` 从本地线程提交替换成向消息队列发送任务并等待回执，父编排器、DAG 调度器、预算树和合并门禁几乎一行都不用改。
+4. **“子 Agent 运行期间发现需要人类审批 R3/R4 操作怎么办？”**
+   **不要在子线程里傻等几个小时。** 应立即保存子 Agent 检查点（第 14 章），释放本地线程池槽位，并在父编排器中将对应 `DagNode` 标记为 `WAITING_APPROVAL`；这样不会因为一个被人类搁置的审批卡片堵死整个并发池的其他健康子任务。
+
+## 15.13 真实工程收益估算：什么时候并行才真正划算？ {#sec-ch15-roi}
+
+可以用一个简洁的 **Amdahl 定律近似模型** 来评估把串行任务改造成 v6 并发究竟能省多少时间。假设一个重构任务总工作量为 $T = 12$ 分钟，其中：
+- 不可并行的串行部分（需求理解、制定计划、合并门禁、最终全量验收）占 $s = 30\%$（约 3.6 分钟）；
+- 可并行的独立模块探索与修改占 $1 - s = 70\%$（约 8.4 分钟）。
+
+若拆分为 $N = 3$ 个并发子 Agent，并扣除每个子任务的冷启动与信封汇总协调税（假设每并发分支增加 $c = 0.6$ 分钟）：
+$$T_{\text{parallel}}(N=3) = 3.6 + \frac{8.4}{3} + 0.6 = 7.0\text{ 分钟}$$
+相对串行加速比约 **1.71×**；而如果你继续盲目拆到 $N=6$（前提是模块真能拆那么细），并发计算项虽降到 $1.4$ 分钟，但协调税和合并冲突风险翻倍，总耗时反而可能回弹甚至超过 $7.5$ 分钟。这再次印证了本书的工程直觉：**Coding Agent 的最优并发度通常落在 2–4 之间，而不是越大越好。**
+
+## 15.14 实战：合并冲突诊断摘要生成器（`conflict_report.py`） {#sec-ch15-conflict-report}
+
+当 `DeterministicMergeGate` 遇到文本冲突或语义冲突退回时，直接把几千行混乱的 `pytest` 输出或 Git stderr 塞给父 Agent 只会浪费 Token。下面这个轻量助手会提取出精炼的冲突文件清单、冲突块（conflict markers）预览以及推荐修复动作，让父编排器能立刻做出理性决策。
+
+```python
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class ConflictSummary:
+    branch_a: str
+    branch_b: str
+    conflict_files: list[str] = field(default_factory=list)
+    hunk_count: int = 0
+    recommended_action: str = "escalate_to_hitl"
+    short_note: str = ""
+
+    def to_prompt_block(self) -> str:
+        lines = [
+            f"[MERGE CONFLICT] {self.branch_a} <-> {self.branch_b}",
+            f"Files ({len(self.conflict_files)}): {', '.join(self.conflict_files[:10])}",
+            f"Conflict hunks: {self.hunk_count}",
+            f"Recommended action: {self.recommended_action}",
+        ]
+        if self.short_note:
+            lines.append(f"Note: {self.short_note}")
+        return "\n".join(lines)
+
+
+_CONFLICT_MARKER_RE = re.compile(r"^<<<<<<<\s", re.MULTILINE)
+
+
+def summarize_conflict(
+    branch_a: str,
+    branch_b: str,
+    conflict_files: list[str],
+    diff_text: str,
+    max_auto_rebase_files: int = 2,
+) -> ConflictSummary:
+    """Classify merge conflict severity and recommend next orchestrator action."""
+    hunks = len(_CONFLICT_MARKER_RE.findall(diff_text))
+    if not conflict_files:
+        return ConflictSummary(
+            branch_a=branch_a,
+            branch_b=branch_b,
+            hunk_count=hunks,
+            recommended_action="inspect_semantic_test_failure",
+            short_note="No text overlap detected; failure likely caused by semantic contract mismatch.",
+        )
+    if len(conflict_files) <= max_auto_rebase_files and hunks <= 3:
+        action = "replay_second_coder_sequentially"
+        note = "Small localized overlap; re-run second task cleanly on top of first merged branch."
+    else:
+        action = "escalate_to_hitl"
+        note = "Wide multi-file conflict exceeds safe auto-resolution threshold."
+
+    return ConflictSummary(
+        branch_a=branch_a,
+        branch_b=branch_b,
+        conflict_files=sorted(set(conflict_files)),
+        hunk_count=hunks,
+        recommended_action=action,
+        short_note=note,
+    )
+```
+
+
+
+## 15.15 实战：父编排器完整参考实现（`parent_orchestrator.py`） {#sec-ch15-parent-orch}
+
+前面几节我们把协议、Worktree 管理、合并门禁、DAG 调度、共享限流器和派发守卫都拆成了独立模块。下面给出把它们真正串起来跑通的 **父编排器（Parent Orchestrator）** 参考实现：它接收一个任务规划列表，先完成并行 `Explorer` 探索，再将汇总后的精炼定位信息注入 `Coder` 任务并在各自独立的 `git worktree` 中执行修改，最后通过 `DeterministicMergeGate` 做三向合并与全量测试门禁验证。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+from subagent_protocol import (
+    ResultEnvelope,
+    SubAgentRole,
+    SubAgentStatus,
+    SubAgentTaskSpec,
+)
+from budget_tree import CancelContext, HierarchicalBudget
+from subagent_pool import SubAgentPoolV6, WorkerFn
+from worktree_manager import GitWorktreeManager, WorktreeHandle
+from merge_gate import DeterministicMergeGate, MergeGateResult
+from spawn_guard import SpawnGuard
+
+
+@dataclass
+class OrchestrationOutcome:
+    ok: bool
+    explorer_envelopes: list[ResultEnvelope] = field(default_factory=list)
+    coder_envelopes: list[ResultEnvelope] = field(default_factory=list)
+    merge_result: Optional[MergeGateResult] = None
+    remaining_parent_tokens: int = 0
+    error: str = ""
+
+
+class ParentOrchestratorV6:
+    """Hub-and-spoke orchestrator coordinating Explorer -> Coder(worktrees) -> MergeGate."""
+
+    def __init__(
+        self,
+        repo_root: str | Path,
+        worktrees_base: str | Path,
+        staging_dir: str | Path,
+        max_workers: int = 3,
+        parent_reserve_tokens: int = 24_000,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.wt_mgr = GitWorktreeManager(repo_root, worktrees_base)
+        self.merge_gate = DeterministicMergeGate(repo_root, staging_dir)
+        self.pool = SubAgentPoolV6(max_workers=max_workers)
+        self.parent_reserve_tokens = parent_reserve_tokens
+
+    def run_multi_module_task(
+        self,
+        explorer_specs: list[SubAgentTaskSpec],
+        build_coder_specs: Callable[[list[ResultEnvelope]], list[SubAgentTaskSpec]],
+        worker_fn: WorkerFn,
+        run_integration_tests: Callable[[Path], int],
+        total_session_tokens: int = 120_000,
+        deadline_sec: float = 600.0,
+    ) -> OrchestrationOutcome:
+        if total_session_tokens <= self.parent_reserve_tokens:
+            return OrchestrationOutcome(
+                ok=False, error="total_session_tokens must exceed parent_reserve_tokens"
+            )
+
+        session_budget = HierarchicalBudget(limit_tokens=total_session_tokens)
+        session_budget.consume(0)  # Reserve conceptually tracked below via carve ceiling
+        child_pool_ceiling = total_session_tokens - self.parent_reserve_tokens
+        cancel_ctx = CancelContext(deadline_sec=deadline_sec)
+        guard = SpawnGuard()
+
+        # Phase 1: Parallel read-only exploration (no worktree overhead)
+        explorer_envs: list[ResultEnvelope] = []
+        if explorer_specs:
+            for sp in explorer_specs:
+                guard.authorize_spawn(parent_depth=0, role=sp.role.value, objective=sp.objective)
+            try:
+                explorer_envs = self.pool.run_batch(
+                    explorer_specs, session_budget, cancel_ctx, worker_fn
+                )
+            finally:
+                for _ in explorer_specs:
+                    guard.mark_finished()
+
+            failed_exp = [e for e in explorer_envs if e.status != SubAgentStatus.SUCCEEDED]
+            if failed_exp:
+                return OrchestrationOutcome(
+                    ok=False,
+                    explorer_envelopes=explorer_envs,
+                    remaining_parent_tokens=session_budget.snapshot().available_tokens,
+                    error=f"Explorer phase failed: {[e.task_id for e in failed_exp]}",
+                )
+
+        # Phase 2: Build scoped Coder tasks from compact Explorer envelopes
+        coder_specs = build_coder_specs(explorer_envs)
+        base_commit = self.wt_mgr.current_head()
+        handles: dict[str, WorktreeHandle] = {}
+        try:
+            for sp in coder_specs:
+                if sp.role != SubAgentRole.CODER:
+                    raise ValueError(f"Expected CODER role in Phase 2, got {sp.role}")
+                if session_budget.snapshot().consumed_tokens + sp.token_budget > child_pool_ceiling:
+                    return OrchestrationOutcome(
+                        ok=False,
+                        explorer_envelopes=explorer_envs,
+                        remaining_parent_tokens=session_budget.snapshot().available_tokens,
+                        error="Refusing to eat into parent reserve token pool.",
+                    )
+                guard.authorize_spawn(parent_depth=0, role=sp.role.value, objective=sp.objective)
+                handles[sp.task_id] = self.wt_mgr.create(sp.task_id, base_ref=base_commit)
+
+            coder_envs = self.pool.run_batch(
+                coder_specs, session_budget, cancel_ctx, worker_fn, fail_fast=False
+            )
+
+            branches: list[str] = []
+            file_map: dict[str, list[str]] = {}
+            for env in coder_envs:
+                h = handles[env.task_id]
+                if env.status == SubAgentStatus.SUCCEEDED:
+                    commit_sha = self.wt_mgr.commit_all(h, f"agent({env.task_id}): apply patch")
+                    if commit_sha is not None:
+                        branches.append(h.branch_name)
+                        file_map[h.branch_name] = env.touched_files or self.wt_mgr.touched_files(h)
+
+            if not branches:
+                return OrchestrationOutcome(
+                    ok=False,
+                    explorer_envelopes=explorer_envs,
+                    coder_envelopes=coder_envs,
+                    remaining_parent_tokens=session_budget.snapshot().available_tokens,
+                    error="No coder sub-agent produced a valid commit.",
+                )
+
+            # Phase 3: Deterministic Merge Gate (3-way diff + full test suite)
+            gate_res = self.merge_gate.try_integrate(
+                base_commit=base_commit,
+                branches=branches,
+                file_map=file_map,
+                run_tests=run_integration_tests,
+            )
+            return OrchestrationOutcome(
+                ok=gate_res.ok,
+                explorer_envelopes=explorer_envs,
+                coder_envelopes=coder_envs,
+                merge_result=gate_res,
+                remaining_parent_tokens=session_budget.snapshot().available_tokens,
+                error="" if gate_res.ok else gate_res.reason,
+            )
+        finally:
+            for sp in coder_specs:
+                if sp.task_id in handles:
+                    guard.mark_finished()
+            for h in handles.values():
+                self.wt_mgr.remove(h, delete_branch=False)
+```
+
+## 15.16 跨子 Agent 状态一致性与“最终一致”陷阱 {#sec-ch15-consistency}
+
+在分布式和并发系统设计中，一个最容易被忽视的隐性问题是**观察者视角撕裂（Observation Skew）**：
+- 假设 `Explorer-A` 在 $t=0$ 读取了 `api_client.py` 的旧签名 `def fetch(url: str)`；
+- 与此同时，并行的 `Coder-B` 在自己的 `worktree` 里把签名重构成了 `def fetch(url: str, timeout: float = 10.0)`；
+- 此时父编排器拿着 `Explorer-A` 的旧信封去指导 `Coder-C` 写调用代码，就会必然产生参数不匹配的语义冲突。
+
+为了从根源上降低这种观察撕裂，v6 约定三条**并发读写不变式**：
+1. **探索阶段快照统一**：所有并发 `Explorer` 必须锚定同一个 `base_commit`，在它们全部返回之前，不允许任何 `Coder` 改动目标主干。
+2. **文件所有权互斥（Disjoint Write Sets）**：父编排器在派发并发 `Coder` 前，通过 `allowed_paths` 显式声明互不重叠的目录/文件集合；如果某两个任务必须修改同一个公共接口文件，必须把它们放入 DAG 的前后两波串行执行。
+3. **契约变更先行（Contract-First Wave）**：涉及跨模块共享数据结构或协议头修改时，单独拆出一个 Wave 1 由单 `Coder` 提交接口变更并跑过类型检查，再在 Wave 2 扇出多个 `Coder` 并发实现各子模块适配器。
+
+## 15.17 实战：上下文防火墙体积审计与压缩比监控（`envelope_audit.py`） {#sec-ch15-audit}
+
+多 Agent 系统跑久了，往往会有人“图省事”在 `ResultEnvelope.summary` 里直接把整段报错栈或者整个文件内容贴回去，久而久之，**上下文防火墙就会被悄悄打穿**。下面提供一个轻量的审计函数，在子 Agent 结果回传给父编排器之前强制统计信封体积、校验引用完整性，并输出防火墙压缩比指标：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from subagent_protocol import ResultEnvelope
+
+
+@dataclass(frozen=True)
+class FirewallAuditReport:
+    task_id: str
+    raw_log_bytes: int
+    envelope_bytes: int
+    compression_ratio: float
+    passed: bool
+    warnings: list[str]
+
+
+def audit_envelope_firewall(
+    envelope: ResultEnvelope,
+    raw_log_bytes: int,
+    max_envelope_bytes: int = 8_192,
+) -> FirewallAuditReport:
+    """Verify a sub-agent envelope stays compact and does not leak raw logs into parent context."""
+    import json
+    env_bytes = len(json.dumps(envelope.to_parent_message(), ensure_ascii=False).encode("utf-8"))
+    ratio = (raw_log_bytes / env_bytes) if env_bytes > 0 else 1.0
+    warnings: list[str] = []
+
+    if env_bytes > max_envelope_bytes:
+        warnings.append(
+            f"Envelope size ({env_bytes} B) exceeds max_envelope_bytes ({max_envelope_bytes} B)."
+        )
+    if raw_log_bytes > 4_096 and not envelope.raw_log_blob_sha256:
+        warnings.append(
+            "Raw log exceeds 4 KB but raw_log_blob_sha256 reference is missing."
+        )
+    if len(envelope.touched_files) > 30:
+        warnings.append(
+            f"High blast radius: sub-agent touched {len(envelope.touched_files)} files (> 30)."
+        )
+
+    return FirewallAuditReport(
+        task_id=envelope.task_id,
+        raw_log_bytes=raw_log_bytes,
+        envelope_bytes=env_bytes,
+        compression_ratio=round(ratio, 2),
+        passed=(len(warnings) == 0),
+        warnings=warnings,
+    )
+```
+
+## 15.18 并发资源清理与 Orphan Worktree 回收规范 {#sec-ch15-cleanup}
+
+如果父进程在 Phase 2 运行中途被 `SIGKILL` 强制杀死，`finally:` 块里的 `self.wt_mgr.remove()` 来不及执行，磁盘上就会残留一批孤儿工作区目录（`worktrees/task-a`）和 `.git/worktrees/` 下的陈旧元数据锁。长此以往，几百次任务就会耗尽磁盘 inode 并让 `git branch -D` 报错。
+
+生产环境建议在 Worker 启动时以及每小时定时任务中执行一次幂等的清理动作：
+1. 调用 `git worktree prune` 清理所有目录已不存在的失效工作区记录。
+2. 扫描 `worktrees_base` 下所有子目录，检查其 `mtime` 是否超过最大任务超时时间的 2 倍（如 `2 × 600s = 20 min`），且在第 14 章 `run_leases` 表中无活跃租约。
+3. 确认无活跃租约后，执行 `git worktree remove --force <dir>` 释放目录，并保留对应分支 `agent/wt-<id>` 供必要时人工追溯（超过 7 天再统一清理未合并分支）。
+
+
+
+## 15.19 实战：子 Agent 成本归因树聚合器（`cost_tree.py`） {#sec-ch15-cost-tree}
+
+第 15.11 节强调了三元链路上下文（`trace_id` / `span_id` / `parent_span_id`）对排查并发多 Agent 开销的价值。下面实现一个简洁的成本归因树聚合器：它把父编排器和所有子 Agent 的 `ResultEnvelope` 聚合成一份结构化账单报告，自动计算各角色占比、最高开销节点（Top Spender）以及实际节约的预算余量。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from subagent_protocol import ResultEnvelope, SubAgentStatus
+
+
+@dataclass(frozen=True)
+class CostAttributionReport:
+    session_limit_tokens: int
+    parent_consumed_tokens: int
+    children_consumed_tokens: int
+    total_consumed_tokens: int
+    utilization_ratio: float
+    by_role_tokens: dict[str, int] = field(default_factory=dict)
+    top_spender_task_id: str = ""
+    top_spender_tokens: int = 0
+    failed_or_cancelled_tokens: int = 0
+
+
+def build_cost_attribution(
+    session_limit_tokens: int,
+    parent_consumed_tokens: int,
+    envelopes: list[ResultEnvelope],
+) -> CostAttributionReport:
+    by_role: dict[str, int] = {}
+    top_id = ""
+    top_tok = -1
+    wasted = 0
+    children_total = 0
+
+    for env in envelopes:
+        tok = max(0, env.tokens_consumed)
+        children_total += tok
+        role_key = env.role.value
+        by_role[role_key] = by_role.get(role_key, 0) + tok
+        if tok > top_tok:
+            top_tok = tok
+            top_id = env.task_id
+        if env.status != SubAgentStatus.SUCCEEDED:
+            wasted += tok
+
+    total = max(0, parent_consumed_tokens) + children_total
+    ratio = (total / session_limit_tokens) if session_limit_tokens > 0 else 0.0
+    return CostAttributionReport(
+        session_limit_tokens=session_limit_tokens,
+        parent_consumed_tokens=parent_consumed_tokens,
+        children_consumed_tokens=children_total,
+        total_consumed_tokens=total,
+        utilization_ratio=round(ratio, 4),
+        by_role_tokens=by_role,
+        top_spender_task_id=top_id,
+        top_spender_tokens=max(0, top_tok),
+        failed_or_cancelled_tokens=wasted,
+    )
+```
+
+在周度成本复盘中，**`failed_or_cancelled_tokens`（浪费占比）** 是一个比总 Token 更有诊断价值的指标。如果一个团队发现每周有超过 35% 的子 Agent Token 花在了失败、超时或被取消的分支上，通常意味着任务拆解过粗，或者 `Explorer` 在进入 `Coder` 之前没有给出足够清晰的文件路径和接口签名。
+
+## 15.20 并发策略对比：单线程、线程池、多进程与分布式队列 {#sec-ch15-runtime-compare}
+
+工程落地时经常被问到“底层并发原语该用哪个？”。下面用一张简洁的对照表直接给出决策边界：
+
+| 并发运行时 | 适用任务特征 | 内存与隔离性 | 崩溃影响面 | 推荐阶段 |
+| :--- | :--- | :--- | :--- | :--- |
+| **单线程串行** | 步数少、强耦合单文件修改 | 零切换开销 | 单任务 | v1–v5 默认 |
+| **`ThreadPoolExecutor`** | I/O 密集型 LLM API 等待 + 外部子进程测试 | 共享进程内存（靠 `git worktree` 隔离文件） | 单子任务异常可捕获；进程 OOM 全灭 | **v6 单机 CLI 默认** |
+| **多进程 / 容器 Worker** | 不可信代码执行、重编译或高内存测试 | OS 进程 / cgroup 强隔离 | 单 Worker OOM 不影响父编排器 | 团队内网托管版 |
+| **分布式队列（Celery/Temporal）** | 跨小时长任务、多节点水平扩缩容 | 全异步无状态 + PG/S3 持久化 | 节点宕机自动重试转移 | 企业级多租户 SaaS |
+
+由于本章的 `SubAgentTaskSpec` 和 `ResultEnvelope` 已经彻底解耦了传输协议，团队可以放心地从 `ThreadPoolExecutor` 起步验证业务价值，等真实并发量撞上单机瓶颈时，再平滑切换底层的执行器适配器，而不必推翻上层编排逻辑。
+
+## 15.21 并发编写时的“最小协作契约”模板 {#sec-ch15-contract}
+
+为了让多个并行的 `Coder` 子 Agent 真正做到“各自埋头干活、合并一次通过”，父编排器在生成每个子任务的 `objective` 时，建议强制包含四项结构化约束：
+
+1. **修改范围白名单（Scope）**：明确列出允许修改的文件或目录（例如“仅限 `services/billing/`”），并声明禁止顺手重构无关文件或修改全局依赖锁文件。
+2. **输入接口契约（Assumed Interface）**：给出上游 `Explorer` 已确认的函数签名、数据类定义与错误码约定，避免各子 Agent 各自臆造字段名。
+3. **完成定义（Definition of Done）**：明确给出验收命令（例如 `pytest services/billing/tests -q`），要求 `Coder` 在提交 `ResultEnvelope` 前必须本地跑绿目标测试。
+4. **越界上报协议（Escalation Rule）**：约定“如果修复必须改动白名单以外的共享文件，请立即停止写入，并在 `key_findings` 中说明原因与建议 Diff，由父编排器统一仲裁”。
+
+这套四要素契约看似只是几行规范文字，但在真实多模块并发重构中，它能把 `DeterministicMergeGate` 的首次合并通过率从五成左右拉升到稳定可控的工程区间。
+
+## 15.22 子 Agent 上线前安全复核清单 {#sec-ch15-sec-check}
+
+将并发子 Agent 引入生产环境前，请额外完成这四项与第 13 章衔接的安全核对：
+
+- **禁止权限升级（No Privilege Escalation）**：子 Agent 的工具权限永远只能是父 Agent 权限的子集；`Explorer` 和 `Verifier` 绝不可通过 `subprocess` 间接调用写文件或联网命令。
+- **提示词注入隔离**：当 `Explorer` 读取了包含恶意注释或伪造 README 指令的第三方代码库文件时，这些原始文本被关在子 Agent 内部；父编排器收到的 `ResultEnvelope` 必须经过第 13 章的定界标记包装，防止注入载荷通过摘要跨防火墙传染到具备写权限的 `Coder`。
+- **路径牢笼绑定到 `worktree`**：每个 `Coder` 的 `realpath + commonpath` 牢笼根目录必须动态指向它自己专属的 `worktree.path`，严禁越界读写主仓库或其他兄弟分支的 `worktree`。
+- **凭证按需最小注入**：`Explorer` 运行时完全不注入 Git Push Token 或云部署密钥；即使发生幻觉或注入，也没有可被窃取的高危凭证。
+
+
+
+## 15.23 实战：带重试与指数抖动退避的子 Agent 执行包装器（`retry_wrapper.py`） {#sec-ch15-retry}
+
+即便有了进程级共享令牌桶 `SharedRateLimiter`，上游模型 API 依然可能偶尔返回瞬时 `429 Too Many Requests`、`502 Bad Gateway` 或 `503 Service Unavailable`。如果直接让整个 `Coder` 子任务因为一次 2 秒钟的网关抖动而宣告 `FAILED`，此前已经消耗的 15k Token 就彻底打水漂了。下面提供一个语义清晰的瞬时错误重试包装器，严格区分 **可重试的瞬时基础设施错误** 与 **不可重试的逻辑/权限/预算错误**。
+
+```python
+from __future__ import annotations
+
+import random
+import time
+from typing import Callable, TypeVar
+
+from budget_tree import BudgetExceededError, CancelContext, CancelledError
+
+T = TypeVar("T")
+
+
+class TransientUpstreamError(RuntimeError):
+    """Signals a retryable transient failure such as HTTP 429/502/503 or reset."""
+
+    def __init__(self, message: str, retry_after_sec: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_sec = retry_after_sec
+
+
+def call_with_jittered_backoff(
+    fn: Callable[[], T],
+    cancel_ctx: CancelContext,
+    max_attempts: int = 4,
+    base_delay_sec: float = 1.0,
+    max_delay_sec: float = 20.0,
+    on_rate_limit: Callable[[float | None, int], None] | None = None,
+) -> T:
+    """Retry only TransientUpstreamError while honoring hierarchical CancelContext."""
+    last_err: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        cancel_ctx.raise_if_cancelled()
+        try:
+            return fn()
+        except (BudgetExceededError, CancelledError):
+            raise
+        except TransientUpstreamError as exc:
+            last_err = exc
+            if on_rate_limit is not None:
+                on_rate_limit(exc.retry_after_sec, attempt)
+            if attempt >= max_attempts:
+                break
+            delay = (
+                exc.retry_after_sec
+                if exc.retry_after_sec is not None
+                else min(max_delay_sec, base_delay_sec * (2 ** (attempt - 1)))
+            )
+            jitter = delay * random.uniform(0.75, 1.25)
+            slept = 0.0
+            while slept < jitter:
+                cancel_ctx.raise_if_cancelled()
+                step = min(0.25, jitter - slept)
+                time.sleep(step)
+                slept += step
+    assert last_err is not None
+    raise last_err
+```
+
+注意睡眠循环里的精妙细节：它**不是**一口气 `time.sleep(16.0)`，而是按 `0.25s` 切片轮询 `cancel_ctx.raise_if_cancelled()`。这样当用户在退避等待的第 1 秒点击“取消任务”时，子 Agent 能在 250ms 内立即响应并优雅退出，而不是傻睡 16 秒后才报错。
+
+## 15.24 实战：并行文件所有权互斥校验器（`ownership_guard.py`） {#sec-ch15-ownership}
+
+第 15.16 节提出了**文件所有权互斥（Disjoint Write Sets）**不变式。在父编排器真正创建 `git worktree` 之前，调用下面这个轻量前置校验器检查所有同波并发 `Coder` 的 `allowed_paths` 是否存在重叠通配符或包含关系，能提前 90% 拦截无意义的并行冲突。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import PurePosixPath
+
+
+@dataclass(frozen=True)
+class OwnershipConflict:
+    task_a: str
+    task_b: str
+    path_a: str
+    path_b: str
+
+
+def _normalize_prefix(pattern: str) -> str:
+    clean = pattern.replace("\\", "/").lstrip("./")
+    for wild in ("**", "*", "?"):
+        idx = clean.find(wild)
+        if idx != -1:
+            clean = clean[:idx]
+    return str(PurePosixPath(clean)) if clean else ""
+
+
+def _prefixes_overlap(a: str, b: str) -> bool:
+    if not a or not b:
+        return True
+    pa, pb = a.rstrip("/") + "/", b.rstrip("/") + "/"
+    return pa.startswith(pb) or pb.startswith(pa)
+
+
+def find_write_set_conflicts(
+    task_allowed_paths: dict[str, tuple[str, ...]],
+) -> list[OwnershipConflict]:
+    """Detect overlapping allowed_paths across concurrent Coder tasks."""
+    conflicts: list[OwnershipConflict] = []
+    task_ids = sorted(task_allowed_paths.keys())
+    for i in range(len(task_ids)):
+        for j in range(i + 1, len(task_ids)):
+            ta, tb = task_ids[i], task_ids[j]
+            for pa in task_allowed_paths[ta]:
+                na = _normalize_prefix(pa)
+                for pb in task_allowed_paths[tb]:
+                    nb = _normalize_prefix(pb)
+                    if _prefixes_overlap(na, nb):
+                        conflicts.append(OwnershipConflict(ta, tb, pa, pb))
+    return conflicts
+```
+
+## 15.25 多 Agent 编排规模化演进路径 {#sec-ch15-scaling}
+
+很多团队在上线 `v6` 后会自然思考下一步怎么扩展：
+- **单仓库 2–4 模块并发**：保持本章的 `ParentOrchestratorV6` + 本地 `ThreadPoolExecutor` + `git worktree`，零额外基础设施开销。
+- **跨仓库联调（如前端 Repo + 后端 API Repo）**：为每个仓库维护独立 `GitWorktreeManager`，在父编排器层增加一份跨仓库契约文件（如 `openapi.yaml`）的哈希锚点，确保两边对齐同一份接口版本。
+- **大规模异步批处理（如一次升级 200 个微服务）**：将 `SubAgentTaskSpec` 序列化为任务队列消息（Redis/Kafka/Temporal），按仓库维度水平扩展独立容器 Worker，并限制每仓库同时最多 1 个活跃写任务，将并发度转移到跨仓库维度。
+
+
+
+## 15.26 实战：子 Agent 会话回放与死循环检测器（`loop_detector.py`） {#sec-ch15-loop-det}
+
+在并发多 Agent 运行时，单个子 Agent 的内部循环虽然有 `max_steps` 兜底，但如果某个 `Coder` 连续 4 步反复执行一模一样的 `apply_patch` → `pytest` 失败 → 撤销 → 再 `apply_patch`，白白烧掉剩下的 12 步预算非常浪费。下面这个基于滑动窗口签名哈希的检测器，一旦发现重复操作循环或连续报错无进展，立刻触发提前终止并回传结构化原因给父编排器。
+
+```python
+from __future__ import annotations
+
+import hashlib
+import json
+from collections import deque
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class LoopCheckResult:
+    stalled: bool
+    reason: str = ""
+    repeated_count: int = 0
+
+
+class SubAgentLoopDetector:
+    """Detects repeated tool calls or identical consecutive errors inside a sub-agent."""
+
+    def __init__(self, window_size: int = 8, max_identical_calls: int = 3, max_identical_errors: int = 3) -> None:
+        self.max_identical_calls = max_identical_calls
+        self.max_identical_errors = max_identical_errors
+        self._call_hashes: deque[str] = deque(maxlen=window_size)
+        self._error_hashes: deque[str] = deque(maxlen=window_size)
+
+    def _digest(self, obj: Any) -> str:
+        raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+    def record_call(self, tool_name: str, args: dict[str, Any]) -> LoopCheckResult:
+        h = self._digest({"tool": tool_name, "args": args})
+        self._call_hashes.append(h)
+        cnt = sum(1 for x in self._call_hashes if x == h)
+        if cnt >= self.max_identical_calls:
+            return LoopCheckResult(True, f"repeated_tool_call:{tool_name}", cnt)
+        return LoopCheckResult(False, "", cnt)
+
+    def record_error(self, error_signature: str) -> LoopCheckResult:
+        h = self._digest({"err": error_signature[:300]})
+        self._error_hashes.append(h)
+        cnt = sum(1 for x in self._error_hashes if x == h)
+        if cnt >= self.max_identical_errors:
+            return LoopCheckResult(True, "repeated_identical_error", cnt)
+        return LoopCheckResult(False, "", cnt)
+```
+
+## 15.27 并发任务拆分速查决策树 {#sec-ch15-decision-tree}
+
+团队代码评审时，对照下面四条判定快速拍板是否启用并发子 Agent：
+
+1. **是否涉及跨模块大量只读排查（预估读 > 15 个文件）？** 是 → 派 1–3 个 `Explorer` 隔离上下文噪声；否 → 父 Agent 直接读。
+2. **预计修改文件集合是否可切分为 2 个以上互不重叠的子目录/模块？** 是 → 启用独立 `git worktree` 并发 `Coder`；否 → 单 `Coder` 串行修改。
+3. **该变更是否触及核心业务逻辑、权限校验或公开 API 签名？** 是 → 必须增派只读 `Verifier` 在合并门禁执行全量测试与类型检查。
+4. **当前上游 API TPM 剩余余量是否足以支撑并发峰值？** 否 → 将 `max_workers` 降为 1 或开启 `SharedRateLimiter` 排队限流，切勿硬闯 429 风暴。
+
+## 15.28 并发子 Agent 调试技巧：如何复现竞态问题 {#sec-ch15-debug}
+
+并发系统最令人头疼的是“偶尔挂一次、重跑又好了”。遇到这类疑似竞态或合并冲突抖动时，采用三步确定性复现法：
+- **固定 `max_workers=1` 对照**：如果单线程下 100% 通过、并发下偶现失败，基本可以锁定是共享文件、共享临时目录或全局环境变量泄漏。
+- **对比 `worktree` 分支保留快照**：由于 `ParentOrchestratorV6` 在 `finally` 中默认设置 `delete_branch=False`，失败后可以直接在终端执行 `git diff main...agent/wt-<task_id>` 还原案发现场。
+- **开启确定性种子与输入排序**：保证 `build_execution_waves()` 和 `run_batch()` 返回结果始终按固定顺序喂给父 Agent，消除由返回先后顺序带来的 LLM 决策漂移。
+
+
+
+## 15.29 实战：子 Agent 预算超支降级策略（`budget_policy.py`） {#sec-ch15-budget-policy}
+
+当一个长任务执行到后半段，父预算池剩余额度不足以再按原定标准派发 3 个并发 `Coder` 时，直接抛出异常终止任务过于粗暴。更稳健的做法是执行**三级优雅降级（Graceful Degradation）**：额度充足时并发派发；额度紧张时收缩为单 `Coder` 串行且收紧 `max_steps`；额度极低时直接终止新增子任务，保留父节点最后的 `Parent Reserve` 完成部分成果汇报与补丁落盘。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class DegradationPlan:
+    mode: str  # "parallel" | "sequential_slim" | "halt_and_summarize"
+    max_workers: int
+    per_child_tokens: int
+    note: str
+
+
+def choose_degradation_plan(
+    available_child_tokens: int,
+    desired_children: int,
+    default_per_child: int = 20_000,
+    min_viable_per_child: int = 6_000,
+) -> DegradationPlan:
+    if desired_children <= 0 or available_child_tokens < min_viable_per_child:
+        return DegradationPlan(
+            mode="halt_and_summarize",
+            max_workers=0,
+            per_child_tokens=0,
+            note="Insufficient budget for another viable sub-agent; return partial results cleanly.",
+        )
+    if available_child_tokens >= desired_children * default_per_child:
+        return DegradationPlan(
+            mode="parallel",
+            max_workers=min(desired_children, 3),
+            per_child_tokens=default_per_child,
+            note="Full budget available; execute parallel wave as planned.",
+        )
+    slim_quota = min(default_per_child, max(min_viable_per_child, available_child_tokens))
+    return DegradationPlan(
+        mode="sequential_slim",
+        max_workers=1,
+        per_child_tokens=slim_quota,
+        note="Budget constrained; degrade to single sequential sub-agent with tighter quota.",
+    )
+```
+
+这套降级决策把“预算不足”从灾难性的全盘报错，转化成了可预测、可解释、永远保留部分有效产出的工程平滑着陆。
+
+
+
+### 15.29.1 并发编排的“止损线”原则
+
+在真实研发团队里，多 Agent 编排最容易犯的错误是“为了显得自动化程度高，宁愿让系统重试到预算耗尽，也不肯早点把问题交还给人类”。建议在父编排器里设置三条清晰的止损线：① 同一波并发子任务中只要超过半数因相同环境错误失败，立刻熔断后续依赖波并上报给人类排查环境；② 单次合并门禁连续两次因语义冲突失败后，不再自动让第三个 `Coder` 盲目修补，直接输出冲突摘要与保留分支名升级给人工 Review；③ 若剩余总预算低于单子任务最小可行配额（`min_viable_per_child`），果断触发 `halt_and_summarize` 输出已验证的部分成果。及时止损永远比死磕全自动更能赢得开发者的长期信任。
+
+
+## 15.30 本章小结与练习 {#sec-ch15-summary}
+
+本章为 **Mini Coding Agent v6** 引入了克制而高效的并发协作骨架：**主从星型编排 + 上下文防火墙（结构化结果信封）+ 角色最小权限工具白名单 + `git worktree` 零拷贝隔离 + 确定性合并门禁 + 分层预算池与级联取消树**。至此，我们整条主线工程的全部六个核心版本（`v1`–`v6`）均已模块化完工。下一章（第 16 章）将完成端到端总装，并搭建一套可自动化回归的 SWE 风格评测流水线。
+
+::: {.callout-note collapse="true"}
+## 自检与练习
+
+1. **架构辨析**：如果两个 Coder 子 Agent 各自在独立的 `git worktree` 里修改了完全不同的文件，`git merge` 也零冲突通过了，为什么依然必须运行 `DeterministicMergeGate` 里的全量测试套件？
+2. **权限设计**：请说明为什么 `Explorer` 和 `Verifier` 都不应该拥有 `write_file` / `apply_patch` 工具，而这两者的工具白名单又有什么核心差异？
+3. **编码扩展**：在 `SubAgentPoolV6` 中，若父 Agent 需要限制“所有子任务合计最多只能消耗 1 个共享锁文件变更”，应该如何在 `ResultEnvelope` 与合并门禁之间增加依赖声明校验？
+4. **并发调优**：如果你的模型网关限流是 120k TPM，每个子 Agent 平均每分钟消耗 35k Token，同时父 Agent 需要预留 20k TPM，那么 `max_workers` 应该设为多少？写出计算依据。
+:::
+
+::: {.callout-tip collapse="true"}
+## 练习解答要点与工程提示
+
+1. Git 合并只检查**文本行重叠**，无法发现**语义冲突**（例如分支 A 删除或修改了某公共函数签名，分支 B 在另一个文件里新增了对旧签名的调用）。只有全量测试套件与类型检查（`mypy`/`tsc`）能拦截这类跨文件契约破坏。
+2. `Explorer` 的职责是搜索与定位，因此开放 `grep_search`/`glob_files`/`git_log`，但不允许执行重测试或构建脚本；`Verifier` 的职责是客观验证，因此开放 `run_test_suite`/`run_linter`/`type_check`，但绝不允许修改源码。
+3. 可在 `ResultEnvelope` 中增加 `requested_shared_changes: list[dict]` 字段；各子任务只提交需求说明而不直接改共享文件；合并门禁确认无其他冲突后，由父 Agent 在唯一集成工作区里一次性应用并跑测试。
+4. 可供子 Agent 使用的有效 TPM 为 $120 - 20 = 100\text{k}$。按平均每子任务 $35\text{k/min}$ 计算，$\lfloor 100 / 35 \rfloor = 2$。若考虑请求波峰错开，上限设为 `2`（稳健）或最多 `3`（需配合令牌桶限流）。
+:::

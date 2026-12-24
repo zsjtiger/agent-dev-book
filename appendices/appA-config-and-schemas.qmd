@@ -1,0 +1,136 @@
+# 附录 A：生产级 Agent 配置模板与核心 JSON Schema {#sec-app-a}
+
+本附录汇总了在生产环境中部署 Agent 服务时最常复用的声明式配置模板、工具定义规范与校验辅助脚本，方便读者在立项初期直接复制并按业务域裁剪。
+
+## A.1 运行时配置模板（`agent_config.yaml` 语义等价结构）
+
+在多环境（`dev` / `staging` / `prod`）部署中，建议将模型路由、预算熔断、沙箱隔离与人工审批阈值集中管理，避免把关键阈值散落在业务代码常量里。下面的 Python 数据类与默认字典提供了可直接用于 Pydantic 或 YAML 校验的基线结构。
+
+```python
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Dict, List
+
+
+@dataclass(frozen=True)
+class BudgetConfig:
+    max_turns_per_run: int = 20
+    max_cost_usd_per_run: float = 2.00
+    max_daily_cost_usd_per_tenant: float = 100.00
+    max_same_error_retries: int = 2
+
+
+@dataclass(frozen=True)
+class SandboxConfig:
+    network_mode: str = "allowlist"
+    allowed_domains: List[str] = field(default_factory=lambda: ["pypi.org", "registry.npmjs.org"])
+    cpu_limit_cores: float = 2.0
+    memory_limit_mb: int = 2048
+    wall_clock_timeout_sec: int = 120
+    read_only_rootfs: bool = True
+
+
+@dataclass(frozen=True)
+class ApprovalConfig:
+    mode: str = "approve_high_risk"
+    dual_control_risk_levels: List[str] = field(default_factory=lambda: ["critical"])
+    ticket_ttl_minutes: int = 60
+    circuit_breaker_error_rate: float = 0.02
+
+
+@dataclass(frozen=True)
+class AgentRuntimeConfig:
+    service_name: str = "enterprise-coding-agent"
+    environment: str = "prod"
+    default_model_tier: str = "balanced"
+    budget: BudgetConfig = field(default_factory=BudgetConfig)
+    sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+    approval: ApprovalConfig = field(default_factory=ApprovalConfig)
+    protected_paths: List[str] = field(
+        default_factory=lambda: [".env", "auth/", "security/", "migrations/", "infra/prod/"]
+    )
+
+
+def export_config_dict() -> Dict[str, object]:
+    return asdict(AgentRuntimeConfig())
+```
+
+## A.2 核心工具返回信封（Tool Result Envelope）Schema
+
+统一的工具返回信封可以显著降低模型解析异构工具输出的认知负担，也让网关层能够无差别地执行脱敏、截断与错误指纹聚类。建议所有外部工具遵循如下字段契约：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `ok` | `boolean` | 是 | 本次调用是否在语义层成功完成 |
+| `tool_name` | `string` | 是 | 注册表中的规范化工具名 |
+| `call_id` | `string` | 是 | 与模型 tool call 对齐的唯一调用 ID |
+| `data` | `object \| null` | 否 | 成功时的结构化业务载荷（需经脱敏与体积上限裁剪） |
+| `error_code` | `string \| null` | 否 | 机器可读错误码（如 `TIMEOUT`、`PERMISSION_DENIED`、`INVALID_ARGS`） |
+| `error_message` | `string \| null` | 否 | 面向模型与排障人员的简明错误描述（含建议下一步动作） |
+| `truncated` | `boolean` | 是 | 输出是否因超过上下文预算被截断 |
+| `artifact_ref` | `string \| null` | 否 | 被截断的完整输出在对象存储/工作区中的只读引用 |
+| `latency_ms` | `integer` | 是 | 端到端执行耗时（毫秒） |
+
+## A.3 幂等校验与信封构造器（`envelope.py`）
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
+
+
+@dataclass(frozen=True)
+class ToolResultEnvelope:
+    ok: bool
+    tool_name: str
+    call_id: str
+    latency_ms: int
+    data: Optional[Dict[str, Any]] = None
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    truncated: bool = False
+    artifact_ref: Optional[str] = None
+
+    def to_payload(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "tool_name": self.tool_name,
+            "call_id": self.call_id,
+            "latency_ms": self.latency_ms,
+            "data": self.data,
+            "error_code": self.error_code,
+            "error_message": self.error_message,
+            "truncated": self.truncated,
+            "artifact_ref": self.artifact_ref,
+        }
+
+
+def make_error_envelope(
+    tool_name: str,
+    call_id: str,
+    error_code: str,
+    error_message: str,
+    latency_ms: int = 0,
+) -> ToolResultEnvelope:
+    return ToolResultEnvelope(
+        ok=False,
+        tool_name=tool_name,
+        call_id=call_id,
+        latency_ms=latency_ms,
+        error_code=error_code,
+        error_message=error_message,
+    )
+```
+
+## A.4 常见环境变量清单
+
+| 变量名 | 用途 | 敏感级别 |
+| --- | --- | --- |
+| `MODEL_PROVIDER_API_KEY` | 主模型供应商调用凭证 | 高（严禁入库或回显） |
+| `MODEL_FALLBACK_API_KEY` | 备用模型供应商凭证 | 高（严禁入库或回显） |
+| `AGENT_ENV` | 运行环境标识（`dev`/`staging`/`prod`） | 低 |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OpenTelemetry Trace 上报地址 | 低 |
+| `SANDBOX_IMAGE_DIGEST` | 锁定 sha256 的沙箱基础镜像摘要 | 低 |
+| `AUDIT_LOG_BUCKET` | 不可篡改审计日志目标桶名 | 中 |

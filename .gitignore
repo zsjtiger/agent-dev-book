@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Quarto build artifacts
+/_book/
+/.quarto/
+*_cache/
+*_files/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/

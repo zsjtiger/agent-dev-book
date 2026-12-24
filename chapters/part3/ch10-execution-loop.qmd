@@ -1,0 +1,1022 @@
+# 第10章 执行循环状态机与 Agent Harness 基础（Mini Coding Agent v1） {#sec-ch10-harness-loop}
+
+::: {.callout-tip title="本章学习目标"}
+学完本章后，你将能够：
+
+1. 理解 Agent Harness（控制壳层）与模型本身、工具模块之间的边界，明确为何生产级 Coding Agent 必须建立在显式状态机而非裸 `while True` 之上。
+2. 从零构建 **Mini Coding Agent v1** 的核心执行循环状态机（`agent_loop_v1.py`），完整实现 `INIT / THINK / TOOL_CALL / EXECUTE / OBSERVE / COMPACT / PAUSED_HITL / DONE / FAILED_ABORT` 九态流转。
+3. 设计四维停止条件与预算护栏（最大步数、Token 预算、墙钟超时、连续错误熔断），并掌握“优雅终结 + 阶段性摘要”的收口模式。
+4. 建立仅追加（Append-Only）的事件溯源会话日志（`event_store.py`），支撑前端流式推送、故障回放调试与审计指标聚合。
+:::
+
+从本章起，本书正式迈入**第三篇：Harness 工程篇（第 10~16 章）**。如果说第二篇（第 4~9 章）是在造发动机、变速箱、雷达和底盘零件，那么第三篇我们要做的就是**把这些零件真正装配成一辆能上路跑长途、遇到爆胎不翻车、出了事故有黑匣子的整车**。
+
+贯穿第 10 章到第 16 章的唯一主线项目是 **Mini Coding Agent**——一个逐步演进的本地/受控代码研发助手。我们拒绝每一章换一个毫无关联的玩具脚本，而是严格采用真实软件工程的增量迭代方式：
+
+| 版本号 | 对应章节 | 本版核心新增能力 | 解决的真实生产痛点 |
+|---|---|---|---|
+| **v1** | **第 10 章（本章）** | 显式执行循环状态机、四维预算护栏、Append-Only 事件日志 | 告别脆弱的 `while True`、死循环烧钱与黑盒排障 |
+| **v2** | 第 11 章 | 单会话上下文预算分配、四级渐进压缩与 KV Cache 稳定前缀 | 防止长任务撑爆窗口、延迟飙升与前缀缓存失效 |
+| **v3** | 第 12 章 | 工具运行时流水线、四级权限矩阵与 SHA-256 校验安全补丁 | 防止误改代码、越权读 `.env` 与无回滚破坏 |
+| **v4** | 第 13 章 | Human-in-the-Loop 暂停/恢复审批流与五层纵深安全防御 | 阻断提示词注入与不可逆高危命令直接落地 |
+| **v5** | 第 14–15 章 | 持久化 Checkpoint、断点续跑与多子任务隔离调度 | 容器重启不丢进度、长任务可恢复可审计 |
+| **v6** | 第 16 章 | 整合前五版能力并接入企业级评测、观测与可回放 CLI/UI | 端到端交付可运行、可回归、可运维的完整工程体 |
+
+## 10.1 什么是 Agent Harness：别把控制逻辑塞进 Prompt {#sec-what-is-harness}
+
+在开源演示项目里，一个 Coding Agent 的核心代码常常只有 30 行：把用户消息塞进数组，写一个 `while True:`，调模型，如果有 `tool_calls` 就执行并 `append` 结果，否则 `break`。这种脚本在视频演示里很酷，但在真实代码仓库里连跑十次，你一定会遇到至少下面五种灾难：
+
+1. 模型连续 15 轮反复 `read_file` 同一个 800 行文件，默默烧光预算；
+2. 某次执行 `pytest` 卡死在等待交互输入上，整个主进程永久挂起；
+3. 第 9 轮工具返回了一个 60,000 字符的编译报错栈，下一轮 API 直接报 `context_length_exceeded` 崩溃；
+4. 第 12 轮用户突然关掉浏览器或网络断线，重启后前面已经改完的 3 个文件和诊断线索毫无记录；
+5. 任务失败后，研发同学面对终端里滚动的几千行打印输出，根本分不清究竟是第几步、哪个参数触发了错误。
+
+**Agent Harness（执行壳层 / 运行时框架）** 的核心哲学只有一句话：**模型负责概率性的语义判断与决策，Harness 负责确定性的状态流转、边界守护、资源调度与事实留痕。**
+
+换句话说，Harness 不是在 Prompt 里苦口婆心写十遍“请不要陷入死循环”、“请务必注意不要超预算”、“请在修改前检查文件是否存在”，而是**用硬代码把这些不变量锁死在模型控制权之外**。
+
+## 10.2 Mini Coding Agent v1 的九态执行循环状态机 {#sec-v1-state-machine}
+
+如图 @fig-harness-loop-v1 所示，我们在 `v1` 版本中抛弃松散的自由循环，转而使用一张**迁移关系显式枚举的有限状态机（Finite State Machine, FSM）**来驱动每一次任务执行。
+
+![Mini Coding Agent v1 显式九态执行循环状态机架构图](../../figures/ch10/fig-10-01-harness-loop-v1.jpg){#fig-harness-loop-v1 width="100%"}
+
+### 10.2.1 九个互斥状态与合法迁移表
+
+将每个状态的入口职责、退出条件和非法迁移全部明确下来，你的代码就天然具备了可测试性与可审查性：
+
+| 状态枚举 | 职责说明 | 合法下一状态 | 关键副作用 / 落盘事件 |
+|---|---|---|---|
+| `INIT` | 校验输入、分配 `run_id`、初始化预算计数器与工作区锚点 | `THINK`, `FAILED_ABORT` | `run_started` |
+| `THINK` | 组装当前消息窗口，调用模型推理并流式吐出文本或思考摘要 | `TOOL_CALL`, `DONE`, `COMPACT`, `FAILED_ABORT` | `llm_delta`, `llm_finished` |
+| `TOOL_CALL` | 解析模型发出的工具调用请求，完成 Schema 校验与风险初筛 | `EXECUTE`, `PAUSED_HITL`, `OBSERVE`（校验报错回填） | `tool_requested` |
+| `EXECUTE` | 在受控执行器内并行或串行运行通过校验的工具 | `OBSERVE`, `FAILED_ABORT` | `tool_started`, `tool_finished` |
+| `OBSERVE` | 对工具结果做截断与脱敏，更新步数、错误连击数并追加消息历史 | `THINK`, `COMPACT`, `PAUSED_HITL`, `FAILED_ABORT` | `observation_recorded` |
+| `COMPACT` | 上下文水位线达到阈值时触发单会话裁剪与摘要（第 11 章实现） | `THINK`, `FAILED_ABORT` | `context_compacted` |
+| `PAUSED_HITL` | 遇到高危操作或显式澄清挂起，持久化快照等待外部人工裁决 | `EXECUTE`, `THINK`, `FAILED_ABORT` | `approval_requested` |
+| `DONE` | 正常收敛，产出最终回复、修改文件清单与运行统计 | （终态） | `run_completed` |
+| `FAILED_ABORT` | 触碰硬预算、死循环熔断或不可恢复异常，带阶段性摘要优雅退出 | （终态） | `run_aborted` |
+
+::: {.callout-important title="为什么把 TOOL_CALL 和 EXECUTE 拆成两个独立状态？"}
+在裸循环里，解析参数和直接运行工具往往写在同一段 `try/except` 里。拆开后好处非常明显：`TOOL_CALL` 只做纯内存、无副作用的校验与策略拦截；一旦参数缺失或命中高危风险，根本不会进入 `EXECUTE`，而是直接流转回 `OBSERVE`（把精确 Schema 错误喂给模型修正）或跳去 `PAUSED_HITL`（挂起等用户点确认）。第 12 章与第 13 章正是无缝插在这个缝隙里演进出 `v3` 和 `v4` 的。
+:::
+
+### 10.2.2 拒绝“静默丢状态”：非法状态迁移硬断言
+
+在状态机实现里，维护一张显式字典 `ALLOWED_TRANSITIONS: dict[AgentState, set[AgentState]]`。每次调用 `transition(next_state)` 时先做成员检查——如果某段新代码不小心把 `DONE` 改回了 `EXECUTE`，或者在 `PAUSED_HITL` 未经审批就跳进了 `EXECUTE`，状态机立刻抛出 `InvalidTransitionError` 并中止，绝不让 Bug 悄悄带着脏状态往下跑。
+
+## 10.3 四维停止条件与预算护栏（Stop Conditions） {#sec-stop-conditions}
+
+在现实工程里，一个 Agent 循环**什么时候必须停下来**，往往比它“怎么继续思考”更重要。如图 @fig-stop-conditions 所示，Mini Coding Agent v1 在每一次准备进入 `THINK` 或 `EXECUTE` 之前，都强制通过一道四通道预算与熔断守卫闸门（`GuardGate`）。
+
+![四维预算护栏与熔断守卫闸门架构图](../../figures/ch10/fig-10-02-stop-conditions.jpg){#fig-stop-conditions width="100%"}
+
+| 护栏维度 | 典型默认值（本地研发任务） | 计量口径 | 触碰阈值后的处置动作 |
+|---|---|---|---|
+| **最大步数（Max Steps）** | 25 步（简单问答 8 步） | 累计完成的 `THINK` 轮次 | 触发“最后一轮收口模式”：禁用所有工具，强制基于已有线索输出阶段性报告 |
+| **Token 总预算（Token Budget）** | 120,000 ~ 300,000 Token | `prompt + completion + thinking` 累计 | 超过 80% 时向模型注入节省预算提醒；超过 100% 强制进入 `FAILED_ABORT` |
+| **墙钟超时（Wall-Clock Timeout）** | 300 秒（单工具 30 秒） | 自 `INIT` 起的单调时钟 `time.monotonic()` | 取消在途协程、终止子进程组、保留已落盘文件快照并返回部分结论 |
+| **连续错误与环路熔断** | 连续报错 ≥ 4 次或同参 ≥ 3 次 | `consecutive_errors` + `LoopDetector` | 阻止继续盲试，将完整报错轨迹打包交还用户决定下一步 |
+
+### 10.3.1 优雅终结：给用户“半成品线索”而不是白屏报错
+
+很多初版 Agent 一旦触碰 `max_steps` 或 `budget_exceeded`，就直接 `raise RuntimeError("Exceeded max steps")`，让用户对着一行冷冰冰的异常栈发呆——可实际上，Agent 在前 24 步里可能已经精准定位了 3 个嫌疑文件、跑出了关键报错行号，只差最后一步汇总没来得及吐出来！
+
+正确的工程收口策略是**“预留 1 次无工具收口预算（Final Wrap-up Call）”**：在步数耗尽（或 Token 达到 92%）时，向系统消息注入一句强制提示——*“你已用尽执行预算，本轮禁用所有工具调用。请立即用简洁结构总结：1. 已确认的事实与已完成修改；2. 尚未解决的卡点；3. 建议用户下一步核查什么。”* 这一次额外的轻量总结调用成本不到全局预算的 3%，却能让任务失败时的用户体验天差地别。
+
+## 10.4 事件溯源会话日志（Append-Only Event Stream） {#sec-event-stream}
+
+如果说状态机保证了执行过程“不跑偏”，那么**仅追加的事件溯源日志（Append-Only Event Stream）**就保证了执行过程“全透明、可回放、可审计”。如图 @fig-event-stream-trace 所示，Harness 运行时不再到处零散写 `print()` 或随意修改历史消息对象，而是把每一次状态变化、每一块流式输出、每一次工具入参与返回值，都封装成带单调递增序号 `seq` 与时间戳的不可变事件，追加写入统一的事件流。
+
+![仅追加事件溯源日志流及三大下游消费者架构图](../../figures/ch10/fig-10-03-event-stream-trace.jpg){#fig-event-stream-trace width="100%"}
+
+同一份事件流天然服务于三个完全解耦的下游消费者：
+1. **UI 实时流（Live Stream）**：通过 SSE 或 WebSocket 订阅新到达的 `llm_delta`、`tool_started`、`tool_finished` 事件，让终端或网页界面流畅呈现进度条、折叠工具卡与实时输出。
+2. **回放调试器（Replay / Debugger）**：当线上某次任务跑偏时，研发同学只需拿到 `run_id`，按 `seq` 从头回放 `jsonl` 事件文件，就能 1:1 复原当时每一轮模型看到的完整上下文、发出的参数、消耗的 Token 与耗时分布——彻底告别“在我电脑上复现不了”。
+3. **审计与指标仓库（Audit & Metrics Store）**：异步消费事件流，自动聚合每个版本的平均步数、工具失败率、单任务成本、P95 延迟与熔断率，直接喂给第 17 章和第 21 章的评测与可观测看板。
+
+### 10.4.1 实战：Append-Only 事件存储模块（`event_store.py`）
+
+下面的 `event_store.py` 使用零外部依赖的纯 Python 标准库实现，支持内存订阅者实时推送与本地 JSONL 持久化落盘（天然适配 Git 与终端排障）。
+
+```python
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Dict, List, Literal, Optional
+
+
+EventType = Literal[
+    "run_started",
+    "state_changed",
+    "llm_delta",
+    "llm_finished",
+    "tool_requested",
+    "tool_started",
+    "tool_finished",
+    "observation_recorded",
+    "context_compacted",
+    "approval_requested",
+    "guard_triggered",
+    "run_completed",
+    "run_aborted",
+]
+
+
+@dataclass(frozen=True)
+class HarnessEvent:
+    """单条不可变的 Agent 运行时事件记录。"""
+    run_id: str
+    seq: int
+    event_type: EventType
+    ts_ms: int
+    payload: Dict[str, Any] = field(default_factory=dict)
+
+    def to_json_line(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=False, separators=(",", ":"))
+
+
+class EventStore:
+    """支持内存回放、实时订阅与 JSONL 文件追加落盘的事件流存储。"""
+
+    def __init__(self, run_id: str, jsonl_path: Optional[str] = None) -> None:
+        self.run_id = run_id
+        self.jsonl_path = jsonl_path
+        self._seq = 0
+        self._events: List[HarnessEvent] = []
+        self._subscribers: List[Callable[[HarnessEvent], None]] = []
+
+        if self.jsonl_path:
+            os.makedirs(os.path.dirname(os.path.abspath(self.jsonl_path)), exist_ok=True)
+
+    def subscribe(self, callback: Callable[[HarnessEvent], None]) -> None:
+        self._subscribers.append(callback)
+
+    def emit(self, event_type: EventType, payload: Optional[Dict[str, Any]] = None) -> HarnessEvent:
+        self._seq += 1
+        evt = HarnessEvent(
+            run_id=self.run_id,
+            seq=self._seq,
+            event_type=event_type,
+            ts_ms=int(time.time() * 1000),
+            payload=payload or {},
+        )
+        self._events.append(evt)
+        if self.jsonl_path:
+            with open(self.jsonl_path, "a", encoding="utf-8") as fp:
+                fp.write(evt.to_json_line() + "\n")
+        for sub in self._subscribers:
+            sub(evt)
+        return evt
+
+    def all_events(self) -> List[HarnessEvent]:
+        return list(self._events)
+
+    def summarize_metrics(self) -> Dict[str, Any]:
+        """从事件流确定性聚合关键运维指标。"""
+        tool_calls = sum(1 for e in self._events if e.event_type == "tool_started")
+        tool_errors = sum(
+            1 for e in self._events if e.event_type == "tool_finished" and not e.payload.get("ok", True)
+        )
+        total_tokens = sum(
+            int(e.payload.get("total_tokens", 0))
+            for e in self._events
+            if e.event_type == "llm_finished"
+        )
+        duration_ms = (
+            self._events[-1].ts_ms - self._events[0].ts_ms if len(self._events) >= 2 else 0
+        )
+        return {
+            "run_id": self.run_id,
+            "event_count": len(self._events),
+            "tool_calls": tool_calls,
+            "tool_errors": tool_errors,
+            "total_tokens": total_tokens,
+            "duration_ms": duration_ms,
+        }
+
+
+def replay_jsonl(path: str) -> List[HarnessEvent]:
+    """从 JSONL 文件按序加载事件流，供离线回放与回归断言使用。"""
+    events: List[HarnessEvent] = []
+    with open(path, "r", encoding="utf-8") as fp:
+        for line in fp:
+            raw = line.strip()
+            if not raw:
+                continue
+            data = json.loads(raw)
+            events.append(HarnessEvent(**data))
+    return events
+```
+
+## 10.5 实战：Mini Coding Agent v1 核心执行循环（`agent_loop_v1.py`） {#sec-ch10-practice}
+
+现在把显式九态状态机、四维预算护栏（`BudgetConfig` + `GuardGate`）与 `EventStore` 装配在一起，写出可独立运行与单元测试的 **Mini Coding Agent v1** 核心内核 `agent_loop_v1.py`。在后续第 11~16 章里，我们将严格基于这个接口增量演进出 `v2` 到 `v6`。
+
+```python
+import hashlib
+import json
+import time
+import uuid
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, Dict, List, Optional, Set
+
+
+class AgentState(str, Enum):
+    """Mini Coding Agent v1 显式九态枚举。"""
+    INIT = "INIT"
+    THINK = "THINK"
+    TOOL_CALL = "TOOL_CALL"
+    EXECUTE = "EXECUTE"
+    OBSERVE = "OBSERVE"
+    COMPACT = "COMPACT"
+    PAUSED_HITL = "PAUSED_HITL"
+    DONE = "DONE"
+    FAILED_ABORT = "FAILED_ABORT"
+
+
+ALLOWED_TRANSITIONS: Dict[AgentState, Set[AgentState]] = {
+    AgentState.INIT: {AgentState.THINK, AgentState.FAILED_ABORT},
+    AgentState.THINK: {AgentState.TOOL_CALL, AgentState.DONE, AgentState.COMPACT, AgentState.FAILED_ABORT},
+    AgentState.TOOL_CALL: {AgentState.EXECUTE, AgentState.PAUSED_HITL, AgentState.OBSERVE, AgentState.FAILED_ABORT},
+    AgentState.EXECUTE: {AgentState.OBSERVE, AgentState.FAILED_ABORT},
+    AgentState.OBSERVE: {AgentState.THINK, AgentState.COMPACT, AgentState.PAUSED_HITL, AgentState.FAILED_ABORT},
+    AgentState.COMPACT: {AgentState.THINK, AgentState.FAILED_ABORT},
+    AgentState.PAUSED_HITL: {AgentState.EXECUTE, AgentState.THINK, AgentState.FAILED_ABORT},
+    AgentState.DONE: set(),
+    AgentState.FAILED_ABORT: set(),
+}
+
+
+class InvalidTransitionError(RuntimeError):
+    """状态机发生未授权迁移时抛出。"""
+
+
+@dataclass
+class BudgetConfig:
+    """四维预算与熔断护栏配置。"""
+    max_steps: int = 20
+    max_total_tokens: int = 120_000
+    max_wall_seconds: float = 300.0
+    max_consecutive_errors: int = 4
+    max_same_tool_call: int = 3
+    max_observation_chars: int = 4_000
+    compact_watermark_tokens: int = 80_000
+
+
+@dataclass
+class ToolCallReq:
+    """模型单步请求的工具调用描述。"""
+    call_id: str
+    name: str
+    arguments: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LLMResponse:
+    """模型适配器返回的统一响应结构。"""
+    text: str
+    tool_calls: List[ToolCallReq] = field(default_factory=list)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    thinking_tokens: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens + self.thinking_tokens
+
+
+@dataclass
+class RunResult:
+    """Mini Coding Agent v1 最终运行结果。"""
+    run_id: str
+    final_state: AgentState
+    answer: str
+    stop_reason: str
+    steps_taken: int
+    total_tokens: int
+    duration_seconds: float
+    events_count: int
+
+
+def _call_fingerprint(req: ToolCallReq) -> str:
+    payload = json.dumps({"name": req.name, "args": req.arguments}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+class HarnessV1:
+    """Mini Coding Agent v1 控制壳层核心实现。"""
+
+    def __init__(
+        self,
+        llm_fn: Callable[[List[Dict[str, Any]], bool], LLMResponse],
+        tool_exec_fn: Callable[[ToolCallReq], tuple[bool, str]],
+        budget: Optional[BudgetConfig] = None,
+        event_sink: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    ) -> None:
+        self.llm_fn = llm_fn
+        self.tool_exec_fn = tool_exec_fn
+        self.budget = budget or BudgetConfig()
+        self.event_sink = event_sink
+        self.state: AgentState = AgentState.INIT
+        self._events_count = 0
+
+    def _emit(self, evt_type: str, payload: Dict[str, Any]) -> None:
+        self._events_count += 1
+        if self.event_sink is not None:
+            self.event_sink(evt_type, payload)
+
+    def _transition(self, target: AgentState, reason: str = "") -> None:
+        if target not in ALLOWED_TRANSITIONS[self.state]:
+            raise InvalidTransitionError(f"非法状态迁移: {self.state.value} -> {target.value}")
+        prev = self.state
+        self.state = target
+        self._emit("state_changed", {"from": prev.value, "to": target.value, "reason": reason})
+
+    def _truncate(self, text: str) -> str:
+        limit = self.budget.max_observation_chars
+        if len(text) <= limit:
+            return text
+        return f"{text[:limit - 80]}\n...[已截断，原始长度 {len(text)} 字符]..."
+
+    def _check_hard_guards(
+        self,
+        steps: int,
+        total_tokens: int,
+        elapsed: float,
+        consecutive_errors: int,
+    ) -> Optional[str]:
+        if elapsed >= self.budget.max_wall_seconds:
+            return f"wall_timeout:{elapsed:.1f}s>={self.budget.max_wall_seconds}s"
+        if total_tokens >= self.budget.max_total_tokens:
+            return f"token_budget:{total_tokens}>={self.budget.max_total_tokens}"
+        if consecutive_errors >= self.budget.max_consecutive_errors:
+            return f"error_streak:{consecutive_errors}>={self.budget.max_consecutive_errors}"
+        if steps >= self.budget.max_steps:
+            return f"max_steps:{steps}>={self.budget.max_steps}"
+        return None
+
+    def run(self, user_goal: str, system_prompt: str = "", run_id: Optional[str] = None) -> RunResult:
+        rid = run_id or f"run_{uuid.uuid4().hex[:12]}"
+        start_ts = time.monotonic()
+        self.state = AgentState.INIT
+        self._events_count = 0
+        self._emit("run_started", {"run_id": rid, "goal_preview": user_goal[:120]})
+
+        messages: List[Dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_goal})
+
+        steps = 0
+        total_tokens = 0
+        consecutive_errors = 0
+        seen_calls: Dict[str, int] = {}
+        final_answer = ""
+        stop_reason = "completed"
+
+        self._transition(AgentState.THINK, "init_done")
+
+        while self.state not in {AgentState.DONE, AgentState.FAILED_ABORT}:
+            elapsed = time.monotonic() - start_ts
+            guard_hit = self._check_hard_guards(steps, total_tokens, elapsed, consecutive_errors)
+
+            if guard_hit is not None:
+                self._emit("guard_triggered", {"reason": guard_hit, "steps": steps, "tokens": total_tokens})
+                stop_reason = guard_hit
+                # 预留一次禁用工具的优雅收口摘要
+                messages.append({
+                    "role": "system",
+                    "content": f"系统护栏触发（{guard_hit}），本轮禁用所有工具，请立即总结已确认事实、未解卡点与下一步建议。",
+                })
+                wrap_resp = self.llm_fn(messages, False)
+                total_tokens += wrap_resp.total_tokens
+                final_answer = wrap_resp.text or f"任务因触发护栏中止：{guard_hit}"
+                self._transition(AgentState.FAILED_ABORT, guard_hit)
+                break
+
+            if self.state == AgentState.THINK:
+                steps += 1
+                resp = self.llm_fn(messages, True)
+                total_tokens += resp.total_tokens
+                self._emit("llm_finished", {
+                    "step": steps,
+                    "prompt_tokens": resp.prompt_tokens,
+                    "completion_tokens": resp.completion_tokens,
+                    "thinking_tokens": resp.thinking_tokens,
+                    "total_tokens": resp.total_tokens,
+                    "has_tool_calls": bool(resp.tool_calls),
+                })
+
+                if not resp.tool_calls:
+                    final_answer = resp.text
+                    messages.append({"role": "assistant", "content": resp.text})
+                    self._transition(AgentState.DONE, "no_more_tool_calls")
+                    break
+
+                messages.append({
+                    "role": "assistant",
+                    "content": resp.text,
+                    "tool_calls": [{"id": c.call_id, "name": c.name, "arguments": c.arguments} for c in resp.tool_calls],
+                })
+                pending_calls = resp.tool_calls
+                self._transition(AgentState.TOOL_CALL, f"{len(pending_calls)}_calls")
+
+            elif self.state == AgentState.TOOL_CALL:
+                blocked_msgs: List[Dict[str, Any]] = []
+                valid_calls: List[ToolCallReq] = []
+                for req in pending_calls:
+                    fp = _call_fingerprint(req)
+                    seen_calls[fp] = seen_calls.get(fp, 0) + 1
+                    if seen_calls[fp] >= self.budget.max_same_tool_call:
+                        msg = f"[GUARD_BLOCK] 重复调用 `{req.name}` 达 {seen_calls[fp]} 次，已拦截，请更换策略。"
+                        blocked_msgs.append({"role": "tool", "tool_call_id": req.call_id, "name": req.name, "content": msg})
+                        consecutive_errors += 1
+                    else:
+                        valid_calls.append(req)
+
+                if not valid_calls:
+                    messages.extend(blocked_msgs)
+                    self._transition(AgentState.OBSERVE, "all_calls_blocked")
+                else:
+                    messages.extend(blocked_msgs)
+                    pending_calls = valid_calls
+                    self._transition(AgentState.EXECUTE, "validated")
+
+            elif self.state == AgentState.EXECUTE:
+                for req in pending_calls:
+                    self._emit("tool_started", {"call_id": req.call_id, "name": req.name})
+                    ok, raw_out = self.tool_exec_fn(req)
+                    obs = self._truncate(raw_out)
+                    self._emit("tool_finished", {"call_id": req.call_id, "name": req.name, "ok": ok, "obs_len": len(obs)})
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": req.call_id,
+                        "name": req.name,
+                        "content": obs if ok else f"[TOOL_ERROR] {obs}",
+                    })
+                    if ok:
+                        consecutive_errors = 0
+                    else:
+                        consecutive_errors += 1
+                self._transition(AgentState.OBSERVE, "exec_done")
+
+            elif self.state == AgentState.OBSERVE:
+                if total_tokens >= self.budget.compact_watermark_tokens:
+                    self._transition(AgentState.COMPACT, "watermark_reached")
+                else:
+                    self._transition(AgentState.THINK, "continue_loop")
+
+            elif self.state == AgentState.COMPACT:
+                # v1 仅保留占位钩子，v2（第 11 章）将注入完整四级压缩管线
+                self._emit("context_compacted", {"tokens_before": total_tokens, "mode": "v1_noop_hook"})
+                self._transition(AgentState.THINK, "compact_done")
+
+        duration = round(time.monotonic() - start_ts, 3)
+        self._emit("run_completed" if self.state == AgentState.DONE else "run_aborted", {
+            "stop_reason": stop_reason,
+            "steps": steps,
+            "total_tokens": total_tokens,
+            "duration_seconds": duration,
+        })
+        return RunResult(
+            run_id=rid,
+            final_state=self.state,
+            answer=final_answer,
+            stop_reason=stop_reason,
+            steps_taken=steps,
+            total_tokens=total_tokens,
+            duration_seconds=duration,
+            events_count=self._events_count,
+        )
+```
+
+## 10.6 取消令牌（Cancellation Token）与异步流式信号处理 {#sec-cancellation}
+
+在真实交互式终端（CLI）或 Web IDE 里，用户按下 `Ctrl+C` 或点击“停止生成”是非常高频的正常操作——可能他们看到 Agent 正打算去读一个无关的大目录，或者临时想补一句约束条件。如果 Harness 没设计好**协作式取消令牌（Cancellation Token）**，前端界面虽然停止转圈了，后端的 LLM 流式请求和子进程 `pytest` 却还在后台继续狂奔 30 秒，白白烧掉数万 Token 甚至把工作区文件改乱。
+
+一个稳健的取消机制包含三层联动：
+1. **检查点主动轮询**：在状态机每次进入 `THINK`、`EXECUTE` 以及每个流式 Chunk 到达时，调用 `cancel_token.is_cancelled()`。一旦置位，立即终止当前流并跳转至 `FAILED_ABORT`（`stop_reason="cancelled_by_user"`）。
+2. **工具子进程组强杀**：执行外部命令时使用新进程组（POSIX 下 `start_new_session=True`），收到取消信号时向整个进程组发送 `SIGTERM`，宽限 2 秒不退出再发 `SIGKILL`，防止孙子进程（如 `npm test` 拉起的 Node 工作进程）变成孤儿进程一直占着端口。
+3. **半途状态干净收尾**：取消后确保最后一条消息数组处于合法配对状态（如果某条 `assistant.tool_calls` 已经落盘，必须为未执行完的每个 `tool_call_id` 补齐一条 `"[CANCELLED] 用户已中止执行"` 的 `tool` 结果消息），否则下一轮用户继续追问时，几乎所有主流模型 API 都会直接报错 `Invalid message sequence: unmatched tool_call_id`！
+
+## 10.7 常见 Harness 设计反模式与故障复盘 {#sec-ch10-antipatterns}
+
+### 10.7.1 案例一：取消生成后下一轮对话全线 400 报错
+
+某团队的 Coding Agent 网页版上线后，客服收到大量反馈：“只要我中途点过一次‘停止生成’，这个会话就彻底废了，后面发什么都报 `400 Bad Request`。”排查事件流 JSONL 文件后，10 秒钟就抓到了真凶：第 4 轮助手同时发出了 3 个 `tool_calls`（`c1`, `c2`, `c3`），第 1 个工具跑完时用户点了停止，后端立刻退出循环，导致消息历史里留下了挂单的 `c2` 和 `c3` 没有对应的 `role: "tool"` 回包。用户第 5 轮发新问题时，模型 API 严格校验协议配对直接拒收。
+
+**根治措施**：在 `HarnessV1` 的 `finally` 收尾块里增加**消息配对不变量校验器**——扫描历史里所有未闭合的 `tool_call_id`，自动补齐占位 `role: "tool"` 记录（标记为 `cancelled`），确保会话历史在任何退出路径下都满足协议合法性。
+
+### 10.7.2 案例二：单步超时和总超时混为一谈
+
+另一家团队只给整个任务设了 120 秒总超时，却没给单次工具调用设独立超时。某次 Agent 运行 `python manage.py shell` 进入了等待标准输入的交互提示符，工具子进程整整卡死 120 秒，直到把全局任务时间吃光才被强杀，浪费了一次完整的任务机会。正确做法是**分层超时**：单次 `read_file/grep` 5~10 秒、单次测试/构建命令 30~60 秒、单次 LLM 请求 45~90 秒、全局任务 300~600 秒。
+
+### 10.7.3 案例三：把业务状态藏在模型记忆里而非 Harness 结构体
+
+不少团队在 Prompt 里要求模型“每次回复都在末尾维护一份已修改文件列表 JSON”。到了第 15 轮，模型不小心漏掉了一个文件或写错了文件名，下游校验全乱套。铁律很简单：**凡是程序能 100% 确定统计的事实——修改过哪些文件、跑过哪条测试命令、消耗了多少 Token、当前第几步——一律由 Harness 用内存/数据库字段确定性记录，绝不指望 LLM 用嘴去数。**
+
+## 10.8 给 Agent Harness 写确定性单元测试（无需联网调 LLM） {#sec-ch10-testing}
+
+为什么本章的 `HarnessV1` 要把 `llm_fn` 和 `tool_exec_fn` 全部做成可注入的回调函数？核心目的就是**让你在 CI 流水线里用毫秒级速度、零 API 费用、100% 可复现地测试整个控制壳层**。下面的 `test_harness_v1.py` 演示了最值得写进 CI 的四类契约测试：正常收口、重复调用拦截、连续错误熔断与最大步数优雅摘要。
+
+```python
+from typing import Dict, List
+
+
+def run_harness_contract_checks(harness_cls, llm_resp_cls, tool_req_cls, budget_cls, state_enum) -> Dict[str, bool]:
+    """无需联网调 LLM，直接验证 Harness 状态机与护栏契约。"""
+    results: Dict[str, bool] = {}
+
+    # 1. 正常路径：第 1 步调工具，第 2 步完成
+    step_counter = [0]
+    def ok_llm(msgs, allow_tools):
+        step_counter[0] += 1
+        if step_counter[0] == 1:
+            return llm_resp_cls(
+                text="先读文件",
+                tool_calls=[tool_req_cls("c1", "read_file", {"path": "app.py"})],
+                prompt_tokens=100,
+                completion_tokens=40,
+            )
+        return llm_resp_cls(text="已修复完毕", prompt_tokens=150, completion_tokens=30)
+
+    def ok_tool(req):
+        return True, "def hello(): return 'world'"
+
+    r1 = harness_cls(ok_llm, ok_tool, budget_cls(max_steps=5)).run("检查 app.py")
+    results["normal_completion"] = (r1.final_state == state_enum.DONE and r1.steps_taken == 2)
+
+    # 2. 死循环拦截：始终发完全相同的工具调用
+    def loop_llm(msgs, allow_tools):
+        if not allow_tools:
+            return llm_resp_cls(text="阶段性摘要：陷入重复调用", prompt_tokens=80, completion_tokens=20)
+        return llm_resp_cls(
+            text="再读一次",
+            tool_calls=[tool_req_cls("c_dup", "read_file", {"path": "same.py"})],
+            prompt_tokens=50,
+            completion_tokens=20,
+        )
+
+    r2 = harness_cls(
+        loop_llm,
+        ok_tool,
+        budget_cls(max_steps=10, max_same_tool_call=2, max_consecutive_errors=2),
+    ).run("死循环测试")
+    results["loop_breaker_triggered"] = (r2.final_state == state_enum.FAILED_ABORT and "error_streak" in r2.stop_reason)
+
+    # 3. 最大步数护栏 + 优雅收口摘要
+    call_n = [0]
+    def endless_llm(msgs, allow_tools):
+        call_n[0] += 1
+        if not allow_tools:
+            return llm_resp_cls(text="已达步数上限，以下为阶段结论", prompt_tokens=60, completion_tokens=20)
+        return llm_resp_cls(
+            text="继续查",
+            tool_calls=[tool_req_cls(f"c{call_n[0]}", "read_file", {"path": f"f{call_n[0]}.py"})],
+            prompt_tokens=50,
+            completion_tokens=10,
+        )
+
+    r3 = harness_cls(endless_llm, ok_tool, budget_cls(max_steps=3)).run("步数上限测试")
+    results["max_steps_graceful_wrapup"] = (
+        r3.final_state == state_enum.FAILED_ABORT
+        and "max_steps" in r3.stop_reason
+        and "阶段结论" in r3.answer
+    )
+    return results
+```
+
+在真实的仓库中，建议把这套契约测试扩展到涵盖：**工具返回超大输出被截断、非法状态迁移抛错、Token 预算精确熔断、中途取消后 `tool_call_id` 自动补齐闭合**等所有边界情况。记住一条准则：大模型输出可以有随机性，但 **Agent Harness 本身必须像数据库内核一样确定、可测、零惊喜。**
+
+## 10.9 版本演进自检：Mini Coding Agent v1 交付了什么 {#sec-ch10-deliverable}
+
+在推进下一章之前，先对照本版目标盘点 `v1` 的边界与已知短板：
+
+- **已具备能力**：显式九态状态机、非法迁移硬断言、四维预算与熔断护栏、最后一轮无工具优雅收口摘要、不可变 JSONL 事件溯源日志、零联网确定性契约测试。
+- **刻意留待后续版本解决的短板**：
+  - `COMPACT` 状态目前还是占位钩子（`v1_noop_hook`），长任务跑过 15 轮依然会撑爆上下文窗口或打废 KV Cache —— **第 11 章（v2）**立刻解决！
+  - 工具执行 `tool_exec_fn` 还没有权限矩阵、参数策略校验和原子文件补丁回滚 —— **第 12 章（v3）**解决！
+  - `PAUSED_HITL` 状态还没有持久化审批卡与恢复协议 —— **第 13 章（v4）**解决！
+
+## 10.10 异步事件驱动运行时与流式背压控制 {#sec-ch10-async-stream}
+
+当 Mini Coding Agent v1 从本地单人命令行工具（CLI）迁移到 Web IDE 或团队共享后端服务时，很快会撞上两个此前在同步代码里根本不存在的并发问题：**慢客户端拖慢整个事件循环（Backpressure）**，以及**长时间无输出导致反向代理（Nginx / Envoy）静默掐断连接**。
+
+### 10.10.1 有界队列与事件分级丢弃策略
+
+在第 10.4.1 节的 `EventStore` 中，我们用同步回调 `for sub in self._subscribers: sub(evt)` 推送事件。如果在 Web 服务里，某个用户的浏览器标签页切到了后台、或者弱网导致 WebSocket 发送缓冲区堵塞，同步写入就会阻塞整个 `HarnessV1.run()` 执行循环——模型早就算完了下一步，却卡在等待给前端发一个无关紧要的进度字母上。
+
+生产级事件总线必须做到**核心状态落盘与 UI 推送解耦**，并对事件按重要性分级：
+- **关键状态事件（不可丢弃）**：`run_started`、`state_changed`、`tool_started`、`tool_finished`、`approval_requested`、`run_completed`、`run_aborted`。这些事件必须写入持久化 JSONL/数据库，且在前端重连时支持按 `last_seq` 补发追帧。
+- **高频增量流事件（允许合并或降采样）**：`llm_delta`。模型每秒可能吐出 80~150 个极短文本片段，如果下游网络跟不上，把 10 个连续的 `delta` 合并成 1 个批量包推送，或者以 50 ms 为窗口做节流刷新，能瞬间把网络帧开销压低一个数量级，同时肉眼完全看不出卡顿。
+
+### 10.10.2 心跳保活（Heartbeat）与断线续传
+
+云端负载均衡器与 Nginx 反向代理通常配有默认的 `proxy_read_timeout 60s`。当 Agent 正在 `EXECUTE` 状态里默默跑一套耗时 75 秒的单元测试，或者在原生推理模型里长考 65 秒没有吐出可见正文时，连接线上没有任何字节流动，中间代理就会毫不留情地断开 SSE / WebSocket，让用户以为任务彻底失败。
+
+工程标准解法非常简洁：
+1. 在流式推送协程旁挂一个轻量心跳定时器，每 **15 秒**向客户端发送一条注释帧（SSE `: ping\n\n`）或 `heartbeat` 事件，刷新所有中间代理的空闲计时器。
+2. 允许前端断线重连时携带 `run_id` 与上次已收到的最大序号 `after_seq`，后端直接从 `EventStore` 内存缓冲或 JSONL 文件里补齐缺失事件，接着推送实时进度——**前端刷新页面绝不中断后端正在执行的任务**（除非用户主动点击取消）。
+
+## 10.11 消息协议不变量校验与自动修复器（`message_invariants.py`） {#sec-ch10-invariants}
+
+在第 10.7.1 节的事故复盘里，我们看到只要中途取消导致一条 `tool_call_id` 没有对应的 `role: "tool"` 回包，后续整个会话都会陷入无限 `400 Bad Request` 瘫痪。与其依赖每个开发者在十几处 `break`、`return`、`except` 分支里小心翼翼地手动补包，不如把**消息数组协议合法性**封装成一个独立、可单测的边界守卫，在每次调用 LLM API 之前强制执行一遍。
+
+```python
+from typing import Any, Dict, List, Set, Tuple
+
+
+def validate_and_repair_messages(
+    messages: List[Dict[str, Any]],
+    cancel_placeholder: str = "[CANCELLED] 执行在完成前被中止或未收到回包，请勿假设该操作已成功。",
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    校验并修复对话历史中的协议不变量：
+    1. 所有 assistant.tool_calls 必须紧跟对应的 role='tool' 回包；
+    2. 丢弃没有上游 tool_call 声明的孤儿 role='tool' 消息；
+    3. 确保连续的空助手占位消息不会破坏轮次结构。
+    返回 (修复后的新消息列表, 本次执行的修复告警列表)。
+    """
+    repaired: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+
+    # 第一遍：收集所有已合法声明的 tool_call_id
+    declared_ids: Set[str] = set()
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                tc_id = tc.get("id")
+                if tc_id:
+                    declared_ids.add(str(tc_id))
+
+    # 预先索引所有已存在的 tool 结果，便于紧跟 assistant 补齐缺失项
+    tool_results_by_id: Dict[str, Dict[str, Any]] = {}
+    for msg in messages:
+        if msg.get("role") == "tool":
+            cid = str(msg.get("tool_call_id", ""))
+            if cid and cid in declared_ids and cid not in tool_results_by_id:
+                tool_results_by_id[cid] = msg
+
+    emitted_tool_ids: Set[str] = set()
+    for idx, msg in enumerate(messages):
+        role = msg.get("role")
+        if role == "tool":
+            cid = str(msg.get("tool_call_id", ""))
+            if cid not in declared_ids:
+                warnings.append(f"idx={idx} 移除孤儿 tool 消息（未找到对应 call_id={cid}）")
+            elif cid in emitted_tool_ids:
+                warnings.append(f"idx={idx} 移除重复 tool 消息（call_id={cid}）")
+            continue
+
+        repaired.append(dict(msg))
+        if role == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                cid = str(tc.get("id", ""))
+                name = str(tc.get("name", "unknown_tool"))
+                if not cid:
+                    warnings.append(f"idx={idx} 发现缺少 id 的 tool_call（name={name}）")
+                    continue
+                if cid in tool_results_by_id:
+                    repaired.append(dict(tool_results_by_id[cid]))
+                else:
+                    repaired.append({
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": name,
+                        "content": cancel_placeholder,
+                    })
+                    warnings.append(f"idx={idx} 自动补齐缺失 tool 回包（call_id={cid}, name={name}）")
+                emitted_tool_ids.add(cid)
+
+    return repaired, warnings
+```
+
+这段不到 55 行的函数在工程上极其省心：它既是取消恢复时的安全网，也是第 11 章执行历史消息裁剪与摘要压缩时**防止截断切开一对 `(tool_call, tool_result)` 的最后一道防火墙**。只要在每一次发往上游模型网关之前过一遍 `validate_and_repair_messages()`，你的 Coding Agent 就再也不会因为协议序列错乱而整会话报废。
+
+## 10.12 多模型适配器层设计：屏蔽厂商 API 协议差异 {#sec-ch10-provider-adapter}
+
+一个能活过半年的生产级 Agent Harness，几乎不可能永久绑死在某一家模型供应商的 SDK 上。你可能白天用强推理模型跑复杂重构，晚上把批量代码审查切到更便宜的开源/轻量托管模型，或者在某家 API 发生区域性故障时 3 秒内自动切换到备用供应商。
+
+如果在 `HarnessV1` 里直接引用 `openai.types.chat.*` 或 `anthropic.types.*`，每次换模型都得把核心状态机翻个底朝天。因此，`v1` 坚持采用**内部规范化协议（Canonical IR）+ 极薄的 Provider Adapter 层**：
+
+| 抽象维度 | 内部规范化结构（Harness 层可见） | 各厂商适配层负责转换的差异点 |
+|---|---|---|
+| **消息角色与顺序** | `system / user / assistant / tool` | 部分厂商要求 `system` 作为独立顶层参数而非消息数组首项；部分要求合并相邻 `user` 消息 |
+| **工具调用表达** | `ToolCallReq(call_id, name, arguments: dict)` | `arguments` 在不同厂商里可能是 JSON 字符串或已解析字典；工具回包可能是独立 `tool` 角色或嵌套在 `user` 块内的 `tool_result` |
+| **思考块（Thinking）** | 独立可选字段 `thinking_text` + `signature` | 同回合内是否强制回传签名块；计费时 `thinking_tokens` 是否包含在 `completion_tokens` 内 |
+| **流式结束原因** | `stop / tool_calls / max_tokens / refusal` | 统一映射 `end_turn`、`STOP`、`length`、`MAX_TOKENS` 等各家命名 |
+| **限流与可重试错误** | `RateLimitError / TransientError / FatalError` | 解析 HTTP `429 Retry-After` 响应头，区分“临时抖动可指数退避”与“认证失败/上下文超长禁止盲目重试” |
+
+### 10.12.1 退避重试与“上下文超长”快速失败
+
+针对上游模型调用的错误处理，Harness 层应当严格区分两类截然不同的错误：
+- **瞬态故障（`429`、`502`、`503`、`504`、连接重置）**：执行带全抖动（Full Jitter）的指数退避重试（例如 `0.8s → 1.6s → 3.2s`，上限 3 次，优先遵循服务器返回的 `Retry-After` 头）。
+- **确定性请求错误（`400` 参数错、`401/403` 鉴权错、`context_length_exceeded`）**：**绝对不要原样重试**！对于 `400 context_length_exceeded`，应当立刻捕获并触发状态机跳转至 `COMPACT`（强制压缩一次历史后再试一次），而不是直接把任务判死刑；对于 `401/403`，立即中止并上报运维告警。
+
+## 10.13 工作区状态跟踪：用确定性 Git 快照锚定事实 {#sec-ch10-workspace-state}
+
+Mini Coding Agent 和普通问答机器人的最大区别在于：**它操作的对象是一个真实变化的文件系统仓库**。在长任务执行到第 12 步时，用户和 Agent 都需要回答三个完全确定性的问题：
+1. 在这次任务开始之前，仓库工作区本来有没有用户未提交的改动（Dirty Tree）？
+2. 截止到当前这一步，Agent 到底新增、修改或删除了哪几个文件，增删了多少行？
+3. 如果用户对最终结果不满意，能不能**只一键回滚 Agent 本次做的修改**，而绝不误伤用户原本写到一半的代码？
+
+答案是利用 Git 原生的轻量快照能力，在 `INIT` 状态创建一份无侵入的工作区基线（Baseline）：
+
+```python
+import subprocess
+from dataclasses import dataclass, field
+from typing import List
+
+
+@dataclass
+class WorkspaceSnapshot:
+    """任务启动或阶段结束时的工作区确定性状态快照。"""
+    repo_root: str
+    head_commit: str
+    dirty_files: List[str] = field(default_factory=list)
+    diff_stat: str = ""
+
+
+def _run_git(repo_root: str, args: List[str]) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def capture_workspace_snapshot(repo_root: str) -> WorkspaceSnapshot:
+    """只读采集当前仓库 HEAD、未提交文件清单与 diff 统计。"""
+    head = _run_git(repo_root, ["rev-parse", "--short", "HEAD"])
+    status_out = _run_git(repo_root, ["status", "--porcelain"])
+    dirty: List[str] = []
+    for line in status_out.splitlines():
+        if len(line) >= 4:
+            dirty.append(line[3:].strip())
+    diff_stat = _run_git(repo_root, ["diff", "--stat"])
+    return WorkspaceSnapshot(
+        repo_root=repo_root,
+        head_commit=head or "UNCOMMITTED_REPO",
+        dirty_files=sorted(dirty),
+        diff_stat=diff_stat,
+    )
+
+
+def compute_agent_touched_files(baseline: WorkspaceSnapshot, current: WorkspaceSnapshot) -> List[str]:
+    """对比基线与当前状态，粗略列出本轮任务期间新出现变动的文件集合。"""
+    base_set = set(baseline.dirty_files)
+    return sorted(f for f in current.dirty_files if f not in base_set)
+```
+
+请注意这里的一个克制设计：我们刻意**没有**在 `INIT` 时自动执行 `git stash` 或强制创建隐藏 commit 去改动用户的分支状态，而是先以**纯只读方式**记录基线 `dirty_files`。如果发现用户工作区里存在尚未提交的目标文件改动，可以在第 12 章的安全文件编辑工具里给出清晰提示或仅对该文件留存内存/临时备份副本，既安全又不打扰用户的正常 Git 工作流。
+
+## 10.14 真实工程复盘：从 30 行脚本重构为 v1 Harness 的收益账本 {#sec-ch10-refactor-case}
+
+某研发效能团队早期上线过一个极简版 Coding Agent（约 80 行 `while True` 脚本），供内部 40 名后端工程师辅助修小 Bug 和补单元测试。跑了三周后收集到 1,120 条真实任务记录，暴露出的问题令人触目惊心：
+
+| 运维与体验指标 | 重构前（裸 `while True` 脚本） | 重构后（Mini Coding Agent v1） | 改善原因 |
+|---|---|---|---|
+| **超预算/失控长尾任务占比** | 6.8%（最高单次 74 万 Token） | **0.4%**（硬上限 12 万 Token） | 四维预算护栏与重复调用指纹熔断 |
+| **中途取消后会话 400 报废率** | 100%（取消一次必坏） | **0%** | `validate_and_repair_messages` 自动闭合 |
+| **单次故障平均排查定位耗时** | 25 ~ 40 分钟（靠用户复述截图） | **< 2 分钟**（直接回放 JSONL） | Append-Only 事件溯源日志 |
+| **触碰步数上限后的有用线索率** | 0%（直接抛异常白屏） | **88%** | 预留 1 次无工具优雅收口摘要 |
+| **控制层 CI 单元测试覆盖率** | 0%（必须连真 API 才能测） | **91%**（< 0.3 秒跑完） | `llm_fn` / `tool_exec_fn` 依赖注入 |
+
+值得注意的是，这次重构**一行 Prompt 都没改，也没有升级更贵的大模型**。所有实打实的可靠性跃升，100% 来自把隐式、脆弱的自由循环升级为显式、确定、可观测的 Harness 控制壳层。
+
+## 10.15 Harness 工程化检查清单（v1 准出标准） {#sec-ch10-checklist}
+
+在进入第 11 章构建 `v2`（上下文工程与压缩管线）之前，确保你的 Mini Coding Agent v1 已经通过以下八项工程自检：
+
+1. 所有合法状态迁移是否均已枚举在 `ALLOWED_TRANSITIONS` 中，且非法迁移会立即报错？
+2. 是否已把 `TOOL_CALL`（纯校验与策略检查）和 `EXECUTE`（真实副作用执行）解耦为两个独立状态？
+3. 四维硬护栏（最大步数、总 Token、墙钟超时、错误连击/重复指纹）是否全部在模型控制权之外用代码强制执行？
+4. 触碰预算或步数上限时，是否预留了禁用工具的优雅收口调用，并给出已确认事实与未解卡点？
+5. 事件流是否采用 Append-Only 不可变设计，包含单调递增 `seq` 与毫秒时间戳，并支持无损 JSONL 落盘与离线回放？
+6. 每次向 LLM 网关发送消息前，是否都经过 `validate_and_repair_messages()` 防止挂单 `tool_call_id` 导致 400 崩溃？
+7. 取消令牌（Cancellation Token）是否能在 2 秒内连同子进程组一并干净回收，而不留下后台孤儿进程？
+8. 能否在不联网、不消耗真实 API 费用的情况下，在 1 秒内通过 `pytest` 跑完所有状态机与护栏契约测试？
+
+
+## 10.16 离线回放调试器与 Mock 工具回归引擎（`replay_debugger.py`） {#sec-ch10-replay}
+
+第 10.4 节落盘的 JSONL 事件流不仅用来“出事后翻日志”，更强大的用法是构建一套**确定性的离线回放调试器（Deterministic Replay Debugger）**。当线上某个 Coding Agent 任务在修 Bug 时跑偏了，研发同学往往想改两句 System Prompt 或调一下护栏参数，再验证“新版本面对同样的代码库和报错还会不会走弯路”。如果每次调试都要重新连真仓库、跑真测试、花真 API 费用，迭代效率会慢到让人绝望。
+
+利用事件流中已经记录的 `tool_finished` 快照，你可以按 `(tool_name, args_hash)` 把真实世界的结果录制下来，构造出一个**零副作用的回放器**：它不仅能把任意历史任务毫秒级重放到任意 `seq` 断点，还能快速统计关键指标异常点（例如哪一步突然消耗了全任务 40% 的 Token、哪一个工具连续报错次数最多）。
+
+```python
+from collections import Counter
+from typing import Any, Dict, List
+
+
+def diagnose_event_log(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    对单个 run_id 的 JSONL 事件序列进行快速体检：
+    识别最大 Token 单步、最常失败工具、护栏触发点与状态迁移轨迹。
+    """
+    state_path: List[str] = []
+    tool_fail_counter: Counter[str] = Counter()
+    tool_call_counter: Counter[str] = Counter()
+    guards: List[str] = []
+    peak_step_tokens = 0
+    peak_step_num = 0
+    total_tokens = 0
+    last_tool_name_by_call_id: Dict[str, str] = {}
+
+    for evt in events:
+        etype = evt.get("event_type", "")
+        payload = evt.get("payload", {}) or {}
+
+        if etype == "state_changed":
+            state_path.append(f"{payload.get('from')}->{payload.get('to')}")
+        elif etype == "llm_finished":
+            tk = int(payload.get("total_tokens", 0))
+            total_tokens += tk
+            if tk > peak_step_tokens:
+                peak_step_tokens = tk
+                peak_step_num = int(payload.get("step", 0))
+        elif etype == "tool_started":
+            cid = str(payload.get("call_id", ""))
+            name = str(payload.get("name", "unknown"))
+            last_tool_name_by_call_id[cid] = name
+            tool_call_counter[name] += 1
+        elif etype == "tool_finished":
+            cid = str(payload.get("call_id", ""))
+            name = str(payload.get("name") or last_tool_name_by_call_id.get(cid, "unknown"))
+            if not payload.get("ok", True):
+                tool_fail_counter[name] += 1
+        elif etype == "guard_triggered":
+            guards.append(str(payload.get("reason", "unknown")))
+
+    most_expensive_share = round(peak_step_tokens / total_tokens, 4) if total_tokens else 0.0
+    return {
+        "total_events": len(events),
+        "total_tokens": total_tokens,
+        "peak_step_num": peak_step_num,
+        "peak_step_tokens": peak_step_tokens,
+        "peak_step_share": most_expensive_share,
+        "tool_calls": dict(tool_call_counter),
+        "tool_failures": dict(tool_fail_counter),
+        "guards_triggered": guards,
+        "state_transitions_count": len(state_path),
+    }
+```
+
+### 10.16.1 从事件流里一眼揪出“隐性成本黑洞”
+
+在实际运维中，`peak_step_share`（单步 Token 占全任务总 Token 的比例）是一个极具洞察力的体检信号：
+- 正常多步任务里，若共走 10 步，单步占比一般不超过 18%~22%；
+- 如果某个任务跑了 10 步却发现 `peak_step_share == 0.48`，几乎可以断定是在某一步前塞进了一段未截断的巨型工具输出（或一次异常膨胀的思考块），从而为下一章（第 11 章）的上下文压缩提供了精准的优化靶点。
+
+## 10.17 单步多工具并行调用的调度语义与部分失败处理 {#sec-ch10-parallel-tools}
+
+现代大模型在一次 `THINK` 回合里经常同时发出多个 `tool_calls`——例如同时 `read_file("auth.py")`、`read_file("middleware.py")`、`grep("JWT_SECRET")`。在 `HarnessV1` 的 `EXECUTE` 状态里，我们为了代码直观采用了 `for req in pending_calls:` 串行执行；到了真实仓库里，这批只读工具完全可以安全并发，从而把总等待时间从 `t1 + t2 + t3` 压到 `max(t1, t2, t3)`。
+
+但并发调度绝不能一刀切，必须先依据工具的**副作用标签（Side-Effect Class）**做分桶：
+
+| 工具组合形态 | 是否允许同轮并发 | 推荐调度策略 | 部分失败时的处置语义 |
+|---|---|---|---|
+| **纯只读工具批**（如 `read_file` + `grep` + `list_dir`） | **允许**（限并发信号量） | `asyncio.gather` 并行执行 | 单个文件不存在不影响其他只读结果正常回填，失败项标注 `[TOOL_ERROR]` |
+| **同文件多重写入**（两个 `edit_file` 改同一个文件） | **严禁并发** | 强制退化为串行执行，或直接拒绝同轮同文件并发写入并提示模型合并为一个补丁 | 第一处修改改变行号/哈希后，第二处若无感知强写极易覆写错位 |
+| **读写混合批**（先 `edit_file("a.py")` 再 `run_tests()`） | **严禁乱序并发** | 按模型发出顺序分阶段执行，或将写操作前置为屏障（Barrier） | 若 `edit_file` 失败，跳过依赖它的 `run_tests` 并如实回填 `"前置修改失败，已跳过测试"` |
+| **外部写操作 / 高危命令**（如 `git commit` + `git push`） | **严禁并发** | 逐条经过 `PAUSED_HITL` 人工审批与串行执行 | 任一高危步骤被用户拒绝，立即终止该批剩余未执行步骤 |
+
+牢记这一条并发底线：**只读并行是白捡的性能红利，写操作并行往往是难以复现的竞态灾难。**
+
+## 10.18 运行时配置分层与可复现环境快照 {#sec-ch10-config}
+
+为了让团队成员之间、本地 CLI 与 CI 评测流水线之间的运行结果严格对齐，Mini Coding Agent 的配置不应散落在代码常量和十几个零碎环境变量里，而应统一收敛为**四层优先级配置栈（由低到高覆盖）**：
+
+1. **代码内置安全默认值**：保守的步数上限（20 步）、默认只读/受控写入边界、默认开启消息协议校验与输出截断。
+2. **项目级配置文件（如仓库根目录 `.agent/config.toml`）**：随 Git 提交，团队共享该仓库的测试命令（如 `pytest -q`）、忽略目录（`node_modules/`、`dist/`）、允许访问的子目录范围以及默认模型别名。
+3. **用户全局配置（如 `~/.config/mini-agent/config.toml`）**：存放个人偏好的终端输出详略度、默认回复语言与界面主题，**不包含明文密钥**（密钥统一从环境变量或系统 Keyring 注入）。
+4. **单次运行覆盖参数（CLI Flag / API Request Override）**：如 `--max-steps 35` 或 `--dry-run`，仅对本次 `run_id` 生效。
+
+在 `INIT` 阶段发出 `run_started` 事件时，顺手把**脱敏后的生效配置快照**（模型别名、预算上限、工具版本、Git HEAD、Harness 版本号）一并写进事件流第一行。三个月后回看任何一条历史评测记录，你都能百分之百确认当时跑出那个分数究竟用了哪套参数，彻底杜绝“参数漂移导致实验无法复现”。
+
+## 10.19 终端 CLI 与 Web IDE 中的长任务进度渲染设计 {#sec-ch10-ui-ux}
+
+一个好的 Coding Agent 即使还在 `v1` 阶段，也应该让人用起来心里踏实，而不是面对一片死寂的黑屏等 20 秒。基于第 10.4 节的事件流，只需不到 40 行适配逻辑就能把冷冰冰的状态机渲染出清晰的进度反馈：
+
+- **`run_started`**：打印任务 ID、仓库基线 Commit 与本次四维预算上限（如 `run_a1b2 | HEAD 7f3c9d | budget: 20 steps / 120K tok`），让用户心里有底。
+- **`tool_started`**：立刻输出单行轻量微状态（如 `▸ [3/20] read_file("src/auth.py")`），消除“卡死了吗？”的等待焦虑。
+- **`tool_finished`**：原地刷新该行，追加耗时与简洁结果摘要（如 `✓ [3/20] read_file("src/auth.py") · 142 lines · 18ms`；失败则高亮红色 `✗` 并展示首行关键错误）。
+- **`context_compacted`**：用低调的灰色提示行记录一次压缩动作（如 `⋯ 上下文已达 82K Token，触发压缩 -> 34K Token`），让资深用户直观理解长任务状态。
+- **`guard_triggered`**：醒目但克制地说明触发了哪条护栏以及为什么立刻进入收口摘要（如 `⚠ 已达最大步数 20/20，正在生成阶段性总结…`）。
+- **`run_completed` / `run_aborted`**：末尾一行汇总总步数、总耗时、消耗 Token、本轮触碰文件清单，并给出可一键回放诊断的日志路径（如 `.agent/traces/run_a1b2.jsonl`）。
+
+## 10.20 从 v1 演进到 v2 的架构接口契约 {#sec-ch10-v1-to-v2}
+
+在结束第 10 章之前，我们先明确 **Mini Coding Agent v1 向上下文工程模块（v2）预留的唯一插槽**——`COMPACT` 状态的处理协议。这样在第 11 章编写压缩器时，我们无需推翻 `HarnessV1` 的核心状态机循环：
+
+```python
+from typing import Any, Callable, Dict, List, Protocol, Tuple
+
+
+class ContextCompactorProtocol(Protocol):
+    """v1 状态机预留给 v2（第 11 章）的上下文压缩插槽契约。"""
+
+    def should_compact(self, messages: List[Dict[str, Any]], estimated_tokens: int) -> bool:
+        """判断是否达到触发压缩的水位线。"""
+        ...
+
+    def compact(
+        self,
+        messages: List[Dict[str, Any]],
+        target_tokens: int,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """
+        执行上下文压缩，返回：
+        - 压缩后的新消息列表（必须保持 tool_call/tool_result 完整配对）；
+        - 供写入 EventStore 的统计元数据字典（如 tokens_before/after, stage_used）。
+        """
+        ...
+```
+
+这种面向 Protocol 的轻量插槽设计，正是整篇 Harness 工程篇能做到“七章演进同一套工程体、每一版都能独立跑通验收”的关键结构秘密：状态机骨架稳定不变，每一章只把一个核心插槽从简化版升级为生产级实现。
+
+### 10.20.1 估算预算的工程经验：按任务复杂度给 `BudgetConfig` 分档
+
+最后给出一份可直接套用的默认预算分档表，省去你上线初期拍脑袋调参的试错时间：
+
+| 任务类型 | 建议 `max_steps` | 建议 `max_total_tokens` | 建议 `max_wall_seconds` | 建议 `max_consecutive_errors` |
+|---|---:|---:|---:|---:|
+| **仓库只读问答 / 代码定位** | 8 | 40,000 | 90 s | 3 |
+| **单文件小 Bug 修复 + 单测** | 16 | 100,000 | 240 s | 4 |
+| **跨多文件特性开发 / 重构** | 28 | 220,000 | 480 s | 4 |
+| **深度故障排查（离线异步）** | 40 | 350,000 | 900 s | 5 |
+
+有了清晰的预算分档、显式九态状态机、不可变事件溯源、协议不变量自动修复以及确定性契约测试，我们的 **Mini Coding Agent v1** 就真正站稳了脚跟。下一章，我们将把它的 `COMPACT` 插槽彻底点亮。
+
+
+## 10.21 端到端轨迹追踪：一次真实 Bug 修复的完整状态跃迁 {#sec-ch10-walkthrough}
+
+为了把前面十余节的抽象概念落回真实执行体感，下面完整追踪 **Mini Coding Agent v1** 在某个 Python Web 服务仓库中排查并修复“并发请求下缓存偶发返回 `KeyError`”时的关键状态跃迁与事件快照（为便于阅读，略去了高频 `llm_delta` 帧）：
+
+| 步序 / 阶段 | 状态跃迁 | 关键动作与工具调用 | 累计 Token | 触发的 Harness 机制 |
+|---|---|---|---:|---|
+| 起点 | `INIT → THINK` | 采集 Git 基线 `HEAD 4a9e1c`（工作区干净），记录配置快照 | 0 | `capture_workspace_snapshot` + `run_started` |
+| 第 1 步 | `THINK → TOOL_CALL → EXECUTE → OBSERVE` | 并行只读调用 `grep("KeyError")` 与 `list_dir("src/cache")` | 3,420 | 只读工具并发加速；事件记录耗时 `22ms` |
+| 第 2 步 | `THINK → TOOL_CALL → EXECUTE → OBSERVE` | `read_file("src/cache/lru.py")`（198 行），定位 `pop()` 与 `__contains__` 之间的非原子竞态窗口 | 8,910 | `tool_finished` 记录行数摘要 |
+| 第 3 步 | `THINK → TOOL_CALL → EXECUTE → OBSERVE` | 尝试 `read_file("tests/test_lru.py")` 报错文件不存在；模型在 `OBSERVE` 收到 `[TOOL_ERROR]` | 13,200 | `consecutive_errors = 1`（未达熔断上限 4） |
+| 第 4 步 | `THINK → TOOL_CALL → EXECUTE → OBSERVE` | 改用 `list_dir("tests/")`，发现实际文件名为 `tests/test_cache_lru.py` | 17,640 | 错误被有效反馈驱动纠正，`consecutive_errors` 重置为 `0` |
+| 第 5 步 | `THINK → TOOL_CALL → EXECUTE → OBSERVE` | 读取 `tests/test_cache_lru.py` 并运行 `pytest tests/test_cache_lru.py`（全绿，缺并发用例） | 24,500 | 确认复现基线 |
+| 第 6 步 | `THINK → TOOL_CALL → EXECUTE → OBSERVE` | 修改 `src/cache/lru.py` 引入 `threading.RLock` 保护读-改-写临界区，同时新增多线程并发单测 | 31,820 | 工作区跟踪登记 2 个变动文件 |
+| 第 7 步 | `THINK → TOOL_CALL → EXECUTE → OBSERVE` | 再次运行 `pytest tests/test_cache_lru.py -v`，首次运行新增压测用例即通过，但原有用例返回 1 处超时（`RLock` 与回调重入顺序问题） | 39,100 | 真实测试报错作为确定性验证信号回传 |
+| 第 8 步 | `THINK → TOOL_CALL → EXECUTE → OBSERVE` | 调整锁粒度，将外部回源回调移出临界区，重新运行全套 `pytest`，24/24 用例全部通过 | 46,930 | 确定性单测闭环通过 |
+| 终点 | `THINK → DONE` | 汇总根因、修改文件列表、验证结果与 `run_id` 回放路径，发出 `run_completed` | 49,210 | 总耗时 38.4s，未触碰任何护栏 |
+
+从这份 8 步轨迹里可以清楚地看到 **v1 Harness 发挥的三重隐形价值**：
+- 第 3 步文件不存在时，控制壳层没有直接抛异常崩溃，而是把规范化的 `[TOOL_ERROR]` 送回 `OBSERVE`，让模型第 4 步自己找对了真实测试文件；
+- 第 7 步测试失败时，真实栈信息驱动第 8 步修正锁粒度，避免了“写完代码直接宣布修复完成”的常见幻觉；
+- 全程所有状态、耗时、报错与文件变动均已写入 `.agent/traces/run_xxx.jsonl`，即便日后发现新边界 Bug，研发同学也能在两分钟内精确回放整段排查过程。
+
+
+## 10.22 插件化生命周期钩子（Lifecycle Hooks）设计 {#sec-ch10-hooks}
+
+随着团队业务扩展，越来越多横切需求会希望挂载到 Mini Coding Agent 的执行循环里——比如安全团队想在每次工具运行前做审计上报，成本团队想在每轮模型回复后统计部门级 Token 账单，质量团队想在每次修改代码后自动触发一次轻量 `ruff format`。如果每次新增这类诉求都直接去改 `HarnessV1.run()` 主循环源码，不出两个月，核心状态机就会膨胀成没人敢碰的意大利面条。
+
+更健康的演进方式是提供一组**零侵入、只读或明确返回决策的生命周期钩子（Lifecycle Hooks）**：
+
+| 钩子名称 | 触发时机 | 允许的返回值/副作用 | 典型业务插件 |
+|---|---|---|---|
+| `on_run_start` | `INIT` 完成后 | 记录元数据、注入额外只读标签 | Trace ID 关联、租户配额预检 |
+| `before_llm_call` | 进入 `THINK` 前 | 检查/修剪临时请求头、切换模型路由 | 第 8 章 `ReasoningRouter`、成本看板 |
+| `before_tool_exec` | `TOOL_CALL → EXECUTE` 之间 | 返回 `allow / deny / pause`（**唯一可阻断钩子**） | 第 12 章权限策略引擎、第 13 章 HITL |
+| `after_tool_exec` | `EXECUTE → OBSERVE` 之间 | 脱敏输出、自动格式化、附加轻量提示 | 密钥脱敏器、自动代码格式化、指标打点 |
+| `on_run_finish` | 抵达 `DONE / FAILED_ABORT` 后 | 异步上报审计、发送完成通知 | 团队消息通知、评测指标回传 |
+
+### 10.22.1 钩子隔离原则：旁路插件失败绝不能拖垮主循环
+
+除了 `before_tool_exec` 这类明确承担安全闸门职责的钩子（遵循 **Fail-Closed 默认拒绝** 原则：策略插件异常时必须拒绝执行高危工具），其余所有观测、上报、通知类旁路钩子一律遵循 **Fail-Open 隔离原则**：用独立的 `try/except` 与短超时（如 2 秒）包裹，哪怕监控系统临时宕机，也只是打一条本地告警日志，绝不因为埋点失败而把用户正在进行的修复任务弄崩。
+
+
+### 10.22.2 多实例并行运行的命名空间隔离
+
+当同一台开发机或 CI 容器上同时跑起两个以上的 Mini Coding Agent 实例时，最容易踩的并发坑是**日志文件名、临时备份文件与锁文件互相覆盖**。因此，从 `v1` 开始所有运行时产物一律按 `run_id` 划分独立命名空间：事件流统一写入 `.agent/traces/{run_id}.jsonl`，工作区快照备份存入 `.agent/backups/{run_id}/`，并在写入目标仓库同一分支前检查是否存在活跃的任务锁（Lockfile）。一旦检测到另一实例正在修改同一工作树，后启动的实例应立即提示用户切换为独立的 `git worktree` 目录或排队等待，从物理层面杜绝双 Agent 互改代码的混乱。
+
+## 10.23 本章小结与练习 {#sec-ch10-summary}
+
+本章为第三篇奠定了贯穿全篇的工程底座：**Mini Coding Agent v1**。通过把模糊的“多轮对话脚本”重构为“显式九态状态机 + 四维预算守卫 + Append-Only 事件流 + 确定性契约测试”，我们真正划清了模型（概率决策）与 Harness（确定性控制）的职责边界。下一章，我们将把 `v1` 中的 `COMPACT` 占位钩子替换成完整的**单会话上下文工程与四级压缩管线**，正式升级到 `v2`。
+
+::: {.callout-note title="自检与练习" collapse="true"}
+1. **状态机设计**：在 `ALLOWED_TRANSITIONS` 中，为什么 `DONE` 和 `FAILED_ABORT` 的后继集合必须为空集合 `set()`？如果用户在这个会话里发出了新一条追问消息，工程上应该怎样开启下一轮执行？
+2. **协议配对修复**：请补写一段简短的 Python 辅助函数 `repair_unmatched_tool_calls(messages)`，当用户在工具执行一半点击取消时，自动为所有没有对应 `role: "tool"` 回包的 `tool_call_id` 补齐占位消息。
+3. **优雅收口权衡**：如果你的 Agent 单步 `THINK` 平均耗费 6,000 Token，而 `max_total_tokens` 设为 100,000，那么“优雅收口（Final Wrap-up）”的触发阈值应该设在 100,000 还是提前留出安全垫？给出你的数值计算依据。
+4. **事件流价值**：除了 UI 实时展示与排障回放，Append-Only 事件流还能如何帮助你在不花额外线上流量的前提下，评估一次 Prompt 修改的效果？
+:::
+
+::: {.callout-tip title="练习解答要点与工程提示" collapse="true"}
+1. **终态不可逆原则**：单次 `run_id` 的生命周期应当是单调收敛的终态，这保证了审计指标和并发锁的语义干净。用户在同一会话发出新追问时，应保留已闭合的对话历史作为上下文输入，**创建一个新的 `run_id` 并从 `INIT` 重新进入状态机**。
+2. **配对修复思路**：先扫描所有 `role == "tool"` 的 `tool_call_id` 存入集合 `closed_ids`；再遍历所有含 `tool_calls` 的 `assistant` 消息，对每个 `c["id"] not in closed_ids` 紧跟该消息后插入 `{"role": "tool", "tool_call_id": c["id"], "name": c["name"], "content": "[CANCELLED] 用户已中止该操作"}`。
+3. **安全垫计算**：若等到 100,000 再触发收口，收口摘要本身还需要消耗约 8,000~12,000 输入/输出 Token，会超支 10%+。工程上应按 `soft_limit = max_total_tokens - max(12_000, 1.5 * avg_step_tokens)`（本例约 91,000）提前触发无工具收口，把硬上限留给绝对不可突破的账单底线。
+4. **事件流用于离线回归**：可以从历史事件流中抽取真实的 `run_started` 目标与工具响应快照（Mock Tool Replay），在新版 Harness / Prompt 上重放，对比步数变化、错误率、是否误触发护栏以及收口质量，大幅降低上线前回归成本。
+:::

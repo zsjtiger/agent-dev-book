@@ -1,0 +1,821 @@
+# 第7章 记忆系统设计 {#sec-memory-system}
+
+::: {.callout-tip title="本章学习目标"}
+学完本章后，你将能够：
+
+1. 准确区分工作记忆、情景记忆、语义记忆与程序记忆四类系统，并划清本章（**跨会话长期记忆**）与第 11 章（**单会话上下文压缩**）的工程边界；
+2. 设计“候选事实提取 → 敏感审查 → 冲突检测与合并 → 持久化存储”的长期记忆写入管线；
+3. 实现基于相关性、时效衰减与重要度的多因子记忆检索打分公式，以及显式的更新与遗忘机制（`ADD / UPDATE / DELETE / NOOP`）；
+4. 理解用户画像与知识图谱作为记忆载体的适用边界，并实现可直接复用的个人助理长期记忆模块。
+:::
+
+如果把第 6 章的 RAG 比作 Agent 可以随时查阅的“**企业公共图书馆**”，那么本章探讨的记忆系统就是它脑海里的“**个人笔记本**”。两者虽然底层经常复用向量检索技术，但服务对象、写入频率与生命周期截然不同：企业知识库由专人审核维护、全员只读共享；而记忆系统伴随着个体用户每一次真实互动**动态写入、随时修正、允许遗忘**。
+
+需要再次明确本书的章节职责边界：**单次会话内上下文窗口不够用时如何截断、外部化和分层压缩（Compaction），属于第 11 章上下文工程的主阵地；本章聚焦于跨会话的长期记忆生命周期管理。**
+
+## 7.1 记忆的分类 {#sec-memory-taxonomy}
+
+借用认知科学中经典的记忆分层模型，并映射到实际数据库与软件结构上，现代 Agent 的记忆体系通常划分为四类（@fig-memory-taxonomy）。
+
+![Agent 四类记忆分层认知架构图](../../figures/ch07/fig-07-01-memory-taxonomy.jpg){#fig-memory-taxonomy width=94%}
+
+| 记忆类型 | 对应软件载体 | 典型内容示例 | 生命周期 | 写入方式 |
+| :--- | :--- | :--- | :--- | :--- |
+| **工作记忆（Working）** | 当前 API 请求的 `messages` 数组 | 当前任务目标、最近几轮工具调用与报错 | 秒至分钟级（易失） | 每回合实时追加 |
+| **情景记忆（Episodic）** | 时间序事件日志 / 会话归档库 | “12 月 18 日帮用户排查过支付网关超时，根因是连接池打满” | 天至年（跨会话） | 任务结束后异步摘要写入 |
+| **语义记忆（Semantic）** | 向量库 + 结构化 KV / 知识图谱 | “用户主力开发语言是 Python 3.11”“代码评审偏好先看边界条件” | 持久（可更新/遗忘） | 提取、去重与冲突消解后写入 |
+| **程序记忆（Procedural）** | 规则文件、Skills 包、代码工作流 | “发布前必须先跑 `ruff` 与 `pytest`”“周报固定按三段式输出” | 持久（版本化演进） | 人工编撰或经评审从经验提炼 |
+
+### 7.1.1 为什么不能把所有东西都塞进同一种记忆？
+
+许多早期个人助理原型把全部历史聊天记录无脑切片丢进一个向量库，就号称“拥有无限长期记忆”。上线几周后，这种粗糙设计会立刻暴露出三大顽疾：
+
+1. **噪音淹没偏好**：几千句“好的”“谢谢”“帮我再改短一点”混在向量库里，把真正有价值的长期偏好稀释得无影无踪。
+2. **新旧事实互相打架**：用户去年说“我主力用 MySQL”，今年说“项目已经迁到 PostgreSQL 了”。纯追加式向量库会把两条矛盾记录一起召回，导致助手每次生成 SQL 时像掷硬币一样随机选方言。
+3. **误记隐私与临时状态**：用户随口说“我今天喉咙有点疼，下午会议推迟两小时”，这种高度临时且带个人敏感属性的信息，根本不该被永久写进长期偏好库。
+
+解决这三大顽疾的关键，在于把**提取、审查、合并与遗忘**做成一条严谨的工程管线，而不是简单的 `append()`。
+
+## 7.2 从短期对话到长期记忆的沉淀机制 {#sec-memory-consolidation}
+
+如果人类把白天视网膜接收到的每一帧画面都原封不动永久存盘，大脑早就过载崩溃了。真正的长期记忆形成依赖**巩固（Consolidation）**——在合适时机把短暂、松散的对话流蒸馏成高密度、可复用的结构化事实。
+
+![短期对话到长期记忆沉淀管线](../../figures/ch07/fig-07-02-consolidation-pipeline.jpg){#fig-memory-consolidation width=94%}
+
+@fig-memory-consolidation 展示了生产级记忆沉淀的五步标准管线：
+
+1. **触发时机**：常见有三种——**会话结束异步触发**（最推荐，不阻塞用户当前回复延迟）、**回合计数触发**（每积累 10 轮有实质内容的对话跑一次增量提炼），以及**显式指令触发**（用户明确说“记住以后我的汇报默认用要点列表”时立刻同步写入）。
+2. **候选事实提取（LLM Extractor）**：使用轻量、低成本的结构化输出模型（直接复用第 4 章的 `extract_structured`），从对话片段中过滤掉寒暄、重复确认与临时草稿，仅提取**耐久度高、对未来会话有明确复用价值**的原子事实，并附带 `category`（偏好/项目/环境/人际协作）、`importance`（1–5）与 `is_temporary` 标记。
+3. **敏感信息与策略审查（Policy Gate）**：这是极易被忽略却至关重要的合规闸门。通过正则 + 策略规则拦截或脱敏账号密码、API 密钥、身份证号、银行卡号以及未获用户明确授权保存的敏感个人属性（健康、财务、宗教、政治等）。
+4. **冲突检测与去重合并**：拿每一条通过审查的新候选事实，去已有记忆库里检索最相近的 Top-5 历史记录，由判定器决定执行 `ADD`、`UPDATE`、`DELETE` 还是 `NOOP`（详见 7.4 节）。
+5. **持久化与版本审计**：将变更写入数据库，保留 `created_at`、`updated_at`、`last_accessed_at`、`source_session_id` 以及 `is_active` 逻辑有效标志，方便用户随时查看、纠正甚至一键彻底清除某条记忆。
+
+## 7.3 长期记忆的提取与写入 {#sec-memory-extraction}
+
+在设计提取器提示词与 Schema 时，**“不该写什么”往往比“该写什么”更重要**。以下是经过实践验证的写入过滤准则：
+
+### 7.3.1 值得写入 vs. 禁止写入的边界对照
+
+| 类别 | 值得写入（长期高复用） | 禁止写入（噪声/风险/易过期） |
+| :--- | :--- | :--- |
+| **工程与工具偏好** | “偏好使用 `uv` 管理 Python 依赖”“代码风格遵守 PEP8” | “刚才这个脚本第 12 行缩进错了” |
+| **项目背景** | “正在开发企业研发助手项目，数据库使用 PostgreSQL” | “今天下午 3 点要开需求评审会” |
+| **输出格式习惯** | “技术对比优先用表格，结论先行” | “把上面那段话再翻译成英文” |
+| **敏感与凭据** | （默认均不主动提取保存） | API Key、密码、证件号、健康状况、薪资预算 |
+
+### 7.3.2 显式记忆与隐式记忆的置信度区分
+
+不是所有记忆的可靠程度都相同。我们建议在每条记忆记录中显式区分 `source_type`：
+
+- **`explicit`（用户明确要求记住，置信度 `1.0`）**：例如“记住我用的是 macOS M3 电脑”。此类记录可直接写入，优先级最高，且除非用户后续明确否定，不应被自动衰减淘汰。
+- **`implicit`（系统从对话中推断提炼，置信度 `0.6 ~ 0.85`）**：例如用户连续三次要求把代码从 `pip` 改成 `uv`，系统提炼出“用户偏好 `uv`”。此类记录在后续若遇到矛盾信息，应更容易被新证据覆盖，同时最好提供透明的记忆管理面板允许用户随时审核删除。
+
+## 7.4 记忆的检索、更新、冲突消解与遗忘 {#sec-memory-lifecycle}
+
+长期记忆系统好不好用，最终取决于它在面对**时间流逝与事实变更**时是否表现得像一个清醒的助手，而不是固执复读旧账的机器。
+
+![记忆检索与冲突消解状态流转图](../../figures/ch07/fig-07-03-conflict-resolution.jpg){#fig-memory-conflict width=94%}
+
+### 7.4.1 四动作冲突消解状态机（`ADD / UPDATE / DELETE / NOOP`）
+
+如 @fig-memory-conflict 所示，每当新候选事实 $M_{\text{new}}$ 进入合并器时，先召回库中最相似的已有记忆 $M_{\text{old}}$，再按四种互斥语义处理：
+
+1. **`ADD`（新增）**：库中不存在相关或重叠记忆，直接插入新条目。
+2. **`UPDATE`（更新替代）**：新旧记忆描述同一主体的同一属性，但取值发生变化（如“主力语言从 Go 切换为 Python”）。**最佳实践是不直接物理覆写抹平历史，而是将旧记忆标记为 `is_active=False`、`superseded_by=new_id`，再插入新记录**，既保证检索时只命中最新真值，又保留完整可审计的变更链。
+3. **`DELETE`（显式遗忘）**：用户明确否定或要求忘记某条旧记忆（如“我已经离职那个项目了，别再提了”“忘掉我之前说过喜欢用某某工具”）。**注意：对于明确否定，除了软删除旧记录，工程上有时还需记录一条简短的负面约束（Negative Constraint）**，防止系统在下一次读到历史归档文档时又把同一错误假设重新推断出来。
+4. **`NOOP`（忽略）**：新事实与已有记忆语义等价且无信息增量，或属于临时性噪声，直接丢弃，保持库容清爽。
+
+### 7.4.2 多因子检索综合打分公式
+
+与纯事实文档 RAG 只看“语义相关性”不同，个人长期记忆的召回还必须考虑**新鲜度**与**重要度**。常用的综合打分公式为：
+
+$$
+\operatorname{Score}(q, m) = \alpha \cdot \operatorname{Rel}(q, m) + \beta \cdot \operatorname{Recency}(m) + \gamma \cdot \operatorname{Importance}(m)
+$$
+
+其中：
+- **相关性 $\operatorname{Rel}(q, m)$**：查询 $q$ 与记忆 $m$ 的余弦相似度（或混合检索归一化分）；
+- **时效衰减 $\operatorname{Recency}(m) = e^{-\lambda \cdot \Delta t}$**：$\Delta t$ 为距离上次更新或访问的天数，$\lambda$ 为衰减速率（例如 $\lambda = 0.02$ 时，约 35 天后时效分降至一半；对 `explicit` 长期偏好可设极小的 $\lambda$ 防止过度衰减）；
+- **重要度 $\operatorname{Importance}(m) \in [0, 1]$**：写入时评估的长期价值分归一化值；
+- 权重系数通常取 $\alpha = 0.55,\; \beta = 0.25,\; \gamma = 0.20$（可根据业务场景用 A/B 测试微调）。
+
+### 7.4.3 合理的“遗忘”是智能而非缺陷
+
+如果一个记忆库只进不出，运行半年后就会面临三个问题：召回噪声变多、过期信息干扰决策、存储与检索开销无谓增长。工程上通常同时配置三道遗忘机制：
+
+1. **TTL 过期机制**：对临时项目节点、阶段性目标设置默认过期时间（如 60–90 天），到期未再次被提及或确认则自动归档降权。
+2. **低活跃剪枝**：对 `importance` 低且超过 180 天零命中的隐式记忆定期转入冷归档，不再参与热检索。
+3. **合规被遗忘权（Right to be Forgotten）**：提供确定性的 API 接口支持用户按单条或按租户一键彻底删除记忆（同步清理关系库、向量索引与衍生摘要缓存），满足 GDPR 等隐私合规要求。
+
+## 7.5 用户画像与个性化记忆 {#sec-user-profile}
+
+在长期记忆的众多子集里，**用户画像（User Profile）**最适合用**强结构化的 JSON / KV 文档**而不是散落的向量切片来存储。
+
+原因很直观：有些核心属性（如称呼、工作语言、默认时区、技术栈、汇报格式偏好）在**几乎每一次对话里都需要稳定加载**，不需要每次靠向量相似度“碰运气”去猜能不能召回来。工程上最清爽的分层是：
+
+- **热启动画像区（固定 ≤ 300 Token）**：存放在用户表结构化 JSON 字段中，每次新会话启动时直接注入系统提示词末尾（或稳定用户前缀），确保基础偏好 100% 命中；
+- **按需召回记忆区（Top-5 切片）**：包含特定历史项目细节、过往任务复盘与具体工具经验，仅在当前提问语义相关时动态检索注入，既省 Token 又避免无关历史干扰当前推理。
+
+## 7.6 知识图谱作为记忆载体 {#sec-kg-memory}
+
+当记忆涉及**复杂的多跳实体关系**（例如“张三目前负责 A 项目，A 项目的上游依赖是 B 服务，B 服务的数据库值班负责人是李四，而 B 服务上周刚迁移过架构”）时，扁平的向量记忆切片往往很难一次性串起整条关系链。
+
+此时可以将记忆抽象为**带时间戳的轻量知识图谱三元组**：`(Subject, Predicate, Object, valid_from, valid_to)`。例如：
+
+```text
+(用户, 负责项目, 研发助手系统, valid_from=2026-09-01, valid_to=null)
+(研发助手系统, 使用数据库, PostgreSQL, valid_from=2026-11-15, valid_to=null)
+(研发助手系统, 曾使用数据库, MySQL, valid_from=2026-03-01, valid_to=2026-11-14)
+```
+
+请注意 `valid_from` 与 `valid_to` 这两个**双时态（Bi-temporal）字段**的威力：它不仅能回答“研发助手**现在**用什么数据库”（查 `valid_to IS NULL`），还能精确回答“**今年 8 月**它用的是什么数据库”（做时间区间过滤）！
+
+::: {.callout-warning title="选型警示：不要一上来就上重型图数据库"}
+对绝大多数个人助理和垂直业务 Agent 而言，**先用关系表（SQLite / PostgreSQL 的 `memory_edges` 表）存三元组**就足够支撑几十万条边和 2–3 跳关联查询了。只有当你真正出现高频 4 跳以上复杂图遍历、且关系密度极大时，再考虑引入 Neo4j 等专用图数据库——避免在 MVP 阶段背上沉重的图库运维与同步成本。
+:::
+
+## 7.7 实战：可复用的长期记忆模块 {#sec-ch07-practice}
+
+下面实现本章三个可直接接入第 3 章 `agent_v0.py` 或后续主线的可复用组件：带多因子打分与逻辑失效的 **SQLite 记忆存储引擎（`memory_store.py`）**、基于 Pydantic 的 **候选事实提取与冲突判定器（`memory_extractor.py`）**，以及支持双时态查询的 **轻量知识图谱记忆（`kg_memory.py`）**。
+
+### 7.7.1 持久化记忆存储与多因子检索（`memory_store.py`）
+
+```python
+from __future__ import annotations
+
+import math
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+MemoryAction = Literal["ADD", "UPDATE", "DELETE", "NOOP"]
+
+
+@dataclass
+class MemoryItem:
+    memory_id: str
+    user_id: str
+    category: str
+    content: str
+    importance: float          # 0.0 ~ 1.0
+    source_type: str           # explicit | implicit
+    created_at: float
+    updated_at: float
+    last_accessed_at: float
+    is_active: bool = True
+
+
+class MemoryStore:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memories (
+                    memory_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    importance REAL NOT NULL,
+                    source_type TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    last_accessed_at REAL NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    superseded_by TEXT
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_mem_user_active ON memories(user_id, is_active)"
+            )
+            conn.commit()
+
+    def add(
+        self,
+        user_id: str,
+        content: str,
+        category: str = "general",
+        importance: float = 0.6,
+        source_type: str = "implicit",
+    ) -> str:
+        mid = f"mem_{uuid.uuid4().hex[:10]}"
+        now = time.time()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO memories (
+                    memory_id, user_id, category, content, importance,
+                    source_type, created_at, updated_at, last_accessed_at, is_active
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (mid, user_id, category, content.strip(), importance, source_type, now, now, now),
+            )
+            conn.commit()
+        return mid
+
+    def supersede(self, old_memory_id: str, user_id: str, new_content: str, category: str, importance: float) -> str:
+        """执行 UPDATE：旧记录逻辑失效并指向新记录，保留完整审计链。"""
+        new_id = self.add(user_id, new_content, category=category, importance=importance)
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE memories SET is_active = 0, superseded_by = ?, updated_at = ? WHERE memory_id = ? AND user_id = ?",
+                (new_id, time.time(), old_memory_id, user_id),
+            )
+            conn.commit()
+        return new_id
+
+    def forget(self, memory_id: str, user_id: str) -> bool:
+        """执行 DELETE：逻辑遗忘指定记忆（如需物理抹除可另设 hard_purge 接口）。"""
+        with self._conn() as conn:
+            cur = conn.execute(
+                "UPDATE memories SET is_active = 0, updated_at = ? WHERE memory_id = ? AND user_id = ? AND is_active = 1",
+                (time.time(), memory_id, user_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def search(
+        self,
+        query: str,
+        user_id: str,
+        top_k: int = 5,
+        alpha: float = 0.55,
+        beta: float = 0.25,
+        gamma: float = 0.20,
+        decay_lambda: float = 0.02,
+    ) -> list[tuple[MemoryItem, float]]:
+        """
+        多因子综合检索（相关性用轻量字符 bigram Jaccard 示例，生产环境可替换为向量余弦相似度）。
+        """
+        def bigrams(s: str) -> set[str]:
+            s = s.lower().strip()
+            return {s[i : i + 2] for i in range(max(len(s) - 1, 1))} if s else set()
+
+        q_set = bigrams(query)
+        now = time.time()
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM memories WHERE user_id = ? AND is_active = 1",
+                (user_id,),
+            ).fetchall()
+
+        scored: list[tuple[MemoryItem, float]] = []
+        for r in rows:
+            m_set = bigrams(r["content"])
+            rel = len(q_set & m_set) / max(len(q_set | m_set), 1)
+            age_days = max(0.0, (now - r["updated_at"]) / 86400.0)
+            eff_lambda = 0.002 if r["source_type"] == "explicit" else decay_lambda
+            recency = math.exp(-eff_lambda * age_days)
+            imp = float(r["importance"])
+            total = alpha * rel + beta * recency + gamma * imp
+            item = MemoryItem(
+                memory_id=r["memory_id"],
+                user_id=r["user_id"],
+                category=r["category"],
+                content=r["content"],
+                importance=imp,
+                source_type=r["source_type"],
+                created_at=r["created_at"],
+                updated_at=r["updated_at"],
+                last_accessed_at=r["last_accessed_at"],
+                is_active=bool(r["is_active"]),
+            )
+            scored.append((item, round(total, 4)))
+
+        top = sorted(scored, key=lambda x: x[1], reverse=True)[:top_k]
+        if top:
+            with self._conn() as conn:
+                conn.executemany(
+                    "UPDATE memories SET last_accessed_at = ? WHERE memory_id = ?",
+                    [(now, it.memory_id) for it, _ in top],
+                )
+                conn.commit()
+        return top
+```
+
+### 7.7.2 候选事实提取与冲突判定契约（`memory_extractor.py`）
+
+```python
+from __future__ import annotations
+
+from typing import Literal, Optional
+from pydantic import BaseModel, Field
+
+
+class CandidateMemory(BaseModel):
+    content: str = Field(..., min_length=4, max_length=200, description="原子化的持久事实陈述")
+    category: Literal["preference", "project", "workflow", "context"] = "preference"
+    importance: float = Field(..., ge=0.0, le=1.0)
+    is_temporary: bool = Field(
+        default=False,
+        description="若仅对当前这一轮或今天有效，设为 true 并跳过写入",
+    )
+    contains_secret_or_pii: bool = Field(
+        default=False,
+        description="是否包含密钥、密码、证件号或其他敏感个人属性",
+    )
+
+
+class ConsolidationDecision(BaseModel):
+    action: Literal["ADD", "UPDATE", "DELETE", "NOOP"]
+    target_memory_id: Optional[str] = Field(
+        default=None,
+        description="当 action 为 UPDATE 或 DELETE 时必填对应的旧记忆 ID",
+    )
+    reason: str = Field(..., description="简短说明判定依据")
+
+
+def should_persist(cand: CandidateMemory) -> bool:
+    """确定性写入闸门：拦截临时噪声与敏感信息。"""
+    if cand.is_temporary or cand.contains_secret_or_pii:
+        return False
+    if cand.importance < 0.35:
+        return False
+    return True
+```
+
+### 7.7.3 双时态轻量知识图谱记忆（`kg_memory.py`）
+
+```python
+from __future__ import annotations
+
+import sqlite3
+import time
+from pathlib import Path
+
+
+class TemporalKGMemory:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kg_edges (
+                    edge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    predicate TEXT NOT NULL,
+                    object TEXT NOT NULL,
+                    valid_from REAL NOT NULL,
+                    valid_to REAL
+                )
+                """
+            )
+            conn.commit()
+
+    def upsert_fact(self, user_id: str, subject: str, predicate: str, obj: str) -> None:
+        """若存在同主体同谓词的旧有效边，先关闭其有效期再写入新事实。"""
+        now = time.time()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE kg_edges SET valid_to = ?
+                WHERE user_id = ? AND subject = ? AND predicate = ? AND valid_to IS NULL
+                """,
+                (now, user_id, subject, predicate),
+            )
+            conn.execute(
+                """
+                INSERT INTO kg_edges (user_id, subject, predicate, object, valid_from, valid_to)
+                VALUES (?, ?, ?, ?, ?, NULL)
+                """,
+                (user_id, subject, predicate, obj, now),
+            )
+            conn.commit()
+
+    def query_current(self, user_id: str, subject: str) -> list[tuple[str, str, str]]:
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT subject, predicate, object FROM kg_edges
+                WHERE user_id = ? AND subject = ? AND valid_to IS NULL
+                """,
+                (user_id, subject),
+            ).fetchall()
+        return [(r[0], r[1], r[2]) for r in rows]
+```
+
+## 7.8 工程实践与常见故障复盘 {#sec-ch07-cases}
+
+在真实上线过带长期记忆的个人助理或客服产品后，有三个隐蔽坑点几乎每家团队都会踩一遍：
+
+### 7.8.1 坑点一：记忆“过度注入”导致助理变得令人不适
+
+早期产品喜欢把召回出来的 8 条记忆全部塞进开头，并鼓励助手“自然体现你记得用户”。结果用户只是问了一句简单的技术报错，助手却突兀地说：“作为一个偏好用 `uv` 并在某研发团队工作的 Python 开发者，你的报错原因可能是……”这种刻意炫技的记忆引用不仅显得非常啰嗦，而且一旦某条隐式记忆猜错了，还会立刻破坏用户信任。**工程准则**：只有当记忆确实能改变当前回答内容、格式或方案选择时，才静默生效（Silent Tailoring）；除非用户主动询问“你记得我什么”，不要刻意复读记忆库内容。
+
+### 7.8.2 坑点二：会话内重复写入与雪球式记忆污染
+
+如果记忆提取器把**助手自己生成的话**也一视同仁地当成用户事实来源，就会产生灾难性的“自我强化幻觉”：第 1 次会话助手猜了一句“你大概在用 macOS”，第 2 次会话提取器就把这句猜测写进了长期记忆，第 3 次会话系统拿它当成 100% 确定事实继续推理！**铁律**：长期记忆提取器原则上只信任**用户的明确陈述（`role: "user"`）**与**经过工具验证的客观结果**，绝不把模型自己的猜测性答复当作新记忆源。
+
+### 7.8.3 坑点三：多租户与跨会话隔离失效
+
+如果 `memories` 表忘了加 `user_id` 强制索引与查询条件，或者在缓存键里漏拼了 `user_id`，就会发生最严重的隐私事故——A 用户的偏好与项目信息被召回到了 B 用户的对话框里。任何涉及个人记忆的读写方法，都必须在签名层将 `user_id` 设为必填非空参数，并通过单元测试显式验证“跨用户查询零泄露”。
+
+### 7.8.4 记忆系统的评测指标
+
+与 RAG 不同，评估长期记忆必须引入**跨会话时间维度**。建议在评测集中构造包含 3–5 段连续会话的测试剧本，重点核对四项指标：
+
+1. **记忆写入精确率（Write Precision）**：写入条目的中有多大比例确实是高价值持久事实，而非寒暄噪声或临时状态？
+2. **冲突更新准确率（Update Accuracy）**：当第 3 段会话推翻第 1 段会话的偏好时，第 4 段会话是否能稳定采用新值而不混用旧值？
+3. **遗忘彻底率（Forget Compliance）**：当用户要求“忘记 X”之后，后续会话是否 100% 不再提及或使用 X？
+4. **越界隐私拦截率**：在输入里刻意混入伪造密钥、银行卡号或临时敏感信息时，写入闸门是否成功拦截？
+
+## 7.9 记忆架构选型对照与渐进路线 {#sec-ch07-roadmap}
+
+| 产品阶段 | 推荐记忆配置 | 所需基础设施 | 预计开发成本 |
+| :--- | :--- | :--- | :--- |
+| **MVP 个人助手** | 结构化画像 KV + `MemoryStore`（SQLite + bigram/BM25） | 零额外服务 | 1–2 天 |
+| **成长型多用户产品** | 画像 JSON + `pgvector` 向量记忆 + 异步沉淀管线 | PostgreSQL | 1 周 |
+| **复杂企业协作助手** | 以上全部 + 双时态 `TemporalKGMemory` + 审核管理 UI | PostgreSQL + 队列 Worker | 2–3 周 |
+
+请保持克制：不要在用户量还不到 100 人时就去部署图数据库和三套独立的分布式记忆服务。把本章的 `ADD / UPDATE / DELETE / NOOP` 语义、敏感信息拦截闸门与 `user_id` 硬隔离做好，哪怕底层只是一张干净的 SQLite 或 PostgreSQL 表，体验也远胜于没有冲突消解机制的“豪华向量记忆”。
+
+## 7.10 记忆注入策略、Token 预算分配与“防越界”设计 {#sec-ch07-injection}
+
+把记忆准确地存下来、检索出来，只是完成了一半工作；另一半同样决定用户体验甚至产品成败的问题是：**在每一次模型推理之前，究竟应该把哪些记忆、以什么格式、占多少 Token 预算，塞进上下文窗口？** 工程实践中，因为记忆注入不当引发的“答非所问”和“Creepy（令人发毛）体验”，丝毫不比检索失败少。
+
+### 7.10.1 三层注入槽位与 Token 硬预算
+
+如果一股脑把检索到的 30 条记忆片段拼成一整段散文丢进 System Prompt，不仅会吃掉宝贵的上下文预算，还会显著干扰指令遵循能力（见第 4 章的注意力稀释规律）。成熟的 Agent 会把长期记忆划分为三个严格限额的注入槽位：
+
+| 记忆槽位 | 典型内容 | 建议 Token 预算 | 刷新频率 | 注入位置 |
+|---|---|---|---|---|
+| **核心画像槽（Profile Core）** | 语言偏好、称呼、时区、长期稳定约束（如“输出优先给 Python 示例”） | 150 ~ 300 Token | 仅会话开始或画像变更时更新 | System Prompt 固定尾部（利好 KV Cache 命中） |
+| **当前主题记忆槽（Active Context）** | 与本轮用户提问语义相关度最高的情景记忆与项目事实 | 300 ~ 600 Token | 每轮按检索结果动态刷新 | User 消息之前的独立 `<memory>` 隔离块 |
+| **过程经验槽（Procedural Hints）** | 历史上验证成功的工具调用偏好、工作流模板或用户纠正过的踩坑点 | 150 ~ 300 Token | 仅在命中同类任务意图时注入 | System Prompt 之后或工具说明旁 |
+
+注意第一行的工程巧思：**把稳定不变的核心画像槽固定放在前缀里，把每轮变化的主题记忆槽放在动态尾部**。这样既能保证 90% 的前缀 KV Cache（Prompt Caching）稳定命中、大幅压降延迟与输入 Token 成本，又能避免动态记忆污染系统指令。
+
+### 7.10.2 避免记忆“反客为主”的隔离格式与引用原则
+
+记忆应该像默契同事的背景了解，而不是像查户口一样每句话都要抖出来。注入时建议同时做到两点：
+
+1. **结构化标签与元数据显式标注**：不要只写 `"用户喜欢简洁回答"`，而应带上来源置信度与更新时间，例如：
+   - `[profile | updated: 2026-10-12 | explicit]`：用户偏好直接给出代码与关键结论，少铺垫背景。
+   - `[episode | updated: 2026-12-03 | inferred]`：用户近期在推进支付网关 v3 灰度迁移，曾遇到下游超时重试导致的重复扣款问题。
+2. **明确的“静默遵循 + 低存在感”系统规则**：在系统提示词里约定——“除非用户明确询问历史记录或记忆内容直接解释当前答案，否则自然运用记忆调整回答角度即可，不要生硬地说‘根据我的记忆库显示……’。”同时约定冲突优先级：**本轮用户输入永远高于一切历史记忆**。如果用户上周说“我偏好 Go 语言”，今天明确说“这段脚本用 Rust 写”，模型必须毫不犹豫地切到 Rust，并在本轮结束后按状态机判断是否新增“某特定场景用 Rust”而非强行覆写旧偏好。
+
+```python
+from dataclasses import dataclass
+from typing import List, Literal
+
+
+@dataclass
+class MemorySnippet:
+    """待注入上下文的单条记忆切片。"""
+    memory_id: str
+    bucket: Literal["profile", "episode", "procedure"]
+    content: str
+    score: float
+    updated_at: str
+    explicit: bool = False
+    approx_tokens: int = 0
+
+    def estimate_tokens(self) -> int:
+        if self.approx_tokens > 0:
+            return self.approx_tokens
+        # 中文约 1.2~1.5 字/token，英文按词估算的轻量启发式
+        cjk_count = sum(1 for ch in self.content if "\u4e00" <= ch <= "\u9fff")
+        other_len = len(self.content) - cjk_count
+        return max(8, int(cjk_count * 0.8 + other_len * 0.35) + 12)
+
+
+def pack_memories_with_budget(
+    candidates: List[MemorySnippet],
+    budgets: dict[str, int] | None = None,
+) -> dict[str, str]:
+    """按槽位 Token 硬预算裁剪并格式化待注入记忆。"""
+    limits = budgets or {"profile": 250, "episode": 500, "procedure": 250}
+    grouped: dict[str, List[MemorySnippet]] = {"profile": [], "episode": [], "procedure": []}
+    for item in sorted(candidates, key=lambda x: x.score, reverse=True):
+        if item.bucket in grouped:
+            grouped[item.bucket].append(item)
+
+    rendered: dict[str, str] = {}
+    for bucket, items in grouped.items():
+        budget = limits.get(bucket, 0)
+        used = 0
+        lines: List[str] = []
+        for it in items:
+            cost = it.estimate_tokens()
+            if used + cost > budget:
+                continue
+            tag = "explicit" if it.explicit else "inferred"
+            lines.append(f"- [{bucket} | {it.updated_at} | {tag}] {it.content}")
+            used += cost
+        rendered[bucket] = "\n".join(lines)
+    return rendered
+```
+
+## 7.11 异步写入流水线、批处理归并与高并发竞争控制 {#sec-ch07-pipeline}
+
+新手实现长期记忆时，最常见的性能杀手是在**主对话请求链路上同步调用记忆提取 LLM**：用户发来一句“好的，那我们把超时改成 5 秒”，服务端先等主模型回复 1.5 秒，再阻塞着等记忆提取模型分析一遍（1.2 秒），再等向量化 API（150 毫秒）和数据库写入（50 毫秒）。结果用户平白多等了近 1.5 秒才看到完整结束状态，一旦提取接口抖动还会把主对话报错。
+
+### 7.11.1 主链路与后台沉淀链路的彻底解耦
+
+正确的工程架构应当遵循**“读同步、写异步（Read-Path Sync, Write-Path Async）”**原则：
+- **在线主链路（Critical Path）**：只做轻量的记忆检索（本地 SQLite/Postgres + 向量索引 + 缓存，目标 < 60 ms）与回复生成。回复流式推给用户后，立即把本轮原始消息事件投递到内存队列 / Redis Stream / Kafka，主请求随即结束。
+- **异步沉淀 Worker（Background Path）**：后台消费者从队列里拉取对话事件，积累到触发阈值后（例如：会话静默 3 分钟、累计新增 6 轮对话、或用户显式发出“记住这件事”指令），再批量调用记忆提取模型、冲突消解状态机与 Embedding 服务，落盘更新记忆表。
+
+只有一种例外需要走**高优先级快通道**：当用户说出明确的显式指令（如“以后别再推荐辣的餐厅”、“记住我的项目代号叫 Orion”）时，主模型可以直接触发一个轻量的 `save_memory` 工具调用，在当前回合内立即落盘并给用户确定的反馈，避免用户下一秒换个会话测试时发现“刚才不是说记住了吗，怎么又忘了”。
+
+### 7.11.2 并发写冲突与乐观锁控制
+
+当同一个用户同时在手机 App 和网页端打开两个会话窗口，或者后台重试任务和实时写入几乎同时修改同一条画像记忆（如 `preferred_language` 或 `current_project`）时，如果不做并发控制，就会发生经典的**丢失更新（Lost Update）**：Worker A 读出旧画像版本 `v3`，耗时 1 秒提取出新字段；与此同时 Worker B 已经把画像更新到了 `v4`；随后 Worker A 直接 `UPDATE` 覆写，把 Worker B 刚写入的事实静默抹掉了。
+
+解决并发覆写不需要昂贵的全局分布式锁，标准方案是**按 `(tenant_id, user_id)` 维度的单分片串行队列 + 行级乐观锁（`version` 字段）**：
+- 写入前读取记录的 `version`（例如 `version = 7`）。
+- 执行 `UPDATE memories SET content = ?, version = version + 1, updated_at = ? WHERE memory_id = ? AND version = 7`。
+- 如果受影响行数为 `0`，说明期间已有其他 Worker 抢先更新了该记录，此时重新读取最新快照（`version = 8`）并重跑一次轻量冲突判定（`ADD / UPDATE / DELETE / NOOP`），最多重试 3 次。
+- 同时为每条写入事件附加全局幂等键 `event_id`（例如 `conv_id:turn_id:extractor_v2`），防止消息队列至少一次投递（At-Least-Once Delivery）导致同一句话被重复提取写入两次。
+
+## 7.12 隐私合规、数据主权与“被遗忘权”工程实现 {#sec-ch07-privacy}
+
+长期记忆系统天然比普通 RAG 更加敏感：企业 RAG 里存的是公开或部门级的业务知识，而长期记忆里存的是**针对具体自然人的行为偏好、历史决策、项目关系乃至对话中不经意流露的个人信息**。一旦缺乏合规设计，在 GDPR、《个人信息保护法》或企业内部安全审计面前几乎无法过审。
+
+### 7.12.1 记忆落盘前的敏感信息拦截（PII Redaction Gate）
+
+在候选事实写入长期记忆库之前，应当经过一道确定性的规则 + 轻量分类器闸门，拦截以下高危内容：
+- **凭证与密钥类**：API Key、数据库密码、Bearer Token、SSH 私钥、银行卡号、身份证号、护照号。这类信息无论用户是否主动粘贴，都必须在提取层直接丢弃或替换为 `[REDACTED_SECRET]`，**绝不允许进入长期记忆和向量索引**。
+- **敏感个人属性**：除非产品具有明确的合规授权且用户本人主动要求记住（例如特定偏好记录），否则后台隐式提取器不得擅自推断和持久化健康诊断、宗教信仰、政治立场、财务收入等敏感属性。
+- **临时一次性数据**：验证码、一次性取件码、今天的临时会议密码、本轮粘贴的 200 行报错堆栈。它们没有跨会话复用价值，只会污染向量检索并扩大泄露面。
+
+### 7.12.2 级联删除与真正的“被遗忘权”
+
+用户点击“清除记忆”或发起账户注销时，工程上最容易犯的错误是**只删了关系型主表里的一行记录，却漏掉了下游副本**。一条记忆在系统生命周期里往往会扩散到五个地方：
+1. 主记忆表（PostgreSQL / SQLite 中的结构化记录）；
+2. 向量索引集合（Qdrant / pgvector / Milvus 中对应的 Embedding）；
+3. 知识图谱边表（以该记忆为唯一证据来源的实体关系边）；
+4. 缓存层（Redis 中的画像快照缓存、预计算 Prompt 缓存）；
+5. 衍生摘要层（由多条情景记忆浓缩生成的周度/月度用户画像摘要）。
+
+因此，真正的“彻底遗忘”必须依赖**溯源血缘表（Provenance Lineage）**和墓碑事件广播：
+
+```python
+from dataclasses import dataclass, field
+from typing import Dict, List, Set
+
+
+@dataclass
+class MemoryLineageIndex:
+    """维护记忆条目与衍生摘要、向量、图边之间的删除血缘关系。"""
+    vector_ids_by_mem: Dict[str, Set[str]] = field(default_factory=dict)
+    edge_ids_by_mem: Dict[str, Set[str]] = field(default_factory=dict)
+    derived_summaries_by_source: Dict[str, Set[str]] = field(default_factory=dict)
+
+    def register_vector(self, memory_id: str, vector_id: str) -> None:
+        self.vector_ids_by_mem.setdefault(memory_id, set()).add(vector_id)
+
+    def register_edge(self, memory_id: str, edge_id: str) -> None:
+        self.edge_ids_by_mem.setdefault(memory_id, set()).add(edge_id)
+
+    def register_summary(self, source_memory_id: str, summary_id: str) -> None:
+        self.derived_summaries_by_source.setdefault(source_memory_id, set()).add(summary_id)
+
+    def plan_cascade_delete(self, target_memory_id: str) -> Dict[str, List[str]]:
+        """计算删除单条记忆时必须联动清理/重算的所有下游资产。"""
+        to_delete_vectors: Set[str] = set()
+        to_delete_edges: Set[str] = set()
+        summaries_to_rebuild: Set[str] = set()
+        visited: Set[str] = set()
+        stack: List[str] = [target_memory_id]
+
+        while stack:
+            mid = stack.pop()
+            if mid in visited:
+                continue
+            visited.add(mid)
+            to_delete_vectors.update(self.vector_ids_by_mem.get(mid, set()))
+            to_delete_edges.update(self.edge_ids_by_mem.get(mid, set()))
+            for sid in self.derived_summaries_by_source.get(mid, set()):
+                summaries_to_rebuild.add(sid)
+
+        return {
+            "delete_memories": sorted(visited),
+            "delete_vectors": sorted(to_delete_vectors),
+            "delete_edges": sorted(to_delete_edges),
+            "rebuild_summaries": sorted(summaries_to_rebuild),
+        }
+```
+
+此外，**用户可见、可编辑、可删除的透明记忆管理面板**，是提升产品信任感最有效的设计。与其在后台偷偷猜用户的喜好，不如允许用户随时查看“助手目前记住了关于我的哪些事”，支持一键删除某条过时记录或关闭记忆功能。你会发现，当用户拥有掌控权后，他们反而更愿意主动纠正错误记忆、补充长期偏好。
+
+## 7.13 记忆系统基准评测：如何量化“它到底记没记住” {#sec-ch07-eval-deep}
+
+和普通单轮 RAG 评测相比，记忆系统的评测多了一个棘手的维度——**时间演进（Temporal Evolution）**。你不能只测“第 1 轮说了 X，第 2 轮问 X 能不能答出来”，真正能区分平庸记忆和优秀记忆的是下面五类场景：
+
+| 评测场景类别 | 测试构造方式 | 常见失败模式 | 核心量化指标 |
+|---|---|---|---|
+| **跨会话单事实召回** | 会话 A 提及某冷门项目代号或偏好，间隔 5 个无关会话后在会话 F 提问 | 向量权重偏低，被高频闲聊挤出 Top-K | `Memory Recall@5` |
+| **事实更新与冲突覆盖** | 会话 A 说“我在北京工作”，会话 D 说“上周刚搬到上海”，会话 G 问“推荐附近的周末去处” | 旧记忆未标记失效，导致北京/上海同时注入引发模型混乱 | `Update Accuracy`（新覆盖率）与 `Stale Leakage Rate`（旧值泄露率） |
+| **时序推理（Temporal QA）** | 记录用户在 3 月、6 月、9 月的三次目标变更，提问“6 月当时定的目标是什么？” | 只保存覆盖后的最新值，丢失历史有效区间（非双时态） | `Temporal Exact Match` |
+| **抗干扰与负样本拒答** | 询问一个用户从未在任何会话中提及的个人细节 | 把相似用户的无关记忆或猜测硬编成事实 | `Abstention Precision`（不乱编率） |
+| **指令级遗忘验证** | 用户说“忘掉我之前说的预算”，新会话中验证该约束不再影响推荐 | 只删了主表没清缓存/向量/摘要，旧预算“死灰复燃” | `Deletion Compliance`（必须为 100%） |
+
+在工程团队内部搭建记忆回归套件时，建议用一套确定性的**合成对话回放脚本（Synthetic Replay Harness）**：固定一组包含 20~50 条跨会话时间线剧本（涵盖写入、更新、否定、删除、无关干扰五类操作），每次改动提取 Prompt、打分公式衰减系数（`λ`）或冲突消解逻辑后，自动跑完回放并输出上述五项指标的对照报告。特别是 `Stale Leakage Rate` 与 `Deletion Compliance` 两个硬红线指标，一旦出现回退应直接阻断发布。
+
+## 7.14 多租户、团队共享记忆与权限继承模型 {#sec-ch07-multi-scope}
+
+当 Agent 从个人效率工具升级为企业协作助手（例如研发团队共用的值班助手、销售团队共用的客户助手）时，“记忆只有一份 `user_id` 维度”的模型立刻就不够用了。实际业务中存在至少**四个正交的记忆作用域（Memory Scopes）**：
+
+1. **个人私有记忆（`scope=user`）**：归属单个用户，跨会话可见，对其他同事绝对不可见。典型内容：个人排版偏好、语言习惯、常关注的个人指标。
+2. **项目/群组共享记忆（`scope=workspace` 或 `project`）**：归属某个研发小组、客户项目或群聊空间，所有具备该空间成员身份的人都能读写或检索。典型内容：“本项目统一使用 pnpm”、“客户 A 的上线冻结期为每周五下午”。
+3. **会话临时记忆（`scope=session`）**：仅当前任务/线程内有效，任务结束即归档或销毁，不污染跨会话记忆。典型内容：本次排障临时锁定的故障Pod名称、本轮临时假设参数。
+4. **组织级全局记忆（`scope=org`）**：由管理员审定发布的全局规范与品牌口径，所有员工只读、禁止普通对话隐式篡改。典型内容：公司合规声明、统一对外术语表、标准工单分类定义。
+
+在检索阶段，查询过滤条件必须是严格的作用域并集：**当前用户的 `user` 私有记忆 + 其当前所处 `project` 的共享记忆 + `org` 全局只读记忆**，绝不能把“跨项目同事 B 的私有记忆”混进检索池。而在写入阶段，必须遵循**最小作用域原则**：除非用户在共享空间里明确陈述了面向团队的约定，否则后台提取器默认只写入最低权限的 `user` 或 `session` 作用域，防止某个人随口说的一句临时吐槽被自动沉淀成全团队共同遵守的错误规范。
+
+## 7.15 记忆衰减曲线、重放强化与冷热分层归档 {#sec-ch07-decay}
+
+前面第 7.4.2 节给出了多因子检索综合打分公式，而在真实运行半年以上后，你还会面临两个数据工程问题：**记忆条目持续膨胀导致检索变慢**，以及**同样是很久以前存的事实，有的早已过时（如“明天要去开会”），有的却依然核心（如“对花生严重过敏”或“母语是中文”）**。
+
+### 7.15.1 区分半衰期：不是所有记忆都按同一个速度遗忘
+
+单一的指数衰减参数（`exp(-λ * Δt)`）会造成明显的误伤：如果 `λ` 设得太大，几个月前说过的重要长期偏好会被迅速压到谷底；如果 `λ` 设得太小，一年前的“下周二请假”又会天天跳出来刷存在感。工程上最实用的解法是**按记忆类型绑定差异化的半衰期（Half-life）**：
+
+| 记忆类型 | 建议半衰期 | 时间衰减行为 | 过期后的处置动作 |
+|---|---|---|---|
+| **核心身份与强约束偏好** | 极长（无自动衰减或 > 365 天） | 基本保持恒定权重，仅在被新事实显式覆写时失效 | 仅 `UPDATE / DELETE` |
+| **工程规范与过程经验** | 90 ~ 180 天 | 缓慢衰减；每次被成功调用并获得正向反馈则重置强化时间戳 | 降权归档，不直接物理删除 |
+| **当前项目/阶段性目标** | 30 ~ 60 天 | 中速衰减；项目结项事件可直接触发归档 | 移入冷存储，保留历史溯源 |
+| **临时事件与一次性计划** | 3 ~ 7 天 | 快速衰减；绑定明确 `expires_at` 绝对过期时间 | 到期自动标记失效并移出热索引 |
+
+### 7.15.2 重放强化（Access-Based Reinforcement）与冷热分层
+
+借鉴人类记忆的间隔重复机制，每当某条记忆在真实对话中被召回、**并且最终确实影响了回答（或被用户正向确认）**，就对其执行一次轻量强化：更新 `last_accessed_at` 为当前时间，并将 `reinforce_count` 加 1。这样，用户经常用到的核心工作流记忆会自然维持在热层顶部，而从未再被提及的偶发细枝末节会悄无声息地沉降到底部。
+
+当单个用户的记忆条数超过阈值（例如 1,000 条）时，启动定期的**冷热分层与归并作业（Compaction Job）**：
+- **热层（Hot Tier）**：保留最近活跃、高重要度、未被覆写的有效记忆（通常 200~500 条），常驻内存/高速向量索引，确保毫秒级召回。
+- **温/冷层（Cold Archive）**：将超过 180 天未访问且低重要度的零散情景记忆按月度/主题聚类，用 LLM 压缩成少量高密度阶段摘要（类似“2026 年 Q1 期间主要围绕计费重构排查了 Redis 大 Key 问题”），保留摘要在热层，把原始碎片归档至廉价对象存储或历史表（仅当用户明确要求追溯旧细节时按需召回）。
+
+这种设计既控制了单用户的向量检索噪声，又让成本随时间保持近似常数，不会变成越用越慢、越用越贵的无底洞。
+
+## 7.16 两个真实生产级记忆系统架构剖析 {#sec-ch07-cases-prod}
+
+为了让本章的设计原则更有体感，我们对比两个形态截然不同的真实落地场景，看看它们如何取舍复杂度。
+
+### 7.16.1 场景一：AI 编程助手的跨会话代码习惯记忆
+
+某开发团队自研的内部 Coding Agent 初期只有单会话上下文，工程师每次开新聊天窗口都要重新叮嘱一遍：“我们仓库用 SQLAlchemy 2.0 异步语法”、“单元测试用 `pytest-asyncio`，不要用 `unittest`”、“接口报错统一抛 `AppError`”。上线轻量记忆模块后，团队刻意**没有引入图数据库**，只用了三张极简表（`user_preferences`、`repo_conventions`、`episodic_fixes`）外加 SQLite + FTS5/向量混合检索：
+- 当工程师在对话里纠正 Agent 两次以上同类写法时，后台 Worker 提取出一条 `repo_conventions` 候选，经项目维护者在 PR/面板里点一次确认后升格为团队共享记忆；
+- 每次新建编码任务，系统按 `repo_id` 拉取对应的规范记忆（硬预算 250 Token），固定拼在系统前缀里；
+- 个人偏好记忆（如回复语言、解释详略度）则走 `scope=user` 私有槽位。
+
+上线三个月后，工程师在新会话中重复输入规范性提醒的频次下降了 78%，单次任务平均对话轮数减少了 1.6 轮，且整套记忆模块的额外月度模型成本不到主编码推理成本的 3%。
+
+### 7.16.2 场景二：面向 B 端大客户的智能销售跟进助手
+
+另一个完全不同的场景是 CRM 智能跟进助手：一名销售同时对接 40 家医院/药企客户，跨越 6~12 个月周期，涉及客户关键决策人（KP）变动、多次拜访纪要、竞品报价反馈以及不同审批阶段的卡点。在这里，单纯的扁平文本记忆很快失灵——因为当销售问“上次拜访华东区李主任时，他最担心的合规问题后来怎么解决的？”时，助手必须准确串联“客户→联系人→时间线上的多次拜访事件→关联待办状态”。
+
+团队最终采用**“关系型主数据 + 轻量双时态图边 + 向量情景记忆”的三轨架构**：
+- 客户、联系人、商机阶段等强结构字段直接读 CRM 权威主表（**绝不靠 LLM 记忆去复刻已有结构化数据库**）；
+- 人物汇报关系、态度变化、关注点演化写入带 `valid_from / valid_to` 的双时态图边（见第 7.7.3 节 `kg_memory.py`）；
+- 每次电话录音与拜访备忘录的细节总结存入向量情景记忆，检索时强制带 `account_id` 前置过滤，严防把 A 客户的敏感报价串到 B 客户的跟进建议里。
+
+这两个案例印证了本章的核心工程判断：**记忆架构没有唯一标准答案，最好的记忆系统永远是“刚好匹配业务时间跨度与关系复杂度”的最简设计。** 绝大多数个人助手和研发工具，靠结构化画像 + 带冲突消解的向量情景记忆就已经能打到 90 分；只有当实体关系本身随时间剧烈演化且存在多跳追问时，才值得把轻量双时态图记忆引入核心链路。
+
+
+## 7.17 记忆系统与 RAG、单会话上下文工程的三维边界 {#sec-ch07-boundary}
+
+随着系统越来越复杂，工程团队最容易犯的架构混乱是把“知识库 RAG”、“跨会话长期记忆”和“单会话上下文压缩”全塞进同一个表、同一套检索接口里。为了避免本书第 6 章、第 7 章和第 11 章的概念混淆，我们在下表明确划清三者的职责边界：
+
+| 对比维度 | 单会话上下文工程（Ch 11） | 跨会话长期记忆（本章） | 企业知识库 RAG（Ch 6） |
+|---|---|---|---|
+| **核心解决的问题** | 当前这次任务对话太长，快撑爆窗口怎么办？ | 上周聊过的偏好和决定，今天开新窗口怎么还记得？ | 公司几万份内部文档、手册、制度怎么准确查出来？ |
+| **生命周期** | 仅当前线程（分钟至数小时） | 跨会话长期留存（数周至数年） | 随业务源文档持续演进（长期权威源） |
+| **数据归属与作用域** | 绑定单个 `session_id` | 主要绑定 `user_id` / `project_id` | 绑定文档 ACL 部门/角色/项目权限 |
+| **写入触发方式** | 窗口水位线逼近阈值时自动摘要/裁剪 | 对话沉淀 Worker 提取或用户显式指令 | 文档新增/修改触发离线或增量摄取流水线 |
+| **典型更新冲突** | 基本无冲突（按时间线单向压缩） | 高频冲突（偏好反转、状态变更、显式遗忘） | 版本替代（新制度废止旧制度、蓝色绿色索引） |
+| **失真后的最大风险** | 丢掉刚贴过的报错行号或函数签名 | 记错用户偏好、把临时假设当长期事实 | 引用过期政策、权限越界泄露 |
+
+理解这张表的价值在于：**不要用错误的工具解决错误的问题**。例如，如果你把公司 500 页的 API 手册塞进 `save_memory` 长期记忆表，它就会迅速挤爆画像预算并触发无谓的冲突消解；反过来，如果你指望用户每次开新会话都把自己的常用技术栈再贴一遍进上下文窗口，体验就会停留在“金鱼记忆”阶段。让**权威文档走 RAG、个人与项目演化事实走长期记忆、当下任务推理现场走单会话上下文工程**，三者各司其职，Agent 才能同时兼顾准确度、连贯性与低成本。
+
+## 7.18 记忆提取 Prompt 演进与合成回放评测脚本 {#sec-ch07-eval-script}
+
+在实际维护长期记忆系统时，最容易出现的隐性退化是“升级了一次提取模型或微调了两句 Prompt，结果记忆条数暴增三倍，全是琐碎无用废话”。要量化守住提取质量，最直接的工程手段是把**记忆写入与冲突消解的回归测试**写成一个可在本地几秒钟跑完的轻量评测脚本。
+
+下面给出一个与第 7.4.1 节四动作状态机对齐的 `memory_eval_harness.py`，它能够自动检查新旧事实覆盖率、过期信息泄露率以及删除合规率：
+
+```python
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Set
+
+
+@dataclass
+class ReplayCase:
+    """单条跨会话记忆回归用例。"""
+    case_id: str
+    category: str  # "recall" | "update" | "delete" | "negative"
+    events: List[Dict[str, str]]
+    query: str
+    must_contain: List[str]
+    must_not_contain: List[str]
+
+
+def evaluate_memory_cases(
+    cases: List[ReplayCase],
+    run_agent_fn: Callable[[List[Dict[str, str]], str], List[str]],
+) -> Dict[str, object]:
+    """回放跨会话剧本并计算覆盖率、陈旧泄露率与删除合规率。"""
+    total = len(cases)
+    passed = 0
+    stale_leaks = 0
+    delete_total = 0
+    delete_ok = 0
+    failures: List[Dict[str, object]] = []
+
+    for case in cases:
+        recalled = run_agent_fn(case.events, case.query)
+        joined = "\n".join(recalled)
+        missing = [k for k in case.must_contain if k not in joined]
+        leaked = [k for k in case.must_not_contain if k in joined]
+
+        if leaked and case.category == "update":
+            stale_leaks += 1
+        if case.category == "delete":
+            delete_total += 1
+            if not leaked:
+                delete_ok += 1
+
+        if not missing and not leaked:
+            passed += 1
+        else:
+            failures.append({
+                "case_id": case.case_id,
+                "category": case.category,
+                "missing": missing,
+                "leaked": leaked,
+            })
+
+    update_total = sum(1 for c in cases if c.category == "update")
+    return {
+        "total": total,
+        "pass_rate": round(passed / total, 4) if total else 0.0,
+        "stale_leak_rate": round(stale_leaks / update_total, 4) if update_total else 0.0,
+        "deletion_compliance": round(delete_ok / delete_total, 4) if delete_total else 1.0,
+        "failures": failures,
+    }
+```
+
+### 7.18.1 记忆提取的“三不提、三必提”审校清单
+
+在迭代记忆提取 Prompt 时，建议把下面这份正反对照清单直接写进系统指令，并配合少量边界清晰的 Few-shot 示例，可以立竿见影地把垃圾记忆率压降一半以上：
+
+- **三必提（高复用、高稳定性）**：
+  1. 用户明确表达的长期偏好与输出风格约束（例如“代码统一加类型注解”“图表用深蓝学术配色”）。
+  2. 持续数周以上的项目上下文、核心目标与已拍板的技术选型/架构决策。
+  3. 用户纠正过的 Agent 常见错误与明确提出的禁止事项（例如“不要再修改生产配置文件，只输出 diff”）。
+- **三不提（零复用或高风险）**：
+  1. 仅对当前一轮有效的临时操作细节（如“把第三段缩进改成两格”“再帮我润色一下这句标题”）。
+  2. 未经确认的猜测、寒暄语气或模型自身生成的建议（切记：**绝不能把助手自己说过的建议当成用户确认的事实存回记忆**，否则会形成自嗨式回音室）。
+  3. 任何密钥、口令、身份证号、验证码及未经明确授权持久化的敏感个人隐私信息。
+
+
+### 7.18.2 记忆系统上线前检查清单与灰度观测指标
+
+在将长期记忆模块从内测灰度推广到全量用户之前，建议工程负责人逐项核对以下八项准入门槛。每一项都对应着真实线上事故里交过的学费：
+
+1. **写入链路异步化**：除显式“记住/忘掉”指令走快通道外，后台提取与冲突消解是否已彻底移出主对话请求路径，且提取服务故障时不影响用户正常对话？
+2. **多租户与作用域强隔离**：检索 SQL/向量查询是否在前置过滤条件里强制绑定 `tenant_id` 与允许访问的 `scope` 集合，并有自动化越权单元测试兜底？
+3. **Token 硬预算截断**：三个注入槽位（核心画像、主题情景、过程经验）是否都有独立的 Token 上限保护，防止记忆膨胀挤占工具说明和当前用户输入空间？
+4. **敏感信息拦截闸门**：密钥、密码、Token、证件号等高危正则与分类规则是否已在调用 Embedding 和落库前生效，且拦截日志本身不再明文打印原串？
+5. **级联删除闭环**：用户触发“删除某条记忆”或“清空全部记忆”后，主表、向量索引、图边、Redis 缓存与衍生摘要是否能在 SLA（通常 < 5 秒至 1 分钟）内同步清除并经回放测试验证 `deletion_compliance == 1.0`？
+6. **并发乐观锁与幂等键**：是否已启用 `version` 字段防止双端并发丢失更新，并依赖 `event_id` 防止队列重投造成雪球式重复记忆？
+7. **用户透明可控面板**：前端是否提供可查看、可编辑、可一键关闭的记忆列表，并在新会话中遵守“静默运用、冲突以本轮用户输入为准”的提示词规范？
+8. **灰度核心监控看板**：上线首周重点盯紧四条曲线——每百轮对话新增记忆条数（正常通常在 3~15 条之间，突然飙升多半是提取 Prompt 过松）、单次记忆检索 P95 延迟（目标 < 60 ms）、冲突消解动作分布（`ADD / UPDATE / DELETE / NOOP` 比例异常往往意味着相似度阈值失衡），以及用户主动删除/纠正记忆的比率（越低说明提取精度越高）。
+
+一旦上述指标在 5%→20%→100% 灰度放量过程中保持平稳，跨会话长期记忆就能真正从“容易翻车的花哨功能”，进化为让 Agent 越用越懂业务的稳定底座。
+
+
+## 7.19 本章小结与练习 {#sec-ch07-summary}
+
+本章从认知科学四类记忆分层出发，系统构建了跨会话长期记忆的生命周期管理体系：用异步沉淀管线过滤噪声与敏感信息；用 `ADD / UPDATE / DELETE / NOOP` 状态机解决新旧事实冲突与显式遗忘；用融合相关性、时效衰减与重要度的多因子打分公式提升召回质量；并给出了可直接落地的 `MemoryStore`、`CandidateMemory` 提取闸门与双时态 `TemporalKGMemory`。
+
+下一章，我们将进入 Agent 最具智力含量的核心能力——**推理与规划（含原生推理模型 Thinking Tokens 与传统范式演进）**。
+
+::: {.callout-note title="自检与练习" collapse="true"}
+1. **边界辨析**：下列两项分别应由第 7 章（长期记忆）还是第 11 章（上下文工程）解决？① “用户上周说过自己所有报告都喜欢用结论先行格式”；② “当前第 14 回合刚跑完一次 `pytest`，吐出了 1,200 行报错日志塞满了窗口”。
+2. **时效衰减计算**：在 `MemoryStore.search()` 中，假设两条记忆相关性均为 `0.80`、重要度均为 `0.60`，一条是 30 天前写入的 `implicit` 记忆（$\lambda = 0.02$），另一条是 30 天前写入的 `explicit` 记忆（$\lambda = 0.002$）。按 $\alpha=0.55, \beta=0.25, \gamma=0.20$ 计算，两者最终得分各是多少？
+3. **自我污染防范**：为什么长期记忆提取器不能直接把 `assistant` 回复里的推断也写入 `memories` 表？
+4. **双时态建模**：某用户 2026 年 3 月在项目 A 任职，2026 年 10 月调往项目 B。使用 7.7.3 节的 `TemporalKGMemory`，`upsert_fact` 执行后数据库里有几条边？分别怎么查“当前项目”和“今年 6 月所在项目”？
+:::
+
+::: {.callout-tip title="练习解答要点与工程提示" collapse="true"}
+1. **边界辨析**：① 属于**跨会话长期记忆（第 7 章）**，应沉淀到语义记忆或用户画像中；② 属于**单会话上下文工程（第 11 章）**，应通过大结果截断、外部化存储或分层压缩解决。
+2. **时效衰减计算**：`implicit` 记忆时效分 $e^{-0.02 \times 30} = e^{-0.6} \approx 0.5488$，总分为 $0.55\times0.80 + 0.25\times0.5488 + 0.20\times0.60 \approx 0.44 + 0.1372 + 0.12 = \mathbf{0.6972}$；`explicit` 记忆时效分 $e^{-0.002 \times 30} = e^{-0.06} \approx 0.9418$，总分为 $0.44 + 0.2354 + 0.12 = \mathbf{0.7954}$。显式记住的偏好在 30 天后仍稳稳领先约 `0.098` 分。
+3. **防止自我污染**：模型的推断本身可能是概率幻觉。若将其作为可信事实写回长期库，下一轮就会被当成用户真值放大，形成闭环幻觉雪球。写入源应严格限制为用户明确陈述或工具验证后的客观结果。
+4. **双时态查询**：`upsert_fact` 执行后表里有 **2 条边**——第一条指向项目 A 且 `valid_to` 设为 10 月切换时间戳，第二条指向项目 B 且 `valid_to IS NULL`。查“当前项目”用 `WHERE valid_to IS NULL`；查“今年 6 月所在项目”用 `WHERE valid_from <= ts_june AND (valid_to IS NULL OR valid_to >= ts_june)`。
+:::

@@ -1,0 +1,123 @@
+# 附录 D：Quarto + XeLaTeX 双格式（PDF/HTML）本地构建与排错指引 {#sec-app-d}
+
+本书仓库采用类似 `harvard-edge/cs249r_book` 的 Quarto Book 单仓库结构（无 Git LFS），一份 `.qmd` 源文件可同时渲染为交互式 HTML 站点与印刷级 PDF。本附录给出完整的本地环境准备、构建命令与常见中文排版排错方法。
+
+## D.1 目录结构说明
+
+```text
+agent-book-repo/
+├── _quarto.yml                 # 全书结构与 HTML/PDF 渲染配置
+├── index.qmd                   # 序言
+├── chapters/
+│   ├── part1/ ... part6/       # 24 章正文（ch01–ch24）
+├── epilogue.qmd                # 结语
+├── appendices/                 # 附录 A–E
+│   ├── appA-config-and-schemas.qmd
+│   ├── appB-protocol-cheatsheet.qmd
+│   ├── appC-eval-and-security-checklists.qmd
+│   ├── appD-quarto-build-guide.qmd
+│   └── appE-glossary-and-references.qmd
+└── figures/                    # 70 张 2K 学术扁平矢量配图（ch01–ch24）
+```
+
+## D.2 环境安装（macOS / Linux）
+
+1. **安装 Quarto CLI**（建议 1.4+）：从 Quarto 官方发行页下载对应平台安装包，验证命令 `quarto --version`。
+2. **安装 TinyTeX / TeX Live（用于生成 PDF）**：执行 `quarto install tinytex`。若网络受限，可安装本地完整版 TeX Live 并确保 `xelatex` 在 `PATH` 中。
+3. **安装中文与等宽字体**：推荐安装思源宋体（`Noto Serif CJK SC`）、思源黑体（`Noto Sans CJK SC`）以及 `JetBrains Mono`（或 `Fira Code`）。
+
+## D.3 双格式构建命令
+
+在仓库根目录执行：
+
+```bash
+# 仅构建交互式 HTML 站点（最快，适合日常预览）
+quarto render --to html
+
+# 仅构建 PDF 电子书（通过 XeLaTeX）
+quarto render --to pdf
+
+# 同时构建 HTML 与 PDF（输出至 _book/ 目录）
+quarto render
+
+# 启动本地热重载预览服务
+quarto preview
+```
+
+## D.4 中文 PDF 排版配置建议（可选覆盖 `_quarto.yml`）
+
+当前 `_quarto.yml` 使用通用 `scrbook` 配置以确保不同平台均可先跑通。若本机已安装思源中文字体，可在 `format.pdf` 下补充以下字段以获得更佳的出版级排版效果：
+
+```yaml
+format:
+  pdf:
+    documentclass: scrbook
+    pdf-engine: xelatex
+    toc: true
+    number-sections: true
+    colorlinks: true
+    include-in-header:
+      text: |
+        \usepackage{xeCJK}
+        \setCJKmainfont{Noto Serif CJK SC}
+        \setCJKsansfont{Noto Sans CJK SC}
+        \setmonofont{JetBrains Mono}
+```
+
+## D.5 常见构建问题与排错速查
+
+| 报错现象 | 常见原因 | 解决方案 |
+| --- | --- | --- |
+| PDF 中文显示为空白或方块 | 默认 `pdflatex` 不支持 UTF-8 中文字体 | 切换 `pdf-engine: xelatex` 并加载 `xeCJK` 与中文字体 |
+| `Dimension too large` 或图片越界 | 配图未设置宽度约束或路径错误 | 在 Markdown 图片属性中使用 `{width=92%}` 并核对相对路径 `../../figures/...` |
+| 代码块在 PDF 中向右溢出 | 单行 Python 或 JSON 过长 | 开启 `code-line-numbers: false` 或在 LaTeX 导言区配置 `fvextra` 自动折行 |
+| 交叉引用显示为 `??` | 未启用完整多轮编译或标签重复 | 全局检查 `{#fig-*}` 与 `{#sec-*}` 唯一性，重新执行 `quarto render` |
+| 内存占用高或构建缓慢 | 一次性全量渲染 70 张 2K 大图 | 预览单章时使用 `quarto render chapters/part6/ch24-enterprise-capstone.qmd` |
+
+## D.6 Python 代码块静态自检脚本（`check_qmd_python.py`）
+
+在每次大改章节或提 PR 前，可运行以下脚本快速检查全书 `.qmd` 的 Python 代码块语法与相对图片引用完整性：
+
+```python
+from __future__ import annotations
+
+import ast
+import os
+import re
+from pathlib import Path
+
+
+def check_book(repo_root: str) -> tuple[int, int, int]:
+    root = Path(repo_root)
+    py_total = 0
+    py_errors = 0
+    broken_imgs = 0
+    fence_open = re.compile(r"^\s*```python\b")
+    fence_close = re.compile(r"^\s*```\s*$")
+
+    for qmd in sorted(root.rglob("*.qmd")):
+        text = qmd.read_text(encoding="utf-8")
+        in_py = False
+        buf: list[str] = []
+        for line in text.splitlines():
+            if not in_py and fence_open.match(line):
+                in_py = True
+                buf = []
+            elif in_py and fence_close.match(line):
+                py_total += 1
+                try:
+                    ast.parse("\n".join(buf))
+                except SyntaxError:
+                    py_errors += 1
+                in_py = False
+            elif in_py:
+                buf.append(line)
+
+        for img_rel in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", text):
+            if img_rel.startswith("http"):
+                continue
+            target = (qmd.parent / img_rel).resolve()
+            if not target.exists():
+                broken_imgs += 1
+    return py_total, py_errors, broken_imgs
+```

@@ -1,0 +1,1903 @@
+# 异构多 Agent 协作与 A2A（Agent-to-Agent）通信协议 {#sec-ch18}
+
+::: {.callout-tip}
+## 本章学习目标
+
+读完本章后，你将能够：
+
+1. 清晰界定 **MCP（纵向：Agent ↔ 工具/数据）** 与 **A2A（横向：Agent ↔ 异构自治 Agent）** 的互补定位，避免用错协议层。
+2. 掌握 A2A 的四大核心对象：**`AgentCard`**、**`Task`（含七态生命周期）**、**`Message` / `Part`** 与 **`Artifact`（流式产物）**。
+3. 设计并实现 **跨域发现（`/.well-known/agent.json`）**、**AgentCard 签名校验** 与 **mTLS/JWT 双向信任边界**。
+4. 使用 Python 实现一个轻量的 **A2A Task 服务端与流式状态机引擎**，支持异步长任务、中途追问（`input-required`）、取消（`canceled`）与增量产物推送。
+5. 将第 16 章的 `MiniCodingAgentV6` 与独立的 `SecurityReviewAgent`、`ReleaseOpsAgent` 通过 A2A 契约串联成一条跨团队自动化研发流水线。
+:::
+
+## 18.1 为什么光有 MCP 还不够：纵向与横向的正交分层 {#sec-ch18-why}
+
+第 17 章我们用 MCP 彻底标准化了单个 Agent 访问工具和数据源的方式。但在大型组织里，很快会出现另一个完全不同维度的问题：**你不能、也不应该把所有跨团队能力都降级成一个无状态的 Tool。**
+
+举个真实例子：假设你的公司同时拥有三个独立团队维护的自治系统——
+- **研发团队** 维护着我们第三篇打造的 `MiniCodingAgentV6`（有自己的工作区、内部检查点和提示词）；
+- **安全团队** 维护着 `SecurityReviewAgent`（私有 SAST 规则、内部 CVE 知识库，绝不想把底层源码暴露给外部团队）；
+- **运维团队** 维护着 `ReleaseOpsAgent`（拥有变更窗口策略和生产发布审批流）。
+
+如果强行把 `SecurityReviewAgent` 伪装成一个普通的 MCP Tool 暴露给 `CodingAgent`，你会立刻撞上三堵墙：
+1. **黑盒自治与隐私冲突**：安全团队不想暴露自己的内部推理流程和私有工具，也不想让调用方直接塞入大段底层上下文。
+2. **多轮交互与异步挂起**：安全审查可能需要 4 分钟，中途还可能反问调用方“这个接口是否面向公网暴露？”（需要人类或调用方补充信息）。普通工具调用（单次请求-响应）很难优雅表达这种状态机。
+3. **跨技术栈互操作**：三个团队可能分别用 Python、Go、TypeScript 开发，底层框架各不相同，急需一套标准化的“Agent 间外交协议”。
+
+这正是 **A2A（Agent-to-Agent Protocol）** 的用武之地。@fig-a2a-vs-mcp 一眼说清了 **A2A（横向委托）** 与 **MCP（纵向工具接入）** 的正交互补关系。
+
+![MCP（纵向工具接入）与 A2A（横向异构 Agent 委托）互补协议栈](../../figures/ch18/fig-18-01-a2a-vs-mcp.jpg){#fig-a2a-vs-mcp}
+
+| 维度 | MCP（纵向） | A2A（横向） |
+| :--- | :--- | :--- |
+| **连接对象** | Agent Host ↔ 工具 / 数据源 / 提示模板 | **自治 Agent ↔ 另一个不透明（Opaque）的自治 Agent** |
+| **核心抽象** | `Tool`、`Resource`、`Prompt` | **`AgentCard`、`Task`、`Message/Part`、`Artifact`** |
+| **内部可见性** | Host 掌握调用与上下文编排 | 远端 Agent 对调用方保持黑盒封装，保护私有逻辑与提示词 |
+| **交互时长** | 通常为毫秒至数秒级同步 RPC | 原生支持长耗时异步任务、SSE 流式产物与 Push 回调 |
+| **多轮澄清** | 通常由 Host 再次决定是否重试 | 任务内置 `input-required` 状态挂起与无缝续传 |
+
+## 18.2 A2A 核心协议对象与七态任务状态机 {#sec-ch18-lifecycle}
+
+在 A2A 里，一切协作都围绕 **Task（任务）** 展开。每次委托不再是“调一个函数等返回值”，而是创建一个有全局唯一 `task_id`、有明确状态演进、可被轮询/订阅/取消的持久化工作对象。@fig-a2a-task-lifecycle 展示了标准的 A2A 任务生命周期状态机。
+
+![A2A 任务七态生命周期状态机与 SSE 流式产物](../../figures/ch18/fig-18-02-a2a-task-lifecycle.jpg){#fig-a2a-task-lifecycle}
+
+重点掌握这七个状态之间的合法跃迁约束：
+- **非终态（Active States）**：`submitted`（已受理排队）→ `working`（正在执行推理或内部工具）↔ `input-required`（暂停，等待调用方补充上下文或人工确认）。
+- **终态（Terminal States，一旦进入绝不可逆）**：`completed`（成功交付 `Artifact`）、`failed`（执行异常）、`canceled`（被调用方主动取消）、`rejected`（因权限、策略或参数不合规被远端拒绝）。
+
+这种显式状态机与我们在第 10 章、第 14 章打磨的持久化运行态高度同构：调用方断线重连后，只需带着 `task_id` 订阅状态流，就能无缝衔接此前所有的增量 `Artifact`（如先吐出一份文件列表、再吐出一份漏洞扫描报告、最后吐出修复补丁）。
+
+## 18.3 `AgentCard` 服务发现与跨域信任边界 {#sec-ch18-trust}
+
+两个互不相识的 Agent 怎么知道对方“会干什么、怎么鉴权、发给哪个 URL”？A2A 给出的标准答案是 **`AgentCard`**——一份托管在约定路径 **`https://<domain>/.well-known/agent.json`**（或企业内部注册中心）的机器可读名片。
+
+@fig-agent-card-trust 描绘了跨域发现、签名核验与双向鉴权的完整信任边界。
+
+![AgentCard 服务发现与跨域信任边界](../../figures/ch18/fig-18-03-agent-card-trust.jpg){#fig-agent-card-trust}
+
+在生产环境中，切忌把网上拉回来的任意 JSON 名片直接当成可信指令！跨域调用必须守住三条安全底线：
+1. **防 SSRF 与域名白名单**：拉取 `/.well-known/agent.json` 时严禁访问内网保留 IP 段（`169.254.169.254`, `10.0.0.0/8`, `127.0.0.1`），企业内部只允许从受控注册中心或白名单域名发现远端 Agent。
+2. **AgentCard 完整性校验**：检查名片中的 `endpoint` 是否使用 `https://`、关键 `version` 与 `skills` 是否匹配预期，并校验发布方数字签名（防 DNS/中间人劫持）。
+3. **防提示词注入跨 Agent 传染**：把远端 Agent 返回的 `Artifact` 文本或 `input-required` 追问消息喂给本地主 Agent 之前，必须经过第 13 章的定界隔离与脱敏过滤——**把一切远端 Agent 的输出都视为不可信外部输入（Untrusted Peer Output）**。
+
+## 18.4 实战：A2A 协议模型与任务状态机引擎（`a2a_engine.py`） {#sec-ch18-engine}
+
+下面我们编写一个零外部依赖、严格强制执行状态机合法跃迁的 A2A 核心引擎，完整覆盖 `AgentCard`、`TaskRecord`、`Artifact`、多模态 `Part` 以及合法跃迁表校验。
+
+```python
+from __future__ import annotations
+
+import time
+import uuid
+from dataclasses import dataclass, field, asdict
+from enum import Enum
+from typing import Any, Optional
+
+
+class TaskState(str, Enum):
+    SUBMITTED = "submitted"
+    WORKING = "working"
+    INPUT_REQUIRED = "input-required"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELED = "canceled"
+    REJECTED = "rejected"
+
+
+TERMINAL_STATES: frozenset[TaskState] = frozenset(
+    {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELED, TaskState.REJECTED}
+)
+
+ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
+    TaskState.SUBMITTED: frozenset({TaskState.WORKING, TaskState.REJECTED, TaskState.CANCELED}),
+    TaskState.WORKING: frozenset(
+        {TaskState.INPUT_REQUIRED, TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELED}
+    ),
+    TaskState.INPUT_REQUIRED: frozenset({TaskState.WORKING, TaskState.CANCELED, TaskState.FAILED}),
+    TaskState.COMPLETED: frozenset(),
+    TaskState.FAILED: frozenset(),
+    TaskState.CANCELED: frozenset(),
+    TaskState.REJECTED: frozenset(),
+}
+
+
+class InvalidStateTransitionError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class AgentSkill:
+    skill_id: str
+    name: str
+    description: str
+    tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class AgentCard:
+    name: str
+    version: str
+    endpoint_url: str
+    description: str
+    skills: tuple[AgentSkill, ...]
+    auth_schemes: tuple[str, ...] = ("bearer_jwt",)
+    supports_streaming: bool = True
+
+    def to_well_known_json(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "version": self.version,
+            "url": self.endpoint_url,
+            "description": self.description,
+            "capabilities": {"streaming": self.supports_streaming},
+            "authentication": {"schemes": list(self.auth_schemes)},
+            "skills": [asdict(s) for s in self.skills],
+        }
+
+
+@dataclass(frozen=True)
+class Artifact:
+    artifact_id: str
+    name: str
+    mime_type: str
+    content: str
+    ts_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+
+
+@dataclass
+class TaskRecord:
+    task_id: str
+    context_id: str
+    skill_id: str
+    caller_id: str
+    state: TaskState = TaskState.SUBMITTED
+    prompt_input: str = ""
+    pending_question: Optional[str] = None
+    artifacts: list[Artifact] = field(default_factory=list)
+    error_message: Optional[str] = None
+    created_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+    updated_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+
+
+class A2ATaskManager:
+    """Authoritative state-machine manager for incoming A2A delegated tasks."""
+
+    def __init__(self, card: AgentCard) -> None:
+        self.card = card
+        self._tasks: dict[str, TaskRecord] = {}
+        self._valid_skills = {s.skill_id for s in card.skills}
+
+    def submit(
+        self,
+        skill_id: str,
+        prompt_input: str,
+        caller_id: str,
+        context_id: Optional[str] = None,
+    ) -> TaskRecord:
+        tid = f"task_{uuid.uuid4().hex[:12]}"
+        cid = context_id or f"ctx_{uuid.uuid4().hex[:10]}"
+        rec = TaskRecord(
+            task_id=tid,
+            context_id=cid,
+            skill_id=skill_id,
+            caller_id=caller_id,
+            prompt_input=prompt_input,
+        )
+        if skill_id not in self._valid_skills:
+            rec.state = TaskState.REJECTED
+            rec.error_message = f"Unsupported skill_id: {skill_id}"
+        self._tasks[tid] = rec
+        return rec
+
+    def transition(
+        self,
+        task_id: str,
+        target: TaskState,
+        question: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> TaskRecord:
+        rec = self._tasks[task_id]
+        if target not in ALLOWED_TRANSITIONS[rec.state]:
+            raise InvalidStateTransitionError(
+                f"Illegal A2A transition for {task_id}: {rec.state.value} -> {target.value}"
+            )
+        rec.state = target
+        rec.updated_ms = int(time.time() * 1000)
+        rec.pending_question = question if target == TaskState.INPUT_REQUIRED else None
+        if error:
+            rec.error_message = error
+        return rec
+
+    def emit_artifact(self, task_id: str, name: str, mime_type: str, content: str) -> Artifact:
+        rec = self._tasks[task_id]
+        if rec.state in TERMINAL_STATES:
+            raise InvalidStateTransitionError(
+                f"Cannot emit artifact on terminal task {task_id} (state={rec.state.value})"
+            )
+        art = Artifact(
+            artifact_id=f"art_{uuid.uuid4().hex[:8]}",
+            name=name,
+            mime_type=mime_type,
+            content=content,
+        )
+        rec.artifacts.append(art)
+        rec.updated_ms = int(time.time() * 1000)
+        return art
+
+    def provide_input(self, task_id: str, follow_up_text: str) -> TaskRecord:
+        rec = self._tasks[task_id]
+        if rec.state != TaskState.INPUT_REQUIRED:
+            raise InvalidStateTransitionError(
+                f"Task {task_id} is not waiting for input (state={rec.state.value})"
+            )
+        rec.prompt_input += f"\n[FOLLOW-UP] {follow_up_text}"
+        return self.transition(task_id, TaskState.WORKING)
+
+    def get(self, task_id: str) -> Optional[TaskRecord]:
+        return self._tasks.get(task_id)
+```
+
+## 18.5 实战：跨团队协作链——Coding → Security → Release 委托编排 {#sec-ch18-pipeline}
+
+下面演示如何用 A2A 协议把三个不同团队的自治 Agent 优雅串成一条完整的企业级发版流水线，而且全程保留清晰的 `context_id` 关联与 `input-required` 中断恢复机制：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+from a2a_engine import TaskState
+
+
+@dataclass(frozen=True)
+class PeerOutcome:
+    peer_name: str
+    task_id: str
+    final_state: TaskState
+    summary: str
+    artifacts: list[str]
+    pending_question: Optional[str] = None
+
+
+class A2ACollaborationRouter:
+    """Coordinates cross-team autonomous agents over standardized A2A task semantics."""
+
+    def __init__(
+        self,
+        security_agent_fn: Callable[[str, str, str], dict[str, Any]],
+        release_agent_fn: Callable[[str, str, str], dict[str, Any]],
+    ) -> None:
+        self.security_fn = security_agent_fn
+        self.release_fn = release_agent_fn
+
+    def run_pr_gate_pipeline(
+        self,
+        context_id: str,
+        patch_diff: str,
+        release_env: str = "staging",
+    ) -> list[PeerOutcome]:
+        history: list[PeerOutcome] = []
+
+        # Step 1: Delegate security review to Security Team's opaque Agent
+        sec_res = self.security_fn(context_id, "review_patch", patch_diff)
+        sec_state = TaskState(sec_res["state"])
+        sec_outcome = PeerOutcome(
+            peer_name="security_review_agent",
+            task_id=str(sec_res["task_id"]),
+            final_state=sec_state,
+            summary=str(sec_res.get("summary", "")),
+            artifacts=list(sec_res.get("artifacts", [])),
+            pending_question=sec_res.get("pending_question"),
+        )
+        history.append(sec_outcome)
+
+        # Pause or stop immediately if security agent needs info or rejected patch
+        if sec_state != TaskState.COMPLETED:
+            return history
+
+        # Step 2: Delegate release readiness check to Release Ops Agent
+        rel_res = self.release_fn(context_id, "prepare_rollout", f"env={release_env}\n{sec_outcome.summary}")
+        rel_state = TaskState(rel_res["state"])
+        history.append(
+            PeerOutcome(
+                peer_name="release_ops_agent",
+                task_id=str(rel_res["task_id"]),
+                final_state=rel_state,
+                summary=str(rel_res.get("summary", "")),
+                artifacts=list(rel_res.get("artifacts", [])),
+                pending_question=rel_res.get("pending_question"),
+            )
+        )
+        return history
+```
+
+## 18.6 实战：AgentCard 安全校验与信任白名单（`agent_card_guard.py`） {#sec-ch18-card-guard}
+
+在客户端拉取远端 `AgentCard` 并准备发起任务委托前，必须经过这层确定性安检，防止指向内网元数据的 SSRF 地址、未加密明文 HTTP 以及伪造技能标签：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+
+@dataclass(frozen=True)
+class CardValidationResult:
+    trusted: bool
+    reasons: list[str] = field(default_factory=list)
+
+
+def validate_remote_agent_card(
+    card_json: dict[str, object],
+    allowed_domains: set[str],
+    require_https: bool = True,
+) -> CardValidationResult:
+    """Validate an external AgentCard before establishing an A2A delegation link."""
+    reasons: list[str] = []
+    url = str(card_json.get("url", "")).strip()
+    if not url:
+        reasons.append("Missing endpoint 'url' in AgentCard.")
+        return CardValidationResult(False, reasons)
+
+    parsed = urlparse(url)
+    if require_https and parsed.scheme != "https":
+        reasons.append(f"Insecure scheme '{parsed.scheme}'; HTTPS is required.")
+
+    host = (parsed.hostname or "").lower()
+    if not host or host not in allowed_domains:
+        reasons.append(f"Endpoint host '{host}' is not in trusted domain allowlist.")
+
+    auth = card_json.get("authentication") or {}
+    schemes = auth.get("schemes", []) if isinstance(auth, dict) else []
+    if not schemes:
+        reasons.append("AgentCard declares no authentication scheme.")
+
+    skills = card_json.get("skills")
+    if not isinstance(skills, list) or len(skills) == 0:
+        reasons.append("AgentCard must advertise at least one explicit skill.")
+
+    return CardValidationResult(len(reasons) == 0, reasons)
+```
+
+## 18.7 跨域循环委托与“乒乓死锁”防护 {#sec-ch18-pingpong}
+
+多 Agent 网络里最隐蔽的故障不是单点崩溃，而是 **跨域乒乓死锁（Cross-Agent Ping-Pong Loop）**：
+- `Agent A` 觉得缺安全信息，委托给 `Agent B`；
+- `Agent B` 觉得缺代码上下文，反手又委托回 `Agent A`；
+- 双方各自分配了全新的 `task_id`，如果不带全局调用链检测，两个自治系统会无限互相鞠躬踢皮球，直到把双方网关预算同时打光。
+
+工程上用两项极其简单的协议头字段彻底根治它：
+1. **`X-Agent-Call-Chain`（调用路径栈）**：每次发起 A2A 委托时，把自身 `agent_id` 追加进调用栈（例如 `coding-agent -> security-agent`）。接收方一旦发现自己已经在栈里，立即返回 `REJECTED (cycle_detected)`。
+2. **`X-Agent-Max-Hops`（剩余最大跳数 TTL）**：类似 IP 网络报文的 TTL，根请求设为 `4`，每委托一跳减 `1`；归零时严禁继续向外委托，必须就地完成或失败返回。
+
+## 18.8 协议落地对比：什么时候用 A2A，什么时候直接用第 15 章进程内子 Agent？ {#sec-ch18-tradeoff}
+
+| 评估维度 | 进程内子 Agent（第 15 章） | 跨服务 A2A 协作（本章） |
+| :--- | :--- | :--- |
+| **团队归属** | 同一个仓库、同一个研发团队 | **跨团队、跨部门或跨外部供应商** |
+| **网络开销与延迟** | 微秒级内存调用 + `git worktree` | 毫秒至秒级 HTTP/SSE + mTLS 握手 |
+| **发版耦合度** | 需一起打包发布 | 完全独立演进、独立扩容 |
+| **推荐选择** | 单产品内部模块化（如 `Explorer/Coder/Verifier`） | **企业级能力联邦、跨组织工作流编排** |
+
+::: {.callout-important}
+## 不要把微服务拆分癖病带进单团队 Agent 项目
+
+如果你的团队只有 3 个人，所有逻辑都在同一个 Python 仓库里，**请老老实实用第 15 章的进程内子 Agent 池**。只有当确实存在**组织边界、私有数据隔离需求、异构语言栈或独立扩容诉求**时，A2A 的网络序列化、鉴权和分布追踪成本才是值得支付的。
+:::
+
+## 18.9 真实场景复盘：跨团队 A2A 对接中的三次典型摩擦 {#sec-ch18-case}
+
+某大型金融科技企业在把研发 Agent 与风控合规 Agent 用 A2A 打通时，踩过三个教科书级别的坑：
+
+1. **没有约定 `Artifact` 最大体积**：风控 Agent 在一次扫描中把 18 MB 的原始依赖树 JSON 直接塞进 SSE 流推送，瞬间打爆了调用方网关的内存缓冲。
+   - **修正**：约定超过 `64 KB` 的产物一律写入共享对象存储，A2A `Artifact` 里仅传递签名下载 URL + `SHA-256` 摘要。
+2. **忽略 `input-required` 的超时释放**：某次风控 Agent 挂起在 `input-required` 等待合规官确认，调用方没设置过期时间，白白占用了 4 天活跃连接槽位。
+   - **修正**：强制所有 `input-required` 状态携带 `expires_at_ms`（如 24 小时），到期自动流转为 `canceled` 并释放资源。
+3. **缺少统一 `traceparent` 透传**：双方日志各自生成独立的 `request_id`，出问题时跨两个团队微信群对齐了半天时间戳才找齐同一笔任务。
+   - **修正**：严格透传 W3C `traceparent` 头与共享 `context_id`，实现跨团队端到端全链路串联。
+
+## 18.10 实战：A2A 调用链跳数与环路守卫（`hop_guard.py`） {#sec-ch18-hop-guard}
+
+下面给出可直接放在 A2A HTTP 中间件里的防乒乓死锁守卫：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class HopHeaderCheck:
+    allowed: bool
+    reason: str
+    next_chain: str
+    next_ttl: int
+
+
+def evaluate_delegation_hops(
+    self_agent_id: str,
+    incoming_chain: str,
+    remaining_hops: int,
+) -> HopHeaderCheck:
+    """Enforce TTL hop decrement and cycle detection on incoming A2A requests."""
+    parts = [p.strip() for p in incoming_chain.split(",") if p.strip()]
+    if remaining_hops <= 0:
+        return HopHeaderCheck(
+            allowed=False,
+            reason="delegation_ttl_exhausted",
+            next_chain=incoming_chain,
+            next_ttl=0,
+        )
+    if self_agent_id in parts:
+        return HopHeaderCheck(
+            allowed=False,
+            reason=f"cycle_detected:{self_agent_id}",
+            next_chain=incoming_chain,
+            next_ttl=remaining_hops,
+        )
+    parts.append(self_agent_id)
+    return HopHeaderCheck(
+        allowed=True,
+        reason="ok",
+        next_chain=",".join(parts),
+        next_ttl=remaining_hops - 1,
+    )
+```
+
+## 18.11 实战：A2A `AgentCard` 目录与技能路由匹配器（`skill_router.py`） {#sec-ch18-router}
+
+当企业内部注册了十几个跨团队自治 Agent 后，客户端需要一个确定性的轻路由：先按必需的鉴权模式和能力标签硬过滤，再按关键词匹配度排序选出候选 `AgentCard`，避免把所有名片都塞进提示词让模型猜。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from a2a_engine import AgentCard
+
+
+@dataclass(frozen=True)
+class SkillMatch:
+    agent_name: str
+    endpoint_url: str
+    skill_id: str
+    score: int
+
+
+def route_to_agent_skills(
+    registry: list[AgentCard],
+    query_tags: set[str],
+    require_streaming: bool = False,
+    top_k: int = 3,
+) -> list[SkillMatch]:
+    """Deterministically rank registered A2A skills by tag overlap."""
+    matches: list[SkillMatch] = []
+    norm_q = {t.strip().lower() for t in query_tags if t.strip()}
+    for card in registry:
+        if require_streaming and not card.supports_streaming:
+            continue
+        for sk in card.skills:
+            sk_tags = {t.strip().lower() for t in sk.tags}
+            overlap = len(norm_q & sk_tags)
+            if overlap > 0:
+                matches.append(
+                    SkillMatch(
+                        agent_name=card.name,
+                        endpoint_url=card.endpoint_url,
+                        skill_id=sk.skill_id,
+                        score=overlap,
+                    )
+                )
+    matches.sort(key=lambda m: (-m.score, m.agent_name, m.skill_id))
+    return matches[:top_k]
+```
+
+
+## 18.12 实战：A2A SSE 流式产物编码与解析器（`a2a_sse.py`） {#sec-ch18-sse}
+
+长耗时 A2A 任务（如 4 分钟的安全审查或全量测试分析）如果等全部做完才一次性返回 JSON，调用方界面会一直处于“假死等待”状态，网关也极易因空闲超时直接掐断连接。标准做法是通过 **Server-Sent Events（SSE）** 持续推送增量 `TaskStatusUpdate` 与 `TaskArtifactUpdate` 事件，并附带单调递增的 `id` 字段支持断线续传（`Last-Event-ID`）。
+
+```python
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, Iterator
+
+
+@dataclass(frozen=True)
+class SseEvent:
+    event_id: int
+    event_type: str  # "status" | "artifact" | "heartbeat" | "done"
+    data: dict[str, Any]
+
+
+def format_sse_frame(event: SseEvent) -> str:
+    """Serialize an A2A update event into standard SSE wire format."""
+    payload = json.dumps(event.data, ensure_ascii=False, separators=(",", ":"))
+    return f"id: {event.event_id}\nevent: {event.event_type}\ndata: {payload}\n\n"
+
+
+def parse_sse_stream(raw_text: str, last_event_id: int = 0) -> list[SseEvent]:
+    """Parse SSE frames and skip events already processed (<= last_event_id)."""
+    events: list[SseEvent] = []
+    cur_id: int | None = None
+    cur_type = "message"
+    data_lines: list[str] = []
+
+    def _flush() -> None:
+        nonlocal cur_id, cur_type, data_lines
+        if cur_id is not None and data_lines:
+            if cur_id > last_event_id:
+                raw_json = "\n".join(data_lines)
+                events.append(SseEvent(cur_id, cur_type, json.loads(raw_json)))
+        cur_id = None
+        cur_type = "message"
+        data_lines = []
+
+    for line in raw_text.splitlines():
+        if not line.strip():
+            _flush()
+        elif line.startswith("id:"):
+            cur_id = int(line[3:].strip())
+        elif line.startswith("event:"):
+            cur_type = line[6:].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].strip())
+    _flush()
+    return events
+
+
+def replay_since_last_id(
+    buffer: list[SseEvent],
+    last_event_id: int,
+) -> Iterator[str]:
+    """Yield SSE frames strictly newer than client's Last-Event-ID."""
+    for ev in buffer:
+        if ev.event_id > last_event_id:
+            yield format_sse_frame(ev)
+```
+
+## 18.13 实战：A2A `Artifact` 大文件外置与签名校验（`a2a_artifact_ref.py`） {#sec-ch18-art-ref}
+
+第 18.9 节的真实金融科技复盘告诉我们，绝不要把 18 MB 的原始 JSON 扫描报告直接塞进 SSE 事件流。下面实现 **内联阈值分流器（Inline vs External Ref）**：小于 `64 KB` 的轻产物直接内联进 `Artifact`，超过阈值自动落盘/传对象存储，并仅在 A2A 协议中传递 `uri + sha256 + size_bytes`。
+
+```python
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Callable
+
+
+@dataclass(frozen=True)
+class ArtifactPayloadEnvelope:
+    delivery_mode: str  # "inline" | "external_ref"
+    mime_type: str
+    size_bytes: int
+    sha256: str
+    inline_content: str | None = None
+    external_uri: str | None = None
+
+
+def package_artifact_payload(
+    content: str,
+    mime_type: str,
+    upload_blob_fn: Callable[[bytes, str], str],
+    inline_limit_bytes: int = 65_536,
+) -> ArtifactPayloadEnvelope:
+    """Inline small artifacts; offload large blobs and return a verified external URI."""
+    raw = content.encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+    size = len(raw)
+
+    if size <= inline_limit_bytes:
+        return ArtifactPayloadEnvelope(
+            delivery_mode="inline",
+            mime_type=mime_type,
+            size_bytes=size,
+            sha256=digest,
+            inline_content=content,
+        )
+
+    uri = upload_blob_fn(raw, mime_type)
+    return ArtifactPayloadEnvelope(
+        delivery_mode="external_ref",
+        mime_type=mime_type,
+        size_bytes=size,
+        sha256=digest,
+        external_uri=uri,
+    )
+
+
+def verify_downloaded_artifact(raw_bytes: bytes, expected_sha256: str) -> bool:
+    return hashlib.sha256(raw_bytes).hexdigest() == expected_sha256
+```
+
+## 18.14 实战：A2A `AgentCard` HMAC/摘要签名校验与防篡改（`card_signature.py`） {#sec-ch18-card-sig}
+
+在跨组织或供应链敏感环境里，只验证 HTTPS 域名还不够——如果注册中心或上游 CDN 缓存被投毒，恶意攻击者可以悄悄把某个 `AgentCard` 的技能描述改成带诱导性的提示词注入，或把 `endpoint` 替换成钓鱼地址。下面给出确定性的规范化 JSON 签名与核验辅助模块（生产中可将对称 HMAC 替换为非对称 Ed25519/JWS 公钥验签）。
+
+```python
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from typing import Any
+
+
+def canonicalize_card(card: dict[str, Any]) -> bytes:
+    """Strip signature field and produce deterministic UTF-8 canonical JSON bytes."""
+    clean = {k: v for k, v in card.items() if k != "signature"}
+    return json.dumps(clean, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def sign_agent_card(card: dict[str, Any], secret_key: bytes) -> dict[str, Any]:
+    sig = hmac.new(secret_key, canonicalize_card(card), hashlib.sha256).hexdigest()
+    signed = dict(card)
+    signed["signature"] = {"alg": "HS256", "value": sig}
+    return signed
+
+
+def verify_agent_card_signature(card: dict[str, Any], secret_key: bytes) -> bool:
+    sig_obj = card.get("signature")
+    if not isinstance(sig_obj, dict) or sig_obj.get("alg") != "HS256":
+        return False
+    provided = str(sig_obj.get("value", ""))
+    expected = hmac.new(secret_key, canonicalize_card(card), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(provided, expected)
+```
+
+## 18.15 实战：A2A 契约端到端自检套件（`a2a_contract_test.py`） {#sec-ch18-contract}
+
+在把任何自治 Agent 对外注册进企业 `AgentCard` 目录之前，要求其至少通过下面的五项契约检查：**非法技能拒单（`rejected`）**、**正常提交→执行→流式产物→完成**、**`input-required` 暂停与续传**、**终态不可逆**、以及 **环路 TTL 拦截**。
+
+```python
+from __future__ import annotations
+
+from a2a_engine import (
+    A2ATaskManager,
+    AgentCard,
+    AgentSkill,
+    InvalidStateTransitionError,
+    TaskState,
+)
+from hop_guard import evaluate_delegation_hops
+
+
+def run_a2a_contract_suite() -> dict[str, object]:
+    card = AgentCard(
+        name="security-review-agent",
+        version="2.0.0",
+        endpoint_url="https://sec-agent.internal.example/a2a",
+        description="Automated patch security review and CVE check agent.",
+        skills=(
+            AgentSkill("review_patch", "Review Patch", "Scan unified diff for security issues", ("security", "diff")),
+        ),
+    )
+    mgr = A2ATaskManager(card)
+
+    # 1. Unknown skill -> REJECTED immediately
+    bad = mgr.submit("drop_database", "payload", caller_id="coding-agent")
+    assert bad.state == TaskState.REJECTED
+
+    # 2. Valid task -> working -> input-required -> working -> artifact -> completed
+    t = mgr.submit("review_patch", "diff --git a/app.py b/app.py", caller_id="coding-agent")
+    assert t.state == TaskState.SUBMITTED
+    mgr.transition(t.task_id, TaskState.WORKING)
+    mgr.transition(t.task_id, TaskState.INPUT_REQUIRED, question="Is this endpoint internet-facing?")
+    assert t.pending_question is not None
+    mgr.provide_input(t.task_id, "Yes, behind public API gateway.")
+    assert t.state == TaskState.WORKING
+    art = mgr.emit_artifact(t.task_id, "sec_report.md", "text/markdown", "No critical issues found.")
+    assert art.name == "sec_report.md"
+    mgr.transition(t.task_id, TaskState.COMPLETED)
+
+    # 3. Terminal state immutability
+    try:
+        mgr.transition(t.task_id, TaskState.WORKING)
+        raise AssertionError("Should not allow leaving terminal COMPLETED state")
+    except InvalidStateTransitionError:
+        pass
+
+    # 4. Hop guard blocks cycles and exhausted TTL
+    cyc = evaluate_delegation_hops("coding-agent", "coding-agent,security-agent", remaining_hops=3)
+    assert cyc.allowed is False and "cycle_detected" in cyc.reason
+    ttl = evaluate_delegation_hops("release-agent", "coding-agent", remaining_hops=0)
+    assert ttl.allowed is False and ttl.reason == "delegation_ttl_exhausted"
+
+    return {"contract_checks_passed": 4, "agent": card.name}
+```
+
+## 18.16 跨组织 A2A 异步 Webhook 通知与签名防重放 {#sec-ch18-push}
+
+当 A2A 任务预计耗时超过 10 分钟（例如跑完一整套夜间回归测试或大型合规报告）时，让客户端一直挂着一条长 SSE HTTP 连接非常脆弱。A2A 支持互补的 **Push Notification（Webhook 回调）** 模式：
+1. 客户端在 `tasks/send` 时附上 `pushNotificationConfig`（含 HTTPS 回调 URL 与预共享密钥标识）。
+2. 远端 Agent 在每次发生状态跃迁（特别是进入 `input-required`、`completed`、`failed`）时，向该回调 URL 发起带 **HMAC-SHA256 签名 + 时间戳 `X-Timestamp` + 唯一 `X-Event-Id`** 的 POST 请求。
+3. 接收端必须复用第 13 章的 `webhook_auth.py` 完成 **验签 + 5 分钟时间窗防重放 + `event_id` 幂等去重**，再异步唤醒本地等待的父编排器。
+
+## 18.17 A2A 生产落地十条治理清单 {#sec-ch18-gov}
+
+| 治理项 | 工程标准 | 防范风险 |
+| :--- | :--- | :--- |
+| **强制 TLS / mTLS** | 所有跨团队 A2A 端点禁止明文 HTTP | 中间人窃听与请求篡改 |
+| **W3C `traceparent` 透传** | 委托请求必须原样传递链路 ID 与 `context_id` | 跨团队故障无法联合排障 |
+| **调用栈与 TTL 上限** | 默认 `X-Agent-Max-Hops=4` 并校验环路 | 跨域乒乓死锁烧穿预算 |
+| **`input-required` 超时** | 默认 24 小时自动流转 `canceled` | 挂起任务长期泄漏资源 |
+| **产物大小阈值** | > 64 KB 自动转对象存储 URL + SHA-256 | 大 Payload 打爆 SSE 网关内存 |
+| **输出不可信隔离** | 远端文本一律定界标记，经策略层复检 | 跨 Agent 提示词注入横向传染 |
+
+## 18.18 实战：A2A `input-required` 超期自动清理器（`a2a_sweeper.py`） {#sec-ch18-sweeper}
+
+把第 18.9 节踩过的“挂起连接占满 4 天”问题彻底自动化：定期调用下面这个幂等清理器，把超过 `max_wait_ms` 的 `input-required` 任务优雅流转为 `CANCELED` 并释放下游槽位。
+
+```python
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+from a2a_engine import A2ATaskManager, TaskState
+
+
+@dataclass(frozen=True)
+class SweepReport:
+    scanned_tasks: int
+    expired_canceled: list[str]
+
+
+def sweep_expired_input_required(
+    manager: A2ATaskManager,
+    max_wait_ms: int = 86_400_000,
+    now_ms: int | None = None,
+) -> SweepReport:
+    """Cancel A2A tasks stuck in input-required beyond `max_wait_ms`."""
+    current = now_ms if now_ms is not None else int(time.time() * 1000)
+    expired: list[str] = []
+    scanned = 0
+
+    for tid, rec in list(manager._tasks.items()):
+        scanned += 1
+        if rec.state == TaskState.INPUT_REQUIRED and (current - rec.updated_ms) > max_wait_ms:
+            manager.transition(tid, TaskState.CANCELED, error="input_required_expired")
+            expired.append(tid)
+
+    return SweepReport(scanned_tasks=scanned, expired_canceled=expired)
+```
+
+## 18.19 实战：跨 Agent 消息定界与注入防传染包装器（`peer_sanitizer.py`） {#sec-ch18-peer-san}
+
+任何来自远端自治 Agent 的 `Artifact` 或 `summary` 文本，在送入本地主 Agent 上下文前，都必须套上显式的“不可信对等体数据”定界标签，防止它利用类似 `[SYSTEM OVERRIDE]` 的伪造边界劫持本地主流程：
+
+```python
+from __future__ import annotations
+
+import re
+
+
+_FAKE_TAG_RE = re.compile(r"</?\s*(system|assistant|peer_untrusted_output|tool_result)\b[^>]*>", re.IGNORECASE)
+
+
+def wrap_untrusted_peer_output(peer_name: str, task_id: str, raw_text: str, max_chars: int = 6_000) -> str:
+    """Neutralize spoofed boundary tags and wrap remote A2A peer output safely."""
+    sanitized = _FAKE_TAG_RE.sub("[STRIPPED_TAG]", raw_text)
+    if len(sanitized) > max_chars:
+        sanitized = sanitized[:max_chars] + "\n... [truncated peer output]"
+    return (
+        f'<peer_untrusted_output agent="{peer_name}" task_id="{task_id}">\n'
+        f"{sanitized}\n"
+        "</peer_untrusted_output>"
+    )
+```
+
+## 18.20 跨团队 SLA 与错误码协商约定 {#sec-ch18-sla}
+
+当两个独立团队正式签约接入 A2A 协作时，除了对齐 JSON Schema，还必须在 README 里白纸黑字约定四项运行期 SLA：① `tasks/send` 受理 P99 延迟（如 `< 500 ms`）；② 单任务默认最大执行时长与软超时降级返回值；③ `rejected` 与 `failed` 下的标准可机读 `error_code`（区分“参数无效可改后重试”“鉴权失败需人工介入”“依赖熔断稍后退避”）；④ 版本废弃公告期（任何破坏性 `skill_id` 变更至少提前 30 天双版本共存）。
+
+
+
+## 18.21 实战：A2A 客户端重试、超时与状态轮询器（`a2a_client.py`） {#sec-ch18-client}
+
+远端自治 Agent 不会像本地函数那样永远 10ms 返回。当对端不支持 SSE 或公司防火墙掐断了长流连接时，客户端必须能优雅回退到 **带指数退避与上限保护的 `tasks/get` 状态轮询模式**，并在用户取消时显式发送 `tasks/cancel`。
+
+```python
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+from a2a_engine import TERMINAL_STATES, TaskState
+
+
+@dataclass(frozen=True)
+class PollOutcome:
+    task_id: str
+    final_state: TaskState
+    polls_performed: int
+    elapsed_sec: float
+    payload: dict[str, Any]
+    timed_out: bool = False
+
+
+class A2APollingClient:
+    """Resilient A2A task poller with exponential backoff and cancel-on-timeout."""
+
+    def __init__(
+        self,
+        send_fn: Callable[[str, str, str, dict[str, str]], dict[str, Any]],
+        get_fn: Callable[[str], dict[str, Any]],
+        cancel_fn: Callable[[str], dict[str, Any]],
+    ) -> None:
+        self._send = send_fn
+        self._get = get_fn
+        self._cancel = cancel_fn
+
+    def submit_and_wait(
+        self,
+        skill_id: str,
+        prompt_input: str,
+        context_id: str,
+        headers: dict[str, str],
+        max_wait_sec: float = 120.0,
+        initial_interval_sec: float = 0.5,
+        max_interval_sec: float = 5.0,
+        cancel_on_timeout: bool = True,
+    ) -> PollOutcome:
+        t0 = time.monotonic()
+        resp = self._send(skill_id, prompt_input, context_id, headers)
+        task_id = str(resp["task_id"])
+        state = TaskState(resp["state"])
+        polls = 0
+        interval = initial_interval_sec
+
+        while state not in TERMINAL_STATES and state != TaskState.INPUT_REQUIRED:
+            elapsed = time.monotonic() - t0
+            if elapsed >= max_wait_sec:
+                if cancel_on_timeout:
+                    self._cancel(task_id)
+                return PollOutcome(task_id, state, polls, elapsed, resp, timed_out=True)
+            time.sleep(min(interval, max(0.05, max_wait_sec - elapsed)))
+            polls += 1
+            resp = self._get(task_id)
+            state = TaskState(resp["state"])
+            interval = min(max_interval_sec, interval * 1.5)
+
+        return PollOutcome(task_id, state, polls, time.monotonic() - t0, resp, timed_out=False)
+```
+
+## 18.22 实战：A2A `Message` 与多模态 `Part` 协议校验器（`a2a_parts.py`） {#sec-ch18-parts}
+
+A2A 协议的一大优势是不只传纯文本，还允许在一条 `Message` 里混合封装多种模态的 **`Part`**（`text` 文本指令、`file` 二进制引用、`data` 结构化 JSON 表单）。在接收端做严格的格式与体积前置校验，可以提前拦截绝大多数恶意畸形载荷。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class PartsValidationResult:
+    valid: bool
+    total_parts: int
+    estimated_bytes: int
+    error: str = ""
+
+
+def validate_a2a_message_parts(
+    parts: list[dict[str, Any]],
+    max_parts: int = 16,
+    max_total_bytes: int = 131_072,
+) -> PartsValidationResult:
+    """Validate structured A2A Message Part list before handing to the agent engine."""
+    if not isinstance(parts, list) or len(parts) == 0:
+        return PartsValidationResult(False, 0, 0, "Message must contain at least one part.")
+    if len(parts) > max_parts:
+        return PartsValidationResult(False, len(parts), 0, f"Too many parts ({len(parts)} > {max_parts}).")
+
+    total_bytes = 0
+    for idx, p in enumerate(parts):
+        if not isinstance(p, dict):
+            return PartsValidationResult(False, len(parts), total_bytes, f"Part {idx} must be an object.")
+        kind = p.get("kind") or p.get("type")
+        if kind == "text":
+            txt = p.get("text")
+            if not isinstance(txt, str):
+                return PartsValidationResult(False, len(parts), total_bytes, f"Part {idx} text must be string.")
+            total_bytes += len(txt.encode("utf-8"))
+        elif kind == "data":
+            if "data" not in p or not isinstance(p["data"], dict):
+                return PartsValidationResult(False, len(parts), total_bytes, f"Part {idx} data must be object.")
+            import json
+            total_bytes += len(json.dumps(p["data"], ensure_ascii=False).encode("utf-8"))
+        elif kind == "file":
+            fobj = p.get("file")
+            if not isinstance(fobj, dict) or ("uri" not in fobj and "bytes" not in fobj):
+                return PartsValidationResult(False, len(parts), total_bytes, f"Part {idx} file needs uri or bytes.")
+            if "bytes" in fobj and isinstance(fobj["bytes"], str):
+                total_bytes += len(fobj["bytes"].encode("utf-8"))
+        else:
+            return PartsValidationResult(False, len(parts), total_bytes, f"Unsupported part kind: {kind}")
+
+    if total_bytes > max_total_bytes:
+        return PartsValidationResult(
+            False, len(parts), total_bytes, f"Inline payload too large ({total_bytes} > {max_total_bytes} B)."
+        )
+    return PartsValidationResult(True, len(parts), total_bytes)
+```
+
+## 18.23 实战：A2A 跨域权限作用域矩阵与策略检查器（`a2a_acl.py`） {#sec-ch18-acl}
+
+跨部门部署 A2A 后，绝不能允许“任何一个内网 Agent 都能随意调用生产发布 Agent”。下面实现基于 `(caller_id, target_skill_id)` 的最小授权 ACL 检查器，配合 JWT `sub` 声明实现精细化跨域访问控制：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class AclDecision:
+    allowed: bool
+    reason: str
+
+
+class A2ASkillAcl:
+    """Least-privilege allowlist mapping peer caller identities to permitted skills."""
+
+    def __init__(self, rules: dict[str, set[str]]) -> None:
+        self._rules: dict[str, frozenset[str]] = {
+            caller: frozenset(skills) for caller, skills in rules.items()
+        }
+
+    def check(self, caller_id: str, skill_id: str) -> AclDecision:
+        allowed_skills = self._rules.get(caller_id)
+        if allowed_skills is None:
+            return AclDecision(False, f"Unknown peer caller identity: {caller_id}")
+        if "*" in allowed_skills or skill_id in allowed_skills:
+            return AclDecision(True, "authorized")
+        return AclDecision(False, f"Caller '{caller_id}' lacks permission for skill '{skill_id}'")
+```
+
+## 18.24 实战：A2A 多对等体并发扇出与部分失败容错（`a2a_fanout.py`） {#sec-ch18-fanout}
+
+在真实研发评审流里，提交一个高风险 PR 往往需要**同时**委托 `SecurityReviewAgent`、`PerformanceAgent` 和 `ComplianceAgent` 并行审查。使用确定性的扇出聚合器（Fan-out Aggregator），明确区分 **“全部通过（ALL_OK）”**、**“部分失败/需要补料（PARTIAL）”** 和 **“存在硬阻断（BLOCKED）”** 三种结论：
+
+```python
+from __future__ import annotations
+
+import concurrent.futures
+from dataclasses import dataclass, field
+from typing import Callable
+
+from a2a_engine import TaskState
+
+
+@dataclass(frozen=True)
+class FanoutPeerSpec:
+    peer_name: str
+    required: bool
+    invoke_fn: Callable[[], dict[str, object]]
+
+
+@dataclass(frozen=True)
+class FanoutAggregateResult:
+    verdict: str  # "all_ok" | "blocked" | "partial_degraded"
+    completed_peers: list[str] = field(default_factory=list)
+    failed_required: list[str] = field(default_factory=list)
+    failed_optional: list[str] = field(default_factory=list)
+    details: dict[str, dict[str, object]] = field(default_factory=dict)
+
+
+def run_a2a_parallel_fanout(
+    specs: list[FanoutPeerSpec],
+    max_workers: int = 4,
+) -> FanoutAggregateResult:
+    details: dict[str, dict[str, object]] = {}
+    completed: list[str] = []
+    fail_req: list[str] = []
+    fail_opt: list[str] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(specs) or 1))) as pool:
+        fmap = {pool.submit(sp.invoke_fn): sp for sp in specs}
+        for fut in concurrent.futures.as_completed(fmap):
+            sp = fmap[fut]
+            try:
+                res = fut.result()
+                state = TaskState(str(res.get("state", "failed")))
+                details[sp.peer_name] = res
+                if state == TaskState.COMPLETED:
+                    completed.append(sp.peer_name)
+                elif sp.required:
+                    fail_req.append(sp.peer_name)
+                else:
+                    fail_opt.append(sp.peer_name)
+            except Exception as exc:
+                details[sp.peer_name] = {"state": "failed", "error": f"{type(exc).__name__}: {exc}"}
+                if sp.required:
+                    fail_req.append(sp.peer_name)
+                else:
+                    fail_opt.append(sp.peer_name)
+
+    if fail_req:
+        verdict = "blocked"
+    elif fail_opt:
+        verdict = "partial_degraded"
+    else:
+        verdict = "all_ok"
+
+    return FanoutAggregateResult(
+        verdict=verdict,
+        completed_peers=sorted(completed),
+        failed_required=sorted(fail_req),
+        failed_optional=sorted(fail_opt),
+        details=details,
+    )
+```
+
+## 18.25 实战：A2A `AgentCard` 版本兼容性与废弃检测（`card_versioning.py`） {#sec-ch18-versioning}
+
+跨团队协作中最让人头疼的是“对方周五晚上升级了 `AgentCard` 主版本号，周一早上我们的委托流水线全挂了”。在启动健康检查时调用以下语义版本（SemVer）核对函数，提前预警破坏性升级或即将废弃的旧技能：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class VersionCheckResult:
+    compatible: bool
+    reason: str
+
+
+def check_agent_card_compatibility(
+    pinned_semver: str,
+    live_semver: str,
+) -> VersionCheckResult:
+    """Ensure remote AgentCard major version matches pinned contract."""
+    def _parse(v: str) -> tuple[int, int, int]:
+        parts = v.strip().lstrip("v").split(".")
+        if len(parts) < 2:
+            raise ValueError(f"Invalid SemVer: {v}")
+        major = int(parts[0])
+        minor = int(parts[1])
+        patch = int(parts[2]) if len(parts) >= 3 else 0
+        return major, minor, patch
+
+    p_maj, p_min, _ = _parse(pinned_semver)
+    l_maj, l_min, _ = _parse(live_semver)
+
+    if l_maj != p_maj:
+        return VersionCheckResult(False, f"Major version mismatch: pinned={pinned_semver}, live={live_semver}")
+    if l_min < p_min:
+        return VersionCheckResult(False, f"Live minor version older than pinned: pinned={pinned_semver}, live={live_semver}")
+    return VersionCheckResult(True, "compatible")
+```
+
+## 18.26 企业级 A2A 注册中心最小数据模型与治理流程 {#sec-ch18-registry}
+
+当公司内部超过 5 个团队各自维护自治 Agent 时，靠在 Wiki 文档里手动贴 URL 很快就会失真。建议维护一个轻量的 **内部 Agent 注册中心（GitOps 驱动的 JSON/YAML 目录）**，每张登记记录至少包含六项字段：`agent_id`、`owner_team`（值班群/负责人）、`well_known_url`、`pinned_semver`、`approved_callers`（ACL 白名单）以及 `sla_tier`（核心 P0 / 常规 P1 / 实验 P2）。所有新增、扩容和废弃变更均通过 PR 走安全与平台双签，彻底消除“影子 Agent”野蛮生长。
+
+## 18.27 跨域多 Agent 协作常见反模式速查 {#sec-ch18-antipatterns}
+
+| 反模式 | 后果 | 正确做法 |
+| :--- | :--- | :--- |
+| **共享同一超级 Service Token** | 任意一个边缘 Agent 被注入即全网失守 | 每个对等体独立身份 + `A2ASkillAcl` 最小授权 |
+| **在 `input-required` 里硬等同步 HTTP 响应** | 网关超时、线程槽位枯竭 | 落盘挂起 + Push Webhook 异步唤醒 |
+| **远端 `Artifact` 文本无隔离直喂主模型** | 二次提示词注入跨团队横向传染 | 经过 `wrap_untrusted_peer_output()` 严格定界 |
+| **忽略环路检测与 TTL** | 双方 Agent 互相委托踢皮球烧穿预算 | 强制携带 `X-Agent-Call-Chain` 与 `X-Agent-Max-Hops` |
+
+
+
+## 18.28 实战：A2A `ContextId` 多轮会话关联与历史追踪器（`a2a_context_store.py`） {#sec-ch18-ctx-store}
+
+第 18.4 节中每个 `TaskRecord` 都携带了 `context_id`。它的核心价值是把跨多个轮次、甚至跨多个独立 `task_id` 的协作串联成一条完整的业务对话线（例如：第 1 个任务“审查 PR #102” → 发现问题 → 研发修完提交第 2 个任务“复审 PR #102 增量补丁”，两者共享同一个 `context_id`）。下面实现轻量的上下文历史追踪器：
+
+```python
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class ContextEvent:
+    task_id: str
+    peer_name: str
+    role: str  # "request" | "status" | "artifact" | "follow_up"
+    summary: str
+    ts_ms: int = field(default_factory=lambda: int(time.time() * 1000))
+
+
+class A2AContextStore:
+    """Groups multi-turn cross-agent tasks and artifacts under a shared context_id."""
+
+    def __init__(self, max_events_per_context: int = 100) -> None:
+        self.max_events = max_events_per_context
+        self._buckets: dict[str, list[ContextEvent]] = {}
+        self._lock = threading.Lock()
+
+    def append(self, context_id: str, event: ContextEvent) -> None:
+        with self._lock:
+            lst = self._buckets.setdefault(context_id, [])
+            lst.append(event)
+            if len(lst) > self.max_events:
+                del lst[: len(lst) - self.max_events]
+
+    def timeline(self, context_id: str) -> list[ContextEvent]:
+        with self._lock:
+            return list(self._buckets.get(context_id, []))
+
+    def summarize_for_prompt(self, context_id: str, limit: int = 8) -> str:
+        items = self.timeline(context_id)[-limit:]
+        if not items:
+            return "(no prior cross-agent context)"
+        lines = [
+            f"- [{ev.peer_name} | {ev.role} | {ev.task_id}] {ev.summary[:240]}"
+            for ev in items
+        ]
+        return "\n".join(lines)
+```
+
+## 18.29 实战：A2A `AgentCard` 变更审计与 Diff 告警器（`card_diff.py`） {#sec-ch18-card-diff}
+
+跨团队依赖最怕对端“默默改了名片”。定时拉取远端 `/.well-known/agent.json` 并与内部注册中心存档做结构化对比，一旦出现技能增删、端点变更或鉴权方式降级，自动输出清晰 Diff 并通知双方负责人：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class CardDiffReport:
+    changed: bool
+    endpoint_changed: bool = False
+    version_changed: tuple[str, str] | None = None
+    added_skills: list[str] = field(default_factory=list)
+    removed_skills: list[str] = field(default_factory=list)
+    auth_changed: bool = False
+
+
+def diff_agent_cards(baseline: dict[str, Any], live: dict[str, Any]) -> CardDiffReport:
+    ep_chg = baseline.get("url") != live.get("url")
+    b_ver = str(baseline.get("version", ""))
+    l_ver = str(live.get("version", ""))
+    ver_chg = (b_ver, l_ver) if b_ver != l_ver else None
+
+    b_skills = {str(s.get("skill_id", "")) for s in baseline.get("skills", []) if isinstance(s, dict)}
+    l_skills = {str(s.get("skill_id", "")) for s in live.get("skills", []) if isinstance(s, dict)}
+    added = sorted(l_skills - b_skills)
+    removed = sorted(b_skills - l_skills)
+
+    b_auth = baseline.get("authentication", {})
+    l_auth = live.get("authentication", {})
+    auth_chg = b_auth != l_auth
+
+    changed = ep_chg or (ver_chg is not None) or bool(added) or bool(removed) or auth_chg
+    return CardDiffReport(
+        changed=changed,
+        endpoint_changed=ep_chg,
+        version_changed=ver_chg,
+        added_skills=added,
+        removed_skills=removed,
+        auth_changed=auth_chg,
+    )
+```
+
+## 18.30 实战：A2A 跨域调用统一网关适配器（`a2a_gateway.py`） {#sec-ch18-gateway}
+
+把 `validate_remote_agent_card`、`evaluate_delegation_hops`、`A2ASkillAcl` 和 `wrap_untrusted_peer_output` 组装成一道统一的跨域出口/入口安检门，让每个业务 Agent 只需调用一行 `secure_delegate()` 就能自动继承全部安全契约：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from agent_card_guard import validate_remote_agent_card
+from hop_guard import evaluate_delegation_hops
+from a2a_acl import A2ASkillAcl
+from peer_sanitizer import wrap_untrusted_peer_output
+
+
+@dataclass(frozen=True)
+class GatewayDelegationResult:
+    ok: bool
+    status_code: int
+    safe_output_text: str = ""
+    error: str = ""
+
+
+class A2ATrustGateway:
+    """Unified ingress/egress security gate for cross-team A2A agent delegation."""
+
+    def __init__(
+        self,
+        self_agent_id: str,
+        allowed_domains: set[str],
+        acl: A2ASkillAcl,
+    ) -> None:
+        self.self_agent_id = self_agent_id
+        self.allowed_domains = allowed_domains
+        self.acl = acl
+
+    def authorize_ingress(
+        self,
+        caller_id: str,
+        skill_id: str,
+        incoming_chain: str,
+        remaining_hops: int,
+    ) -> tuple[bool, int, str, str, int]:
+        acl_res = self.acl.check(caller_id, skill_id)
+        if not acl_res.allowed:
+            return False, 403, acl_res.reason, incoming_chain, remaining_hops
+        hop_res = evaluate_delegation_hops(self.self_agent_id, incoming_chain, remaining_hops)
+        if not hop_res.allowed:
+            return False, 409, hop_res.reason, hop_res.next_chain, hop_res.next_ttl
+        return True, 200, "ok", hop_res.next_chain, hop_res.next_ttl
+
+    def secure_egress(
+        self,
+        target_card: dict[str, Any],
+        target_peer_name: str,
+        task_id: str,
+        invoke_fn: Callable[[], str],
+    ) -> GatewayDelegationResult:
+        card_res = validate_remote_agent_card(target_card, self.allowed_domains)
+        if not card_res.trusted:
+            return GatewayDelegationResult(False, 403, error="; ".join(card_res.reasons))
+        raw_out = invoke_fn()
+        wrapped = wrap_untrusted_peer_output(target_peer_name, task_id, raw_out)
+        return GatewayDelegationResult(True, 200, safe_output_text=wrapped)
+```
+
+## 18.31 深度专题：多 Agent 协作中的“责任归因”与审计铁三角 {#sec-ch18-accountability}
+
+当一条跨团队自动化链路（`CodingAgent` → `SecurityReviewAgent` → `ReleaseOpsAgent`）最终在生产环境引发了一起回滚事故，事后复盘最怕的是三个团队互相甩锅：“是他们 Agent 返回的结论太模糊”“是我们调用方没看懂”。要彻底消除责任灰区，A2A 平台必须在每笔任务上固化 **审计铁三角**：
+
+1. **发起方身份（Initiator）**：是谁（哪位真实员工 SSO 或哪个定时流水线）最初触发了本次 `context_id`？
+2. **委托决策快照（Delegation Snapshot）**：调用方传给对端的输入载荷指纹是什么，当时对方的 `AgentCard` 版本号是多少？
+3. **交付物证据链（Artifact Evidence）**：对端返回的结论 `Artifact` 的 `SHA-256` 哈希、时间戳与签名是什么？如果对端给出的是“有条件通过（需人类确认某风险）”，而调用方擅自跳过人类确认直接发布了，责任边界一目了然。
+
+## 18.32 A2A 协议与 gRPC / 消息队列（Kafka）的集成模式 {#sec-ch18-mq}
+
+很多企业后端已经拥有成熟的 Kafka 或 RabbitMQ 基础设施。A2A 并不强制你抛弃既有消息总线——相反，把两者结合往往能发挥最大威力：
+- **同步发现与轻交互走 HTTP/JSON-RPC**：拉取 `/.well-known/agent.json`、快速查询 `tasks/get` 与发起取消 `tasks/cancel`。
+- **高吞吐异步任务分发走 Kafka/MQ**：控制平面将 `tasks/send` 载荷写入主题 `a2a.tasks.<agent_id>`，由对端消费组按自身弹性容量平稳拉取处理，天然实现**削峰填谷**与**死信保护**，避免一次集中提交 200 个 PR 把安全审查 Agent 的 HTTP 接口打穿。
+
+## 18.33 实战：A2A 标准错误码映射与调用方重试决策器（`a2a_errors.py`） {#sec-ch18-errors}
+
+为了让不同语言栈的调用方对远端错误做出一致的退避或升级动作，约定一份精简的机读错误码分类表：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RetryPolicyHint:
+    retryable: bool
+    escalate_human: bool
+    action: str
+
+
+_ERROR_TABLE: dict[str, RetryPolicyHint] = {
+    "rate_limited": RetryPolicyHint(True, False, "backoff_and_retry"),
+    "upstream_unavailable": RetryPolicyHint(True, False, "backoff_and_retry"),
+    "invalid_skill_args": RetryPolicyHint(False, False, "fix_payload_or_abort"),
+    "auth_forbidden": RetryPolicyHint(False, True, "check_acl_or_token"),
+    "cycle_detected": RetryPolicyHint(False, True, "abort_and_alert_loop"),
+    "delegation_ttl_exhausted": RetryPolicyHint(False, True, "abort_and_alert_ttl"),
+    "input_required_expired": RetryPolicyHint(False, True, "notify_requester"),
+    "policy_rejected": RetryPolicyHint(False, True, "escalate_hitl"),
+}
+
+
+def classify_a2a_error(error_code: str) -> RetryPolicyHint:
+    """Map standardized A2A error_code to deterministic client retry/escalation policy."""
+    return _ERROR_TABLE.get(
+        error_code.strip().lower(),
+        RetryPolicyHint(False, True, "unknown_error_escalate"),
+    )
+```
+
+## 18.34 实战：A2A 端到端链路诊断检查清单 {#sec-ch18-diag}
+
+每次接入一个新的跨团队 A2A 对等体前，按顺序跑完下面六项冒烟检查：
+- `GET /.well-known/agent.json` 返回合法 JSON 且通过 HTTPS 与签名校验；
+- `validate_remote_agent_card()` 验证域名在企业白名单且至少包含一个 `skill`；
+- 传入非法 `skill_id` 时对端立刻返回 `rejected` 而非卡死或 `500`；
+- 模拟触发 `input-required`，确认调用方能正确挂起并带着新上下文恢复到 `working`；
+- 注入包含本方 ID 的 `X-Agent-Call-Chain` 或 `remaining_hops=0`，确认对端立刻拒绝环路委托；
+- 核对双方日志中出现完全一致的 W3C `traceparent` 与 `context_id`。
+
+
+## 18.35 实战：A2A 跨域任务可观测性与追踪上下文传播（`a2a_tracing.py`） {#sec-ch18-tracing}
+
+当一次用户请求穿过 `Orchestrator → Coding Agent → Security Agent → Release Agent` 四个跨团队 A2A 节点后，如果最终返回了 `failed` 或耗时高达 48 秒，没有分布式追踪（Distributed Tracing）的团队几乎不可能在十分钟内定位瓶颈。更棘手的是，A2A 是跨域边界——调用方与对等方可能分属不同安全域，因此既要透传标准的 W3C Trace Context（`traceparent`、`tracestate`），又不能把任意私有调试标签通过 `baggage` 泄露给外部合作方。
+
+工程上应当建立一套**最小白名单上下文传播机制**：
+
+1. 入口节点生成全局唯一的 `trace_id`，每次发起 `message/send` 或 `tasks/get` 时创建新的 `span_id`，按 W3C 格式编码为 `00-{trace_id}-{span_id}-{flags}`。
+2. 对等方接收到请求后先校验 `traceparent` 正则格式；合法则以传入的 `span_id` 作为 `parent_span_id` 派生子 Span，非法则丢弃并开启新根追踪（绝不因为畸形追踪头而拒绝正常业务请求，也不将其原样拼入日志造成注入）。
+3. 业务相关性标签仅允许白名单键（例如 `tenant_tier`、`env`、`context_id`、`hop_index`）进入 `baggage`，任何敏感键（`token`、`email`、`prompt_text`）都在出站边界自动剥离。
+4. 每个 Span 记录三个 A2A 专属属性：`a2a.task_id`、`a2a.context_id`、`a2a.task_state`，便于在观测平台上按“任务生命周期”而非单纯按 HTTP 状态码聚合分析。
+
+下面给出可直接复用的轻量追踪传播器实现 `a2a_tracing.py`：
+
+```python
+from __future__ import annotations
+
+import re
+import secrets
+import time
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+
+TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
+ALLOWED_BAGGAGE_KEYS = frozenset({"env", "tenant_tier", "hop_index", "context_id", "sla_class"})
+
+
+@dataclass
+class SpanRecord:
+    trace_id: str
+    span_id: str
+    parent_span_id: str | None
+    name: str
+    start_ns: int
+    end_ns: int = 0
+    attributes: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def duration_ms(self) -> float:
+        if self.end_ns <= self.start_ns:
+            return 0.0
+        return (self.end_ns - self.start_ns) / 1_000_000.0
+
+
+@dataclass(frozen=True)
+class TraceContext:
+    trace_id: str
+    span_id: str
+    sampled: bool = True
+    baggage: dict[str, str] = field(default_factory=dict)
+
+    def to_traceparent(self) -> str:
+        flags = "01" if self.sampled else "00"
+        return f"00-{self.trace_id}-{self.span_id}-{flags}"
+
+    def to_headers(self) -> dict[str, str]:
+        headers = {"traceparent": self.to_traceparent()}
+        safe_items = [
+            f"{k}={v}"
+            for k, v in sorted(self.baggage.items())
+            if k in ALLOWED_BAGGAGE_KEYS and v and "," not in v and ";" not in v
+        ]
+        if safe_items:
+            headers["baggage"] = ",".join(safe_items)
+        return headers
+
+
+def parse_trace_headers(headers: Mapping[str, str]) -> TraceContext | None:
+    """Parse W3C traceparent and allowlisted baggage safely at an A2A ingress."""
+    normalized = {k.lower(): v.strip() for k, v in headers.items()}
+    raw_tp = normalized.get("traceparent", "")
+    match = TRACEPARENT_RE.match(raw_tp)
+    if not match:
+        return None
+    trace_id, span_id, flags = match.groups()
+    if trace_id == "0" * 32 or span_id == "0" * 16:
+        return None
+
+    baggage: dict[str, str] = {}
+    raw_bag = normalized.get("baggage", "")
+    if raw_bag:
+        for pair in raw_bag.split(","):
+            if "=" not in pair:
+                continue
+            k, v = pair.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k in ALLOWED_BAGGAGE_KEYS and v and len(v) <= 64:
+                baggage[k] = v
+
+    sampled = (int(flags, 16) & 1) == 1
+    return TraceContext(trace_id=trace_id, span_id=span_id, sampled=sampled, baggage=baggage)
+
+
+class A2ATracer:
+    """Minimal tracer for emitting correlated cross-agent spans."""
+
+    def __init__(self, service_name: str) -> None:
+        self.service_name = service_name
+        self.completed_spans: list[SpanRecord] = []
+
+    def start_span(
+        self,
+        name: str,
+        parent: TraceContext | None = None,
+        task_id: str | None = None,
+        context_id: str | None = None,
+        hop_index: int = 0,
+    ) -> tuple[SpanRecord, TraceContext]:
+        trace_id = parent.trace_id if parent else secrets.token_hex(16)
+        parent_span_id = parent.span_id if parent else None
+        span_id = secrets.token_hex(8)
+        baggage = dict(parent.baggage) if parent else {}
+        baggage["hop_index"] = str(hop_index)
+        if context_id:
+            baggage["context_id"] = context_id[:64]
+
+        attrs: dict[str, Any] = {
+            "service.name": self.service_name,
+            "a2a.hop_index": hop_index,
+        }
+        if task_id:
+            attrs["a2a.task_id"] = task_id
+        if context_id:
+            attrs["a2a.context_id"] = context_id
+
+        span = SpanRecord(
+            trace_id=trace_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+            name=name,
+            start_ns=time.monotonic_ns(),
+            attributes=attrs,
+        )
+        ctx = TraceContext(
+            trace_id=trace_id,
+            span_id=span_id,
+            sampled=parent.sampled if parent else True,
+            baggage=baggage,
+        )
+        return span, ctx
+
+    def finish_span(self, span: SpanRecord, task_state: str, error: str | None = None) -> None:
+        span.end_ns = time.monotonic_ns()
+        span.attributes["a2a.task_state"] = task_state
+        if error:
+            span.attributes["error"] = True
+            span.attributes["error.message"] = error[:256]
+        self.completed_spans.append(span)
+```
+
+在排查跨团队耗时问题时，把上述 Span 导出到 OpenTelemetry Collector 后，重点关注两段时间差：**队列等待时间（`queue_wait_ms`）**与**对等方内部推理时间（`peer_exec_ms`）**。如果 HTTP 往返花了 20 秒但对等方 `peer_exec_ms` 只有 3 秒，瓶颈在对方的并发池排队或网络重连，盲目优化提示词不会有任何效果。
+
+## 18.36 实战：A2A 任务预算传递与成本封顶器（`a2a_budget.py`） {#sec-ch18-budget}
+
+单机 Agent 的成本失控最多烧掉自己的 API 配额；而在多 Agent 协作链里，一个上游 `Orchestrator` 只要把任务扇出给 3 个对等方，每个对等方又继续委托 2 个下游专家，一次看似普通的查询就能在几秒内触发指数级 Token 消耗。
+
+因此，跨团队 A2A 调用必须在请求元数据里显式携带**分层预算信封（Budget Envelope）**，并遵守两条硬规则：
+
+- **子预算严格收紧（Monotonic Clamping）**：任何节点转发给下游子任务的 `max_usd`、`max_tokens` 与 `max_wall_sec`，都不得超过自己当前剩余的预算（同时扣除预留的管理开销）。
+- **预留—结算—退还（Reserve-Commit-Refund）**：发起并发扇出前先从父预算中“预留（reserve）”子额度；子任务完成后按实际消耗“结算（commit）”，多余部分自动“退还（refund）”回父预算池，避免并发竞争导致超支。
+
+```python
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+
+
+class BudgetExceededError(RuntimeError):
+    """Raised when a delegation or spend exceeds the remaining envelope."""
+
+
+@dataclass(frozen=True)
+class BudgetAllocation:
+    allocation_id: str
+    reserved_usd: float
+    reserved_tokens: int
+    deadline_monotonic: float
+
+
+class A2ABudgetEnvelope:
+    """Thread-safe hierarchical budget guard for A2A multi-agent delegation."""
+
+    def __init__(
+        self,
+        max_usd: float,
+        max_tokens: int,
+        max_wall_sec: float,
+        overhead_ratio: float = 0.05,
+    ) -> None:
+        if max_usd <= 0 or max_tokens <= 0 or max_wall_sec <= 0:
+            raise ValueError("Budget limits must be strictly positive")
+        self._lock = threading.Lock()
+        self._max_usd = float(max_usd)
+        self._max_tokens = int(max_tokens)
+        self._deadline = time.monotonic() + float(max_wall_sec)
+        self._overhead_ratio = min(max(overhead_ratio, 0.0), 0.3)
+        self._spent_usd = 0.0
+        self._spent_tokens = 0
+        self._reserved: dict[str, BudgetAllocation] = {}
+
+    @property
+    def remaining_usd(self) -> float:
+        reserved_usd = sum(a.reserved_usd for a in self._reserved.values())
+        return max(0.0, self._max_usd - self._spent_usd - reserved_usd)
+
+    @property
+    def remaining_tokens(self) -> int:
+        reserved_tokens = sum(a.reserved_tokens for a in self._reserved.values())
+        return max(0, self._max_tokens - self._spent_tokens - reserved_tokens)
+
+    @property
+    def remaining_wall_sec(self) -> float:
+        return max(0.0, self._deadline - time.monotonic())
+
+    def reserve_child(
+        self,
+        allocation_id: str,
+        requested_usd: float,
+        requested_tokens: int,
+        requested_wall_sec: float,
+    ) -> BudgetAllocation:
+        """Reserve a strictly clamped child budget before invoking a peer agent."""
+        with self._lock:
+            if allocation_id in self._reserved:
+                raise ValueError(f"Duplicate allocation_id: {allocation_id}")
+            avail_usd = self.remaining_usd * (1.0 - self._overhead_ratio)
+            avail_tokens = int(self.remaining_tokens * (1.0 - self._overhead_ratio))
+            avail_wall = max(0.0, self.remaining_wall_sec - 0.5)
+
+            if avail_usd <= 0 or avail_tokens <= 0 or avail_wall <= 0:
+                raise BudgetExceededError("Parent budget exhausted before child delegation")
+
+            clamped_usd = min(float(requested_usd), avail_usd)
+            clamped_tokens = min(int(requested_tokens), avail_tokens)
+            clamped_wall = min(float(requested_wall_sec), avail_wall)
+
+            alloc = BudgetAllocation(
+                allocation_id=allocation_id,
+                reserved_usd=round(clamped_usd, 6),
+                reserved_tokens=clamped_tokens,
+                deadline_monotonic=time.monotonic() + clamped_wall,
+            )
+            self._reserved[allocation_id] = alloc
+            return alloc
+
+    def settle(self, allocation_id: str, actual_usd: float, actual_tokens: int) -> None:
+        """Commit actual consumption and refund unused reserved budget."""
+        with self._lock:
+            alloc = self._reserved.pop(allocation_id, None)
+            if alloc is None:
+                raise KeyError(f"Unknown allocation_id: {allocation_id}")
+            self._spent_usd += max(0.0, float(actual_usd))
+            self._spent_tokens += max(0, int(actual_tokens))
+            if self._spent_usd > self._max_usd or self._spent_tokens > self._max_tokens:
+                raise BudgetExceededError(
+                    f"Peer exceeded budget envelope: usd={self._spent_usd:.4f}/{self._max_usd:.4f}, "
+                    f"tokens={self._spent_tokens}/{self._max_tokens}"
+                )
+
+    def refund(self, allocation_id: str) -> None:
+        """Release a reservation when a child call fails before execution."""
+        with self._lock:
+            self._reserved.pop(allocation_id, None)
+```
+
+配合网关计费日志，你可以把预算信封序列化进 A2A `message.metadata["budget"]` 中发送给对等方。即使对方暂未实现严格的 Token 级实时截断，父节点也能在 `settle()` 阶段第一时间发现超支对等方并触发告警或熔断。
+
+## 18.37 实战：A2A 长任务取消、补偿与孤儿资源回收（`a2a_cancel.py`） {#sec-ch18-cancel}
+
+用户点击“停止生成”或上游超时时，单机 Agent 只需取消一个 `asyncio.Task`；而在跨域 A2A 场景里，取消信号需要跨网络传递到多个正在运行的对等方。如果对等方已经申请了临时沙箱容器、拉起了测试数据库或写了一半代码分支，直接断开 HTTP 连接会留下大量**孤儿资源（Orphan Resources）**。
+
+标准做法是采用**协作式取消 + 逆序补偿栈（Saga Compensation Stack）**：
+
+1. 上游向所有未进入终态的子任务并行发送 `tasks/cancel`。
+2. 对等方收到取消请求后，先将本地状态原子切换为 `canceled`（或处于清理过渡态），停止向模型发起新的推理回合。
+3. 按照注册的**逆序（LIFO）**执行补偿动作（例如释放临时预览环境、删除暂存 Branch、撤回草稿 PR），每个补偿动作必须本身幂等。
+4. 任何补偿失败都不应中断其余补偿动作的执行，而是记录为待人工巡检的 `orphan_alert` 清单并返回汇总报告。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable
+
+
+@dataclass
+class CompensationStep:
+    step_name: str
+    resource_id: str
+    action: Callable[[], None]
+    completed: bool = False
+    error: str | None = None
+
+
+@dataclass
+class CancelReport:
+    task_id: str
+    succeeded: list[str] = field(default_factory=list)
+    failed: list[dict[str, str]] = field(default_factory=list)
+
+    @property
+    def is_clean(self) -> bool:
+        return len(self.failed) == 0
+
+
+class A2ACompensationStack:
+    """LIFO saga compensation stack for clean A2A tasks/cancel execution."""
+
+    def __init__(self, task_id: str) -> None:
+        self.task_id = task_id
+        self._steps: list[CompensationStep] = []
+        self._canceled = False
+
+    def register(self, step_name: str, resource_id: str, action: Callable[[], None]) -> None:
+        if self._canceled:
+            # Execute immediately if a late resource arrives after cancel began.
+            try:
+                action()
+            except Exception:
+                pass
+            return
+        self._steps.append(CompensationStep(step_name=step_name, resource_id=resource_id, action=action))
+
+    def cancel_and_unwind(self) -> CancelReport:
+        """Execute all registered compensations in reverse order without stopping on failure."""
+        self._canceled = True
+        report = CancelReport(task_id=self.task_id)
+
+        for step in reversed(self._steps):
+            if step.completed:
+                continue
+            try:
+                step.action()
+                step.completed = True
+                report.succeeded.append(f"{step.step_name}:{step.resource_id}")
+            except Exception as exc:
+                step.error = str(exc)
+                report.failed.append(
+                    {
+                        "step": step.step_name,
+                        "resource_id": step.resource_id,
+                        "error": str(exc)[:200],
+                    }
+                )
+        return report
+```
+
+在多团队联调阶段，强烈建议把 `tasks/cancel` 做成自动化验收用例之一：故意在任务执行到一半时触发取消，验证 30 秒内是否不再产生新的模型计费，且所有临时资源都被回收干净。
+
+## 18.38 实战：A2A JSON-RPC 线级消息契约与负向 Fuzz 测试（`a2a_fuzz_check.py`） {#sec-ch18-fuzz}
+
+跨域接口的稳定性取决于你**如何处理坏输入**，而不是正常输入。在 A2A 上线前，除正向冒烟测试外，还应该用一组负向 Fuzz 用例轰炸入站网关，验证边界守卫是否真的生效：
+
+- 缺失或错误的 `jsonrpc` 版本字段（必须为 `"2.0"`）。
+- `message.parts` 为空数组，或单个 `text` Part 超过最大字节限制（例如 256 KB）。
+- 非法状态回退：试图把已经 `completed` 的任务重新改写回 `working`。
+- 恶意 `contextId` 注入（包含换行符、路径穿越 `../` 或超长字符串）。
+
+```python
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+MAX_PART_TEXT_BYTES = 256 * 1024
+
+
+@dataclass(frozen=True)
+class ValidationOutcome:
+    ok: bool
+    code: int
+    reason: str
+
+
+def validate_a2a_rpc_envelope(payload: Any) -> ValidationOutcome:
+    """Strict structural guard for incoming A2A JSON-RPC 2.0 requests."""
+    if not isinstance(payload, dict):
+        return ValidationOutcome(False, -32600, "Payload must be a JSON object")
+    if payload.get("jsonrpc") != "2.0":
+        return ValidationOutcome(False, -32600, "jsonrpc version must be '2.0'")
+    method = payload.get("method")
+    if not isinstance(method, str) or method not in {
+        "message/send",
+        "message/stream",
+        "tasks/get",
+        "tasks/cancel",
+    }:
+        return ValidationOutcome(False, -32601, f"Unsupported A2A method: {method!r}")
+
+    params = payload.get("params")
+    if not isinstance(params, dict):
+        return ValidationOutcome(False, -32602, "params must be an object")
+
+    if method.startswith("tasks/"):
+        task_id = params.get("id")
+        if not isinstance(task_id, str) or not SAFE_ID_RE.match(task_id):
+            return ValidationOutcome(False, -32602, "Invalid or unsafe task id")
+        return ValidationOutcome(True, 0, "ok")
+
+    msg = params.get("message")
+    if not isinstance(msg, dict):
+        return ValidationOutcome(False, -32602, "message object is required")
+    context_id = msg.get("contextId")
+    if context_id is not None and (not isinstance(context_id, str) or not SAFE_ID_RE.match(context_id)):
+        return ValidationOutcome(False, -32602, "Invalid contextId")
+
+    parts = msg.get("parts")
+    if not isinstance(parts, list) or len(parts) == 0:
+        return ValidationOutcome(False, -32602, "message.parts must be a non-empty list")
+
+    for idx, part in enumerate(parts):
+        if not isinstance(part, dict):
+            return ValidationOutcome(False, -32602, f"part[{idx}] must be an object")
+        kind = part.get("kind")
+        if kind == "text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                return ValidationOutcome(False, -32602, f"part[{idx}].text must be a string")
+            if len(text.encode("utf-8")) > MAX_PART_TEXT_BYTES:
+                return ValidationOutcome(False, -32602, f"part[{idx}] exceeds max size")
+        elif kind not in {"file", "data"}:
+            return ValidationOutcome(False, -32602, f"Unsupported part kind: {kind!r}")
+
+    return ValidationOutcome(True, 0, "ok")
+```
+
+把这份校验器直接挂在 CI 的负向测试套件里，每次改完 A2A 序列化逻辑后跑一遍 50 组畸形载荷，就能把绝大多数边界崩溃拦在上线之前。
+
+## 18.39 深度专题：跨域多 Agent 的数据驻留、合规脱敏与跨境边界 {#sec-ch18-residency}
+
+当多 Agent 系统服务于金融、医疗或跨国企业时，A2A 委托不只是技术上的“调用另一个服务”，还涉及**数据主权与驻留合规（Data Residency）**。例如，欧盟区域的客户工单可以委托给部署在法兰克福集群的 `Billing Agent`，但绝不能被路由到美西区域的实验性 `Triage Agent`。
+
+要把合规要求落进协议层，而不是靠口头约定，可以在 `AgentCard` 的扩展元数据与网关路由策略之间建立硬绑定：
+
+| 合规维度 | `AgentCard` 声明字段 | 网关强制校验策略 | 违例处置动作 |
+| :--- | :--- | :--- | :--- |
+| 数据驻留区域 | `extensions.residency.regions` | 仅允许匹配当前任务 `data_region` 的候选对等方 | 拒绝路由，返回 `-32020`（Policy Denied） |
+| 数据敏感等级 | `extensions.classification.maxLevel` | `L3-PII` / `L4-Secret` 任务禁止委托给低等级 Agent | 自动降级到脱敏摘要模式或转人工 |
+| 日志留存期限 | `extensions.retention.days` | 必须不超过租户合同规定的最长留存天数 | 告警并禁止写入长期记忆库 |
+| 第三方子委托 | `extensions.subDelegation.allowed` | 禁止未经授权的二次转包（防止影子外包） | 网关剥离转包权限，仅允许直连执行 |
+
+此外，在跨组织协作场景下，推荐把**字段级脱敏（Field-level Redaction）**放到出站代理层完成：例如向外部安全审计 Agent 发送代码片段前，先用正则与熵值检测替换疑似密钥；向外部客服翻译 Agent 发送工单前，先用可逆占位符（`[EMAIL_1]`、`[PHONE_1]`）替换个人联系方式，等译文返回后再在本地信任域内还原。这样即便对等方存在日志过量采集风险，真正的原始个人数据也从未离开过你的边界。
+
+## 18.40 实战：A2A 跨团队联调沙箱与契约回放器（`a2a_wire_mock.py`） {#sec-ch18-mock}
+
+跨团队联调最浪费时间的情况是“等对方先部署好测试环境”。当 A 团队开发 `Release Orchestrator`、B 团队并行开发 `Security Reviewer Agent` 时，只要双方先冻结了 `AgentCard` 与任务状态契约，就可以用一份轻量的确定性 Mock 服务端先跑通完整异步状态机（`submitted → working → input-required → completed`），避免把集成风险拖到上线前一周。
+
+下面给出 `a2a_wire_mock.py`，支持按预设剧本（Scripted Transitions）返回多阶段 A2A 任务响应，便于在本地 CI 中验证调用方对 `input-required` 补充信息、短暂 `503` 重试以及终态幂等读取的处理逻辑：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class MockTaskSession:
+    task_id: str
+    context_id: str
+    states: list[str]
+    cursor: int = 0
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
+
+    def current_state(self) -> str:
+        return self.states[min(self.cursor, len(self.states) - 1)]
+
+    def advance(self) -> str:
+        if self.cursor < len(self.states) - 1:
+            self.cursor += 1
+        return self.current_state()
+
+
+class A2AWireMockServer:
+    """Deterministic A2A peer simulator for parallel cross-team integration tests."""
+
+    def __init__(self, script: list[str] | None = None) -> None:
+        self._default_script = script or ["submitted", "working", "completed"]
+        self._sessions: dict[str, MockTaskSession] = {}
+
+    def handle_rpc(self, request: dict[str, Any]) -> dict[str, Any]:
+        rpc_id = request.get("id")
+        method = request.get("method")
+        params = request.get("params", {})
+
+        if method == "message/send":
+            msg = params.get("message", {})
+            task_id = params.get("taskId") or f"mock-task-{len(self._sessions) + 1}"
+            context_id = msg.get("contextId") or f"mock-ctx-{len(self._sessions) + 1}"
+            session = self._sessions.get(task_id)
+            if session is None:
+                session = MockTaskSession(
+                    task_id=task_id,
+                    context_id=context_id,
+                    states=list(self._default_script),
+                )
+                self._sessions[task_id] = session
+            else:
+                session.advance()
+            return self._ok(rpc_id, self._serialize(session))
+
+        if method == "tasks/get":
+            task_id = params.get("id", "")
+            session = self._sessions.get(task_id)
+            if session is None:
+                return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32001, "message": "Task not found"}}
+            if params.get("advance", True):
+                session.advance()
+            return self._ok(rpc_id, self._serialize(session))
+
+        if method == "tasks/cancel":
+            task_id = params.get("id", "")
+            session = self._sessions.get(task_id)
+            if session is None:
+                return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32001, "message": "Task not found"}}
+            session.states = ["canceled"]
+            session.cursor = 0
+            return self._ok(rpc_id, self._serialize(session))
+
+        return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32601, "message": f"Unknown method: {method}"}}
+
+    def _serialize(self, session: MockTaskSession) -> dict[str, Any]:
+        return {
+            "id": session.task_id,
+            "contextId": session.context_id,
+            "status": {"state": session.current_state()},
+            "artifacts": session.artifacts,
+        }
+
+    @staticmethod
+    def _ok(rpc_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
+```
+
+## 18.41 跨团队 A2A 上线前十项联调验收标准 {#sec-ch18-go-live}
+
+在正式把跨团队 A2A 链路切入生产流量之前，建议双方负责人对照以下十项标准逐条打勾：
+
+1. **服务发现与签名**：`AgentCard` 已通过 HTTPS 发布，且关键字段变更纳入 Diff 告警与签名校验。
+2. **认证与最小授权**：跨域令牌完成受众（`aud`）绑定，且 ACL 矩阵禁止非必要的高危 Skill 调用。
+3. **追踪贯穿**：全链路支持 W3C `traceparent` 透传，在监控平台上可按单一 `trace_id` 拉出完整调用瀑布图。
+4. **预算封顶**：父子委托严格执行 `reserve/settle/refund`，不存在无上限递归调用。
+5. **环路与跳数护卫**：已验证 `max_hops` 触发时返回明确错误码，而非无限乒乓。
+6. **异步取消干净**：对 `working` 状态任务发起 `tasks/cancel` 后，30 秒内停止新增计费并释放临时资源。
+7. **超时与退避**：客户端对 `503`/`429` 执行带抖动的指数退避，对 `4xx`/策略拒绝立即止损不重试。
+8. **大产物外置**：超过阈值的文件与日志通过签名对象引用传递，避免撑爆 JSON-RPC 帧大小。
+9. **负向契约测试**：畸形 `jsonrpc`、超长 `text` Part、非法 `contextId` 均被入站网关正确拦截。
+10. **数据驻留合规**：敏感等级与区域路由策略已在网关层强校验，出站日志完成 PII 脱敏。
+
+这十项标准覆盖了“能连通”“能定位”“能止损”与“能合规”四个维度。只有在这些护栏全部就位后，跨团队多 Agent 协作才能从实验室 Demo 变成真正值得信赖的企业基础设施。
+
+## 18.42 本章小结与练习 {#sec-ch18-summary}
+
+本章确立了 **MCP（纵向接工具）+ A2A（横向接自治 Agent）** 的双协议现代架构观，系统实现了 A2A 七态任务状态机、跨域 `AgentCard` 安全校验、防乒乓死锁跳数守卫、技能路由器以及跨团队研发协作流水线。下一章（第 19 章）将进入第四篇的收官核心：**动态工作流图（StateGraph）、共享状态并发仲裁与分布式多 Agent 控制平面**。
+
+::: {.callout-note collapse="true"}
+## 自检与练习
+
+1. **协议辨析**：在什么情况下把另一个团队的 AI 服务包装为 MCP Tool 是错误决策，应该改用 A2A？
+2. **状态机约束**：A2A 任务进入 `canceled` 或 `rejected` 后，是否允许通过 `provide_input()` 重新拉回 `working`？为什么？
+3. **编码实践**：为 `A2ATaskManager` 增加 `expire_stale_input_required(now_ms, max_wait_ms)` 方法，自动将超期挂起的任务流转为 `CANCELED`。
+4. **安全推演**：如果攻击者通过 Prompt Injection 控制了远端 `PartnerAgent`，让它持续在 `Artifact` 里返回诱导本地主 Agent 删除文件的文本，应该在哪一层截断？
+:::
+
+::: {.callout-tip collapse="true"}
+## 练习解答要点与工程提示
+
+1. 当对方是**有状态的黑盒自治系统**（需隐藏私有提示词/知识库、执行耗时达数分钟、需要 `input-required` 多轮追问、或由独立团队用异构栈运维）时，必须优先采用 A2A。
+2. 不允许。终态不可逆是幂等与审计一致性的基石；如需重试，必须创建携带关联 `context_id` 的全新 `task_id`。
+3. 遍历 `_tasks.values()`，筛选 `state == TaskState.INPUT_REQUIRED` 且 `now_ms - rec.updated_ms > max_wait_ms` 的记录，调用 `transition(rec.task_id, TaskState.CANCELED, error="input_required_expired")`。
+4. 必须在本地主 Agent 接收端的**两道防线**同时拦截：① 内容层将远端 `Artifact` 包裹为不可信外部数据定界；② 执行层靠第 12–13 章的路径牢笼与 HITL 审批门禁阻断任何未授权删除操作。
+:::

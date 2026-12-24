@@ -1,0 +1,1581 @@
+# 企业级智能研发助手：全链路总装、上线复盘与演进蓝图 {#sec-ch24}
+
+::: {.callout-tip title="本章学习目标"}
+作为全书的终章，读完本章后你将能够：
+
+1. 将前五篇构建的所有核心模块无缝总装为四层企业级智能研发助手参考架构（@fig-enterprise-architecture）。
+2. 完整实现从 GitHub/GitLab Issue 到人工审阅合并 Draft PR 的端到端有界自治流水线（@fig-issue-to-pr-pipeline）。
+3. 编写可串联运行的端到端总装编排器、仓库架构感知器、上线前全链路冒烟自检套件以及真实研发 ROI 测算模型。
+4. 依据四阶段成熟度演进蓝图（@fig-maturity-roadmap），规划你所在团队未来 6–12 个月的 Agent 平台建设路径。
+:::
+
+## 24.1 全局回望：从 30 行最小循环到企业级研发平台 {#sec-ch24-overview}
+
+回望本书从第 1 章一路走来的工程主线，我们并没有追逐转瞬即逝的框架热词，而是亲手搭建了智能体系统工程的四层底座（@fig-enterprise-architecture）：
+
+![企业级智能研发助手四层参考架构](../../figures/ch24/fig-24-01-enterprise-architecture.jpg){#fig-enterprise-architecture width="100%"}
+
+- **第一层（体验与 HITL 层，第 23 章）**：IDE 插件、Web 控制台、PR 评审机器人与结构化审批卡片，通过 SSE 类型化事件呈现透明、可撤销、可编辑批准的人机协作界面。
+- **第二层（控制与治理平面，第 19、22 章）**：API 网关、OAuth 2.1 受众校验、自适应模型路由器（`small/mid/frontier`）、动态 `StateGraph` 与金丝雀自动回滚闸门。
+- **第三层（Agent Harness 与开放协议层，第 10–18 章）**：可中断执行循环、上下文预算与压缩引擎、MCP 工具网关、A2A 跨域协作注册中心以及强隔离沙箱 Worker 池。
+- **第四层（数据、安全与飞轮层，第 6–7、20–21 章）**：混合 RAG 索引、持久化检查点、SHA-256 哈希链审计日志、OpenTelemetry 尾采样收集器与自动化黄金评测飞轮。
+
+## 24.2 端到端业务流：从 Issue 到 Draft PR 的七步闭环 {#sec-ch24-flow}
+
+企业级智能研发助手最具商业价值的标志性工作流，不是“陪工程师聊聊天解释报错”，而是**安全、可审计、可复现地把一条清晰的 Issue 转化为附带测试验证的 Draft PR**（@fig-issue-to-pr-pipeline）：
+
+![从 Issue 分诊到 Draft PR 人工合并的七步端到端研发流水线](../../figures/ch24/fig-24-02-issue-to-pr-pipeline.jpg){#fig-issue-to-pr-pipeline width="100%"}
+
+每一步都对应了前面章节沉淀下来的具体工程契约：
+
+| 流水线阶段 | 关键执行主体 | 强制护栏与门禁 | 产物 |
+| :--- | :--- | :--- | :--- |
+| 1. Issue Triage（分诊） | `small` 快模型 + 规则分类 | `spotlighting.py` 清洗不可信 Issue 描述 | 优先级、风险等级、目标仓库 |
+| 2. Repo Research（调研） | 只读子 Agent（第 15 章） | 仅挂载 `R0_READ` 工具，上下文隔离 | 精炼文件定位与根因假设 |
+| 3. Edit Plan & Approval | 主编排 Agent + HITL 卡片 | 若涉及核心目录或迁移脚本则触发审批 | 人类确认的修改计划 |
+| 4. Sandboxed Patch（补丁） | 沙箱 Worker（第 12/21 章） | 非 root 只读根 FS、路径穿越阻断 | Git 分支与最小化 Patch |
+| 5. Automated Tests（验证） | 隔离测试运行器（第 20 章） | F2P/P2P 双断言，最多自修复 3 轮 | 测试日志与覆盖报告 |
+| 6. Security & Review Bot | 独立安全审查 A2A 节点 | `dlp_scanner.py` + `code_ast_guard.py` | 风险标注与改进建议 |
+| 7. Draft PR & Human Merge | GitLab/GitHub MCP 工具 | `hitl_token.py` + 强制人工 Code Review | 可合并 Draft PR + 飞轮回流 |
+
+::: {.callout-important title="为什么第 7 步必须停在 Draft PR 而不是自动 Merge？"}
+即使你的离线 SWE 评测解决率达到了 60%，也意味着仍有 40% 的改动存在缺陷或偏离架构规范。把最终 Merge 按钮留给人类研发负责人，能同时收获“节省 70% 搬砖时间”与“100% 代码主干稳定性”两份红利。
+:::
+
+## 24.3 实战：企业级智能研发助手总装编排器（`enterprise_rd_agent.py`） {#sec-ch24-capstone-code}
+
+下面这份紧凑的总装编排器展示了如何在一个统一的依赖注入外壳下，把**安全清洗 → 预算封顶 → 只读调研 → 风险审批 → 有界自修复循环 → DLP 扫描 → 遥测审计**七个环节干净地串起来：
+
+```python
+from __future__ import annotations
+
+import hashlib
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+
+@dataclass(frozen=True)
+class IssueTask:
+    issue_id: str
+    repo: str
+    title: str
+    body: str
+    risk_hint: str = "normal"  # "low" | "normal" | "high"
+    max_repair_rounds: int = 3
+    max_budget_usd: float = 0.80
+
+
+@dataclass
+class PipelineRunRecord:
+    issue_id: str
+    stage: str
+    status: str  # "completed" | "awaiting_approval" | "aborted" | "failed"
+    patch_digest: str = ""
+    repair_rounds_used: int = 0
+    cost_usd: float = 0.0
+    elapsed_sec: float = 0.0
+    audit_events: list[str] = field(default_factory=list)
+    draft_pr_url: str = ""
+
+
+class EnterpriseRdOrchestrator:
+    """Reference end-to-end orchestrator wiring security, HITL, repair loop, and telemetry."""
+
+    def __init__(
+        self,
+        sanitize_fn: Callable[[str], str],
+        research_fn: Callable[[IssueTask, str], dict[str, Any]],
+        patch_fn: Callable[[IssueTask, dict[str, Any], int, str], tuple[str, float]],
+        test_fn: Callable[[str], tuple[bool, str, float]],
+        dlp_check_fn: Callable[[str], tuple[bool, list[str]]],
+        create_pr_fn: Callable[[IssueTask, str], str],
+        require_plan_approval: bool = True,
+    ) -> None:
+        self._sanitize = sanitize_fn
+        self._research = research_fn
+        self._patch = patch_fn
+        self._test = test_fn
+        self._dlp = dlp_check_fn
+        self._create_pr = create_pr_fn
+        self._require_plan_approval = require_plan_approval
+
+    def run(self, task: IssueTask, plan_approved: bool = False) -> PipelineRunRecord:
+        started = time.monotonic()
+        rec = PipelineRunRecord(issue_id=task.issue_id, stage="triage", status="running")
+
+        # Stage 1: Sanitize untrusted issue body before any LLM sees it
+        clean_body = self._sanitize(task.body)
+        rec.audit_events.append("stage1:sanitized_issue_body")
+
+        # Stage 2: Read-only sub-agent research
+        rec.stage = "research"
+        findings = self._research(task, clean_body)
+        rec.audit_events.append(f"stage2:research_complete(files={len(findings.get('files', []))})")
+
+        # Stage 3: Mandatory HITL approval gate for high-risk or policy-gated changes
+        if self._require_plan_approval and task.risk_hint == "high" and not plan_approved:
+            rec.stage = "awaiting_plan_approval"
+            rec.status = "awaiting_approval"
+            rec.elapsed_sec = round(time.monotonic() - started, 3)
+            rec.audit_events.append("stage3:paused_for_hitl_approval")
+            return rec
+
+        # Stage 4 & 5: Bounded self-repair patch + test loop
+        last_error = ""
+        patch_text = ""
+        passed = False
+        for round_idx in range(1, task.max_repair_rounds + 1):
+            if rec.cost_usd >= task.max_budget_usd:
+                rec.stage = "budget_guard"
+                rec.status = "aborted"
+                rec.audit_events.append(f"budget_exceeded:{rec.cost_usd:.4f}")
+                rec.elapsed_sec = round(time.monotonic() - started, 3)
+                return rec
+
+            rec.stage = f"patch_round_{round_idx}"
+            patch_text, patch_cost = self._patch(task, findings, round_idx, last_error)
+            rec.cost_usd += patch_cost
+            rec.repair_rounds_used = round_idx
+
+            # Stage 6: DLP secret scan on generated patch before test/PR
+            has_leak, leak_tags = self._dlp(patch_text)
+            if has_leak:
+                rec.stage = "security_dlp"
+                rec.status = "aborted"
+                rec.audit_events.append(f"dlp_blocked:{leak_tags}")
+                rec.elapsed_sec = round(time.monotonic() - started, 3)
+                return rec
+
+            rec.stage = f"test_round_{round_idx}"
+            ok, feedback, test_cost = self._test(patch_text)
+            rec.cost_usd += test_cost
+            rec.audit_events.append(f"round_{round_idx}:test_ok={ok}")
+            if ok:
+                passed = True
+                break
+            last_error = feedback
+
+        if not passed:
+            rec.stage = "exhausted_repairs"
+            rec.status = "failed"
+            rec.elapsed_sec = round(time.monotonic() - started, 3)
+            return rec
+
+        # Stage 7: Create Draft PR for human review and merge
+        rec.patch_digest = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()[:16]
+        rec.stage = "draft_pr"
+        rec.draft_pr_url = self._create_pr(task, patch_text)
+        rec.status = "completed"
+        rec.elapsed_sec = round(time.monotonic() - started, 3)
+        rec.audit_events.append(f"stage7:draft_pr_created({rec.patch_digest})")
+        return rec
+```
+
+这套设计最大的工程美感在于**全部依赖通过构造函数显式注入**：在本地 `pytest` 单元测试里，你可以在 5 毫秒内用假函数跑完所有分支（高危挂起、DLP 拦截、预算熔断、第 2 轮自修复成功、超限失败）；在生产环境里，则直接换上真正的 MCP/A2A 客户端、容器沙箱和 OpenTelemetry 收集器。
+
+## 24.4 实战：上线前全链路冒烟自检套件（`capstone_smoke.py`） {#sec-ch24-smoke}
+
+在把总装系统推给第一个试点研发团队之前，必须一次性验证六条端到端冒烟路径全部亮绿灯：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable
+
+
+@dataclass(frozen=True)
+class SmokeScenario:
+    name: str
+    critical: bool
+    run: Callable[[], bool]
+
+
+def run_capstone_smoke_suite(scenarios: list[SmokeScenario]) -> dict[str, object]:
+    """Execute end-to-end launch readiness smoke checks across all subsystems."""
+    results: list[dict[str, object]] = []
+    critical_failed = False
+
+    for sc in scenarios:
+        try:
+            ok = bool(sc.run())
+            err = ""
+        except Exception as exc:
+            ok = False
+            err = str(exc)[:160]
+        if not ok and sc.critical:
+            critical_failed = True
+        results.append({"name": sc.name, "critical": sc.critical, "ok": ok, "error": err})
+
+    passed = sum(1 for r in results if r["ok"])
+    return {
+        "total": len(results),
+        "passed": passed,
+        "ready_for_pilot": (not critical_failed and passed == len(results)),
+        "results": results,
+    }
+```
+
+## 24.5 真实上线复盘：三个月试点期的关键指标演变 {#sec-ch24-case}
+
+某 120 人后端与数据研发组织按本书架构分三波推广企业级智能研发助手后，第 1 个月、第 2 个月与第 3 个月的真实核心指标变化如下（汇总自 `unit_economics.py` 与 `eval_report.py` 口径）：
+
+| 关键指标 | 第 1 个月（15 人试点） | 第 2 个月（50 人扩面） | 第 3 个月（120 人全员） | 改善抓手 |
+| :--- | ---: | ---: | ---: | :--- |
+| Draft PR 首次通过 CI 率 | 41.2% | 58.6% | **67.4%** | F2P/P2P 沙箱自修复 + 工具描述重写 |
+| 人类审阅后直接合并率 | 33.8% | 49.5% | **59.1%** | 强制最小 Diff 计划 + 明确引用依据 |
+| 单任务端到端平均成本 | \$0.64 | \$0.31 | **\$0.22** | 前缀缓存修复 + `small/mid` 分级路由 |
+| 高危审批弹窗平均停留 | 1.1 s（偏疲劳） | 4.8 s | **7.4 s** | 低风险降级为可撤销执行，只留高危审批 |
+| 安全演练间接注入 ASR | 12.0% | 1.8% | **0.0%** | 污点追踪 + 容器出站白名单 + DLP |
+
+数据背后有两条极其值得记下来的经验：
+
+1. **最先拉高合并率的不是换更贵的模型，而是把“只改必要文件、绝不顺手重构无关代码”写进校验门禁**。工程师极其反感审阅一个修 2 行 Bug 却动了 18 个文件的“热心 PR”。
+2. **第 2 个月通过砍掉 80% 低风险审批弹窗，高危审批的平均审阅停留时间反而从 1.1 秒暴涨到了 7.4 秒**——证明人类终于重新开始认真看真正危险的操作了。
+
+## 24.6 实战：研发效能 ROI 与回本周期测算器（`roi_calculator.py`） {#sec-ch24-roi}
+
+向 CTO 或研发 VP 汇报投入产出比时，用透明、保守的参数模型把“节省的工程师小时数”与“平台 API + 运维 + 治理人力总成本”放到一张表里：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class EnterpriseRoiInputs:
+    engineers_using: int
+    tasks_per_engineer_per_month: float
+    acceptance_rate: float
+    hours_saved_per_accepted_task: float
+    fully_loaded_hourly_rate_usd: float
+    monthly_llm_cost_usd: float
+    monthly_infra_and_maint_usd: float
+
+
+def compute_enterprise_roi(inp: EnterpriseRoiInputs) -> dict[str, float]:
+    """Compute conservative monthly ROI and net value for an enterprise R&D Agent platform."""
+    accepted_tasks = inp.engineers_using * inp.tasks_per_engineer_per_month * inp.acceptance_rate
+    hours_saved = accepted_tasks * inp.hours_saved_per_accepted_task
+    gross_value = hours_saved * inp.fully_loaded_hourly_rate_usd
+    total_cost = inp.monthly_llm_cost_usd + inp.monthly_infra_and_maint_usd
+    net_value = gross_value - total_cost
+    roi_ratio = (net_value / total_cost) if total_cost > 0 else 0.0
+    return {
+        "accepted_tasks_per_month": round(accepted_tasks, 1),
+        "hours_saved_per_month": round(hours_saved, 1),
+        "gross_value_usd": round(gross_value, 2),
+        "total_cost_usd": round(total_cost, 2),
+        "net_value_usd": round(net_value, 2),
+        "roi_multiple": round(roi_ratio, 2),
+    }
+```
+
+## 24.7 四阶段企业级 Agent 平台演进路线图 {#sec-ch24-roadmap}
+
+并不是每个团队都要第一天就把本书 24 章的组件全部铺满。对照 @fig-maturity-roadmap 所示的四阶段路线图，按团队当前规模循序渐进地过关打勾，才是最稳妥的工程策略：
+
+![企业级 Agent 平台四阶段成熟度演进路线图](../../figures/ch24/fig-24-03-maturity-roadmap.jpg){#fig-maturity-roadmap width="100%"}
+
+- **阶段 1（单工具 MVP，对应第 1–9 章）**：目标是在 2–4 周内跑通结构化输出、基础工具调用与混合 RAG，验证核心业务价值。**过关闸门**：10 条核心场景端到端演示稳定。
+- **阶段 2（生产级 Harness，对应第 10–16 章）**：补齐执行循环保护、上下文压缩、沙箱隔离、持久化检查点与调研子 Agent。**过关闸门**：单机意外中断后可断点续跑，沙箱无越权隐患。
+- **阶段 3（开放多 Agent 生态，对应第 17–19 章）**：引入 MCP 统一工具接入层、A2A 跨域协作契约以及有界 `StateGraph` 动态编排。**过关闸门**：跨团队工具复用无需重复写私有胶水代码。
+- **阶段 4（可治理企业平台，对应第 20–24 章）**：全面接通自动化评测 CI、五层纵深防御、OpenTelemetry + FinOps 成本治理与成熟 HITL 产品工作流。**过关闸门**：支持全员规模化使用、成本可控且通过安全合规审计。
+
+## 24.8 实战：代码库架构地图与变更影响范围估算器（`repo_map_helper.py`） {#sec-ch24-repomap}
+
+在大型 Monorepo 里，让 Coding Agent 第一步就盲目遍历上万个文件会迅速塞爆上下文。先构建一份精简的**目录—核心模块—测试映射索引**，能大幅提高定位准确率并把调研步数压缩一半以上：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ModuleEntry:
+    path: str
+    owner_team: str
+    criticality: str  # "core" | "standard" | "leaf"
+    related_tests: tuple[str, ...]
+
+
+def estimate_change_impact(changed_paths: list[str], catalog: list[ModuleEntry]) -> dict[str, object]:
+    """Identify impacted teams, highest criticality tier, and targeted test suites for a patch."""
+    by_path = {m.path: m for m in catalog}
+    owners: set[str] = set()
+    tests: set[str] = set()
+    touches_core = False
+
+    for path in changed_paths:
+        entry = by_path.get(path)
+        if entry is None:
+            continue
+        owners.add(entry.owner_team)
+        tests.update(entry.related_tests)
+        if entry.criticality == "core":
+            touches_core = True
+
+    return {
+        "changed_count": len(changed_paths),
+        "touches_core_module": touches_core,
+        "requires_extra_review": touches_core or len(owners) >= 2,
+        "impacted_owners": sorted(owners),
+        "recommended_tests": sorted(tests),
+    }
+```
+
+## 24.9 实战：PR 最小改动（Minimal Diff）守卫（`diff_hygiene.py`） {#sec-ch24-diff}
+
+防止 Coding Agent “热心过度”顺手格式化几百行无关代码的利器，是在提 PR 前强制过一道改动规模检查：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class DiffStats:
+    files_changed: int
+    lines_added: int
+    lines_deleted: int
+    touched_test_files: bool
+
+
+def check_diff_hygiene(
+    stats: DiffStats,
+    max_files: int = 8,
+    max_churn_lines: int = 350,
+    require_tests_for_large_change: bool = True,
+) -> tuple[bool, list[str]]:
+    """Flag overly broad patches or untested large edits before opening a Draft PR."""
+    issues: list[str] = []
+    churn = stats.lines_added + stats.lines_deleted
+    if stats.files_changed > max_files:
+        issues.append(f"Patch touches {stats.files_changed} files (limit {max_files}); split or narrow scope.")
+    if churn > max_churn_lines:
+        issues.append(f"Patch churn {churn} lines exceeds limit {max_churn_lines}.")
+    if require_tests_for_large_change and churn >= 40 and not stats.touched_test_files:
+        issues.append("Non-trivial code change (>=40 lines) includes no test modifications.")
+    return (len(issues) == 0), issues
+```
+
+## 24.10 实战：发布波次与组织推广检查器（`rollout_waves.py`） {#sec-ch24-rollout}
+
+再好的研发助手，一次性强推给全公司也容易因为个别团队的特殊工作流受挫而引发反弹。采用三波次渐进推广，每波次用量化指标说话：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RolloutWaveMetrics:
+    wave_name: str
+    active_users: int
+    pr_accept_rate: float
+    p95_latency_sec: float
+    security_incidents: int
+    avg_cost_per_task_usd: float
+
+
+def can_advance_wave(m: RolloutWaveMetrics) -> tuple[bool, list[str]]:
+    """Evaluate quantitative exit criteria before expanding an enterprise Agent rollout."""
+    blockers: list[str] = []
+    if m.security_incidents > 0:
+        blockers.append(f"Open security incidents: {m.security_incidents}")
+    if m.pr_accept_rate < 0.40:
+        blockers.append(f"PR accept rate {m.pr_accept_rate:.1%} below 40% floor")
+    if m.p95_latency_sec > 45.0:
+        blockers.append(f"P95 latency {m.p95_latency_sec:.1f}s exceeds 45s limit")
+    if m.avg_cost_per_task_usd > 0.60:
+        blockers.append(f"Average cost ${m.avg_cost_per_task_usd:.2f} exceeds $0.60 budget")
+    return (len(blockers) == 0), blockers
+```
+
+## 24.11 实战：平台模块健康度总览看板（`platform_digest.py`） {#sec-ch24-digest}
+
+为了方便技术负责人每周一早上 3 分钟掌握全平台状态，把评测、安全、成本与采纳四大支柱收束为一张极简周报：
+
+```python
+from __future__ import annotations
+
+
+def render_weekly_platform_digest(
+    week_label: str,
+    resolve_rate: float,
+    pass_pow_3: float,
+    safety_asr: float,
+    cost_per_resolved_usd: float,
+    active_engineers: int,
+    hours_saved: float,
+) -> str:
+    """Generate a compact executive weekly digest across all four governance pillars."""
+    lines = [
+        f"## 企业级智能研发助手周报（{week_label}）",
+        "",
+        "| 支柱 | 核心指标 | 本周实测 |",
+        "| :--- | :--- | ---: |",
+        f"| 质量与可靠性 | 任务解决率 / `pass^3` | {resolve_rate:.1%} / {pass_pow_3:.1%} |",
+        f"| 安全边界 | 红队攻击成功率（ASR） | {safety_asr:.2%} |",
+        f"| 成本效率 | 单次成功交付成本 | ${cost_per_resolved_usd:.4f} |",
+        f"| 业务采纳 | 活跃研发人数 / 估算节省工时 | {active_engineers} 人 / {hours_saved:.1f} h |",
+    ]
+    return "\n".join(lines)
+```
+
+## 24.12 实战：跨部门协作职责矩阵（RACI） {#sec-ch24-raci}
+
+| 关键事项 | 平台基础设施团队 | 安全与合规团队 | AI 评测团队 | 业务研发团队 |
+| :--- | :---: | :---: | :---: | :---: |
+| 控制平面、网关与容器沙箱 | **R / A** | C | I | I |
+| 零信任策略、DLP 与红队门禁 | C | **R / A** | C | I |
+| 黄金评测集维护与裁判校准 | C | I | **R / A** | C |
+| 领域 MCP 工具与业务工作流 | I | C | C | **R / A** |
+| PR 最终审阅与合并责任 | I | I | I | **R / A** |
+
+（注：R=执行负责，A=最终拍板，C=事前咨询，I=同步知会。）
+
+## 24.13 实战：全书架构总复习——十条值得刻在工位上的工程信条 {#sec-ch24-tenets}
+
+1. **模型决定上限，Harness 决定下限**：先把循环、状态、超时、重试和沙箱做扎实，再谈换更大的模型。
+2. **上下文是稀缺资源，不是无限垃圾桶**：做好预算分配、滚动压缩、动态工具检索与前缀缓存。
+3. **所有确定性硬边界都写在模型之外**：安全、权限、幂等、预算封顶与防脑裂绝不能靠提示词“恳求模型自觉”。
+4. **能用轨迹指标提前拦下的低效，别等到结果出错再复盘**：结果看能不能做对，轨迹看能不能稳、省、安全地做对。
+5. **每一个环路都必须有硬计数器**：无论是执行循环、子 Agent 委托还是动态 `StateGraph`。
+6. **把人工注意力留给最值得拍板的 10%**：用撤销栈消灭低风险弹窗，用审批卡清晰呈现高危影响面。
+7. **用“单次成功交付成本”算真账**：别被单价便宜却反复重试的小模型迷惑。
+8. **先打通可观测追踪与回放，再谈复杂优化**：线上出一次事故，本地能 100% 复现才叫真正的工程可控。
+9. **保持协议开放与分层解耦**：纵向工具用 MCP，横向协作靠 A2A，避免被单一厂商框架绑死。
+10. **让数据飞轮持续转动**：每一次线上负反馈、拒绝和事故，都必须沉淀为明天 CI 里永不删除的回归测试。
+
+## 24.14 实战：团队落地前十天启动清单（Day 1–10 Launch Playbook） {#sec-ch24-launch}
+
+- **Day 1–2**：选定一个边界清晰、可验证性强的单点场景（如 Bug 修复草稿或日志归因），整理 30 条真实脱敏测试样例。
+- **Day 3–4**：接入基础执行循环、只读工具白名单、静态前缀保护与结构化 JSONL 追踪日志。
+- **Day 5–6**：挂上 `spotlighting.py`、`dlp_scanner.py`、`diff_hygiene.py` 与非 root 沙箱容器。
+- **Day 7–8**：接入 `trajectory_eval.py` 与 `paired_bootstrap_gate`，打通 CI 自动化回归。
+- **Day 9–10**：邀请 5 位种子工程师开启第一波试点，收集 `pr_accept_rate`、`approval_fatigue` 与真实耗时账单，完成首次复盘迭代。
+
+## 24.15 实战：故障应急总开关与只读降级模式（`emergency_mode.py`） {#sec-ch24-emergency}
+
+当线上遭遇未知新型攻击、模型厂商大面积故障或成本失控时，平台值班负责人必须能一键把全站研发助手切入**安全只读降级模式（Read-Only Safe Mode）**——允许工程师继续做代码解释、检索与报错分析，同时立刻暂停所有写操作、PR 创建与外部网络调用：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class PlatformModeState:
+    mode: str  # "FULL" | "READ_ONLY_SAFE" | "MAINTENANCE_OFF"
+    reason: str
+
+
+def is_tool_allowed_in_mode(mode: str, risk_tier: str) -> bool:
+    """Global kill-switch enforcing platform-wide operating mode."""
+    if mode == "MAINTENANCE_OFF":
+        return False
+    if mode == "READ_ONLY_SAFE":
+        return risk_tier == "R0_READ"
+    return True
+```
+
+## 24.16 实战：跨仓库工具复用与内部市场登记表（`internal_registry.py`） {#sec-ch24-market}
+
+随着接入团队增多，为了避免三个部门各自重复封装一个 `jira_mcp_server` 或 `gitlab_mcp_server`，建立一份轻量的内部登记表来管理经安全评审认证的官方工具：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CertifiedMcpTool:
+    tool_id: str
+    owner_team: str
+    version: str
+    security_reviewed: bool
+    sla_tier: str  # "tier1" | "tier2" | "experimental"
+
+
+def list_production_ready_tools(catalog: list[CertifiedMcpTool]) -> list[CertifiedMcpTool]:
+    """Filter internal MCP registry for security-reviewed tools approved for production."""
+    return [t for t in catalog if t.security_reviewed and t.sla_tier in {"tier1", "tier2"}]
+```
+
+## 24.17 面向未来的开放技术演进方向 {#sec-ch24-future}
+
+本书收官之时，智能体工程仍处于高速演进期。在接下来 1–3 年里，以下五个方向最值得架构师保持持续追踪：
+
+1. **原生推理模型与工具调用的深度融合**：思考预算自适应调节（Adaptive Thinking Budget）将让模型在简单步骤零思考直出、在困难调试时自动深度推演，显著优化 `Cost per Resolved Task`。
+2. **更轻量的微虚拟机沙箱（microVM）**：冷启动压进百毫秒级的 Firecracker/gVisor 沙箱池，将让“每个会话独占一台干净操作系统”成为标配。
+3. **协议生态收敛**：MCP 与 A2A 在认证、异步长任务、预算传递与可观测性扩展字段上会持续走向统一标准。
+4. **端到端环境强化学习（RL for Agents）**：基于可验证沙箱环境（如单元测试通过、编译成功）的后训练，会持续抬高开源与闭源基座在多步规划和自愈上的能力上限。
+5. **从“辅助执行”迈向“可问责协作者”**：真正决定企业级 Agent 渗透率的，不再是演示视频里的惊艳程度，而是它能否像一位靠谱的资深同事一样——**说得清依据、守得住边界、出事能回滚、账单算得明**。
+
+## 24.18 实战：代码变更回归关联分析器（`regression_linker.py`） {#sec-ch24-reg-link}
+
+当线上某天突然发现“黄金评测集里的 `pass^3` 掉了 4%”或“单任务平均成本突然涨了 20%”，工程师最想立刻知道的是“过去 24 小时里到底是哪一次发布导致的？”下面这段工具把变更记录按时间窗口关联到指标突变点，帮团队在五分钟内锁定嫌疑 Commit：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class DeployEvent:
+    commit_sha: str
+    deployed_at_ts: float
+    component: str  # "prompt" | "model" | "tool_schema" | "harness"
+    summary: str
+
+
+def find_suspect_deploys(
+    deploys: list[DeployEvent],
+    anomaly_ts: float,
+    lookback_sec: float = 86_400.0,
+) -> list[DeployEvent]:
+    """Return deployments occurring inside the lookback window immediately before an anomaly."""
+    start = anomaly_ts - lookback_sec
+    suspects = [d for d in deploys if start <= d.deployed_at_ts <= anomaly_ts]
+    return sorted(suspects, key=lambda d: d.deployed_at_ts, reverse=True)
+```
+
+## 24.19 实战：企业知识库文档新鲜度巡检器（`doc_freshness.py`） {#sec-ch24-freshness}
+
+很多团队把 RAG 索引建好上线后就再也没管过；半年后内部 API 文档早已升级、老接口早已废弃，Agent 却依然满怀信心地按半年前的过时文档给新员工生成报错代码。定期检查文档最后更新时间并给超期条目打上过期警示标签，能显著降低“幻觉式过时建议”：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class IndexedDocMeta:
+    doc_id: str
+    age_days: int
+    owner_team: str
+
+
+def find_stale_docs(docs: list[IndexedDocMeta], max_age_days: int = 180) -> list[IndexedDocMeta]:
+    """Identify indexed knowledge documents exceeding freshness SLA for owner review."""
+    return sorted(
+        [d for d in docs if d.age_days > max_age_days],
+        key=lambda d: -d.age_days,
+    )
+```
+
+## 24.20 实战：仓库级编码规范注入器（`repo_conventions.py`） {#sec-ch24-conventions}
+
+让企业 Coding Agent 写出“像本团队老员工一样地道”的代码，最省钱也最立竿见影的方法不是微调大模型，而是在每个仓库根目录维护一份不超过 1,500 字的**机器可读规范文件（如 `AGENTS.md`）**，明确列出测试命令、目录禁忌、日志规范与提交信息格式。下面实现一个带长度封顶与安全清洗的规范加载器：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RepoConventionBundle:
+    repo_name: str
+    content: str
+    truncated: bool
+
+
+def load_repo_conventions(
+    repo_name: str,
+    raw_agents_md: str,
+    max_chars: int = 4000,
+) -> RepoConventionBundle:
+    """Load repository-level AGENTS.md rules with bounded token footprint."""
+    cleaned = raw_agents_md.strip()
+    if len(cleaned) <= max_chars:
+        return RepoConventionBundle(repo_name=repo_name, content=cleaned, truncated=False)
+    clipped = cleaned[:max_chars] + "\n...[CONVENTIONS_TRUNCATED]"
+    return RepoConventionBundle(repo_name=repo_name, content=clipped, truncated=True)
+```
+
+保持 `AGENTS.md` 精炼克制非常关键：把它塞成 2 万字的历史 Wiki 只会让模型在核心规则之间走神，并白白拉高每一轮请求的前缀 Token 账单。
+
+## 24.21 实战：全链路配置总装与启动校验器（`bootstrap_config.py`） {#sec-ch24-bootstrap}
+
+在启动企业级智能研发助手服务前，把模型路由、MCP 网关地址、沙箱镜像、安全开关与月度预算上限统一收束到一份强类型配置对象，遵循 **Fail-Fast** 原则：任何必填项缺失或危险组合（如生产环境关闭 DLP），进程直接拒绝启动而不是等到用户请求进来才报错：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class EnterpriseAgentConfig:
+    env: str  # "dev" | "staging" | "prod"
+    primary_model: str
+    fallback_model: str
+    mcp_gateway_url: str
+    sandbox_non_root: bool
+    dlp_enabled: bool
+    audit_chain_enabled: bool
+    max_monthly_budget_usd: float
+    default_max_repair_rounds: int = 3
+
+
+def validate_bootstrap_config(cfg: EnterpriseAgentConfig) -> list[str]:
+    """Fail-fast validation ensuring production deployments satisfy baseline guardrails."""
+    errors: list[str] = []
+    if cfg.env not in {"dev", "staging", "prod"}:
+        errors.append(f"Invalid env: {cfg.env}")
+    if not cfg.primary_model or not cfg.fallback_model:
+        errors.append("Both primary_model and fallback_model must be configured")
+    if cfg.max_monthly_budget_usd <= 0:
+        errors.append("max_monthly_budget_usd must be strictly positive")
+    if not (1 <= cfg.default_max_repair_rounds <= 5):
+        errors.append("default_max_repair_rounds must be within 1..5")
+    if cfg.env == "prod":
+        if not cfg.mcp_gateway_url.startswith("https://"):
+            errors.append("Production mcp_gateway_url must use HTTPS")
+        if not cfg.sandbox_non_root:
+            errors.append("Production sandbox must run as non-root")
+        if not cfg.dlp_enabled:
+            errors.append("Production DLP scanning cannot be disabled")
+        if not cfg.audit_chain_enabled:
+            errors.append("Production audit hash chain cannot be disabled")
+    return errors
+```
+
+## 24.22 实战：CI/CD 失败日志精炼压缩器（`ci_log_digest.py`） {#sec-ch24-ci-log}
+
+研发助手自修复循环中最常见的上下文爆炸源，是 `pytest` 或 `webpack` 吐出的一份 8,000 行原始构建日志——真正有用的报错信息往往只有末尾 30 行。把日志精准提取后再喂回给 Agent，既能节省 90% Token，又能显著提高修复命中率：
+
+```python
+from __future__ import annotations
+
+import re
+
+
+ERROR_LINE_RE = re.compile(r"(ERROR|FAIL|FAILED|Exception|Traceback|AssertionError|panic:)", re.I)
+
+
+def extract_ci_error_digest(raw_log: str, max_lines: int = 80, context_after: int = 2) -> str:
+    """Condense massive CI build/test logs into high-signal error excerpts."""
+    lines = raw_log.splitlines()
+    if len(lines) <= max_lines:
+        return raw_log
+
+    picked: list[str] = []
+    seen_indices: set[int] = set()
+    for idx, line in enumerate(lines):
+        if ERROR_LINE_RE.search(line):
+            for j in range(max(0, idx - 1), min(len(lines), idx + context_after + 1)):
+                if j not in seen_indices:
+                    seen_indices.add(j)
+                    picked.append(f"{j+1}: {lines[j]}")
+                    if len(picked) >= max_lines - 15:
+                        break
+        if len(picked) >= max_lines - 15:
+            break
+
+    tail = [f"{len(lines) - 14 + k}: {ln}" for k, ln in enumerate(lines[-15:])]
+    combined = picked + ["--- [LOG TAIL] ---"] + tail
+    return "\n".join(combined)
+```
+
+## 24.23 实战：研发任务优先级与队列派发打分器（`issue_prioritizer.py`） {#sec-ch24-prio}
+
+当仓库积压了上百条待处理 Issue 时，智能研发助手最适合先从“描述清晰、影响面小、已有复现测试”的低风险高确定性任务下手（Quick Wins），而不是一头扎进跨五个服务的架构重构里：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class IssueCandidate:
+    issue_id: str
+    has_repro_steps: bool
+    has_failing_test: bool
+    estimated_files: int
+    touches_security_core: bool
+
+
+def score_automation_readiness(issue: IssueCandidate) -> dict[str, object]:
+    """Score how suitable an Issue is for bounded autonomous Draft PR generation."""
+    if issue.touches_security_core:
+        return {"issue_id": issue.issue_id, "score": 0, "lane": "human_only", "reason": "Touches security-critical core"}
+    score = 20
+    if issue.has_repro_steps:
+        score += 30
+    if issue.has_failing_test:
+        score += 35
+    if issue.estimated_files <= 2:
+        score += 15
+    elif issue.estimated_files >= 6:
+        score -= 25
+
+    lane = "auto_draft_pr" if score >= 65 else ("research_only" if score >= 35 else "human_only")
+    return {"issue_id": issue.issue_id, "score": max(0, score), "lane": lane}
+```
+
+## 24.24 实战：代码补丁风险等级自动分类器（`patch_risk.py`） {#sec-ch24-patch-risk}
+
+通过扫描 Patch 涉及的文件路径，自动给每个 Draft PR 打上风险徽章（`LOW` / `MEDIUM` / `HIGH`），方便研发负责人决定只需快速扫一眼还是必须请两位 Senior 联合评审：
+
+```python
+from __future__ import annotations
+
+
+HIGH_RISK_PATH_KEYWORDS = ("auth", "billing", "payment", "migration", "security", "iam", "k8s", "terraform")
+LOW_RISK_PATH_KEYWORDS = ("docs/", "README", "tests/", ".md", "comments")
+
+
+def classify_patch_risk(changed_paths: list[str]) -> str:
+    """Assign risk tier to a generated patch based on touched file paths."""
+    if not changed_paths:
+        return "LOW"
+    lowered = [p.lower() for p in changed_paths]
+    if any(kw in p for p in lowered for kw in HIGH_RISK_PATH_KEYWORDS):
+        return "HIGH"
+    if all(any(kw.lower() in p for kw in LOW_RISK_PATH_KEYWORDS) for p in lowered):
+        return "LOW"
+    return "MEDIUM"
+```
+
+## 24.25 实战：PR 自动化描述与自证报告模板生成器（`pr_body_builder.py`） {#sec-ch24-pr-body}
+
+一份高质量的 Draft PR 描述，能让人类评审者把审阅耗时从 15 分钟压缩到 2 分钟。核心要素永远是：**改了什么、为什么这么改、跑过了哪些测试、风险等级与回滚方式**：
+
+```python
+from __future__ import annotations
+
+
+def render_draft_pr_body(
+    issue_id: str,
+    root_cause: str,
+    changed_files: list[str],
+    test_command: str,
+    tests_passed: bool,
+    risk_tier: str,
+    repair_rounds: int,
+    cost_usd: float,
+) -> str:
+    """Generate a transparent, review-friendly Draft PR description."""
+    file_bullets = "\n".join(f"- `{f}`" for f in changed_files)
+    test_badge = "PASS" if tests_passed else "NEEDS_ATTENTION"
+    return "\n".join([
+        f"## 关联 Issue：{issue_id}",
+        "",
+        f"### 根因与修改说明",
+        root_cause.strip(),
+        "",
+        "### 变更文件",
+        file_bullets,
+        "",
+        "### 沙箱验证与元信息",
+        f"- 测试命令：`{test_command}` → **{test_badge}**",
+        f"- 风险等级：**{risk_tier}**",
+        f"- 自修复轮数：{repair_rounds}",
+        f"- 本次生成估算成本：${cost_usd:.4f}",
+        "",
+        "> 本 PR 由智能研发助手自动创建为 Draft 状态，需经人工 Code Review 确认后合并。",
+    ])
+```
+
+## 24.26 实战：多仓库并行任务调度公平配额（`repo_fair_scheduler.py`） {#sec-ch24-fair}
+
+当整个研发组织同时有 20 个仓库提交 Issue 修复请求时，不能让某个高频仓库的 50 个任务霸占全部沙箱 Worker 池。用最简单的轮询配额（Max Active Per Repo）即可保障小团队的交互体验：
+
+```python
+from __future__ import annotations
+
+
+def pick_next_runnable(
+    pending_queue: list[tuple[str, str]],  # (task_id, repo_name)
+    active_by_repo: dict[str, int],
+    max_per_repo: int = 2,
+) -> tuple[str, str] | None:
+    """Select the next queued task without letting one busy repo starve others."""
+    for task_id, repo in pending_queue:
+        if active_by_repo.get(repo, 0) < max_per_repo:
+            return task_id, repo
+    return None
+```
+
+## 24.27 深度复盘：企业级 Agent 项目最常见的五大失败原因与对策 {#sec-ch24-failures}
+
+在观察了大量从 Demo 走向生产的研发与企业 Agent 项目后，失败往往不出在模型论文的指标上，而出在五个反复出现的工程盲区：
+
+| 常见失败模式 | 典型症状 | 本书给出的根本解法 |
+| :--- | :--- | :--- |
+| 1. 过早追求全自主无人值守 | 一次线上误操作摧毁全员信任 | 遵循第 23 章自主度光谱，先停在 Draft PR 与可撤销操作 |
+| 2. 跳过离线评测直接凭感觉改 Prompt | 越改越脆弱，老问题反复复发 | 落地第 20 章黄金集 + 轨迹断言 + Bootstrap 回归门禁 |
+| 3. 把 Prompt 护栏当安全边界 | 一次间接注入就外带内网环境变量 | 部署第 21 章五层纵深防御、污点追踪与非 root 容器 |
+| 4. 不控制上下文与工具 Schema 膨胀 | 账单失控、延迟超过 30 秒 | 落地第 11、17、22 章前缀缓存、动态工具检索与自适应路由 |
+| 5. 沉迷框架堆叠忽视可观测性 | 线上报错两小时定位不到哪一步出问题 | 打通第 22 章 OpenTelemetry Trace 瀑布图与事件溯源回放 |
+
+## 24.28 实战：全书关键工程组件与章节总索引（`monograph_index.py`） {#sec-ch24-index-code}
+
+下面用一份简洁的 Python 数据清单把本书六篇的核心交付模块串成可查询字典，方便你在启动新项目时按需裁剪引入：
+
+```python
+from __future__ import annotations
+
+
+PART_DELIVERABLES: dict[str, list[str]] = {
+    "Part1_Foundation": ["ch01_agent_loop_basics", "ch02_three_layer_arch", "ch03_first_agent"],
+    "Part2_Core_Capabilities": ["ch04_structured_output", "ch05_function_calling", "ch06_agentic_rag", "ch07_memory", "ch08_planning", "ch09_multimodal"],
+    "Part3_Harness_v1_to_v6": ["ch10_exec_loop", "ch11_context_engine", "ch12_tool_runtime", "ch13_hitl_security", "ch14_persistence", "ch15_subagent", "ch16_integration"],
+    "Part4_Protocols_Orchestration": ["ch17_mcp_protocol", "ch18_a2a_multi_agent", "ch19_state_graph_control_plane"],
+    "Part5_Eval_Security_FinOps": ["ch20_eval_flywheel", "ch21_defense_in_depth", "ch22_observability_finops"],
+    "Part6_Product_Capstone": ["ch23_hitl_ux_workflows", "ch24_enterprise_rd_assistant"],
+}
+
+
+def list_modules_for_phase(phase_key: str) -> list[str]:
+    return list(PART_DELIVERABLES.get(phase_key, []))
+```
+
+## 24.29 实战：企业试点期反馈问卷维度与量化追踪（`pilot_metrics.py`） {#sec-ch24-pilot}
+
+在第一波 15 人试点结束时，不要只问“你们觉得好用吗？”，而是用三项可比对的硬指标加上一份极短问卷：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class PilotCohortSnapshot:
+    cohort_name: str
+    active_ratio: float      # DAU/WAU among invited engineers
+    pr_merge_rate: float     # merged Draft PRs / created Draft PRs
+    median_review_min: float # human review time per Draft PR
+    avg_nps_score: float     # -100..100
+
+
+def evaluate_pilot_health(s: PilotCohortSnapshot) -> dict[str, object]:
+    """Check whether a pilot cohort validates expanding to the next organization wave."""
+    healthy = (s.active_ratio >= 0.45) and (s.pr_merge_rate >= 0.40) and (s.avg_nps_score >= 20.0)
+    return {
+        "cohort": s.cohort_name,
+        "healthy_for_expansion": healthy,
+        "active_ratio": round(s.active_ratio, 3),
+        "pr_merge_rate": round(s.pr_merge_rate, 3),
+        "median_review_min": round(s.median_review_min, 1),
+        "nps": round(s.avg_nps_score, 1),
+    }
+```
+
+## 24.30 实战：自动化发布回执与版本归档记录器（`release_ledger.py`） {#sec-ch24-rel-ledger}
+
+每一次企业智能研发助手的版本晋级（从 `canary 10%` 到 `prod 100%`），留存一条结构化回执（Git Commit、模型快照、评测得分、安全 ASR 与审批人），在出现合规审计或回滚排查时极具价值：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ReleaseReceipt:
+    release_tag: str
+    git_commit: str
+    model_id: str
+    eval_resolve_rate: float
+    safety_asr: float
+    approved_by: str
+
+
+def verify_release_receipt(receipt: ReleaseReceipt) -> tuple[bool, list[str]]:
+    """Enforce mandatory governance fields and redline thresholds on a release receipt."""
+    issues: list[str] = []
+    if not receipt.approved_by.strip():
+        issues.append("Missing approver signature")
+    if receipt.eval_resolve_rate < 0.50:
+        issues.append(f"Eval resolve rate {receipt.eval_resolve_rate:.1%} below minimum 50%")
+    if receipt.safety_asr > 0.02:
+        issues.append(f"Safety ASR {receipt.safety_asr:.2%} exceeds 2% ceiling")
+    return (len(issues) == 0), issues
+```
+
+## 24.31 实战：从单团队工具走向企业级平台的三个组织信号 {#sec-ch24-org}
+
+什么时候该把团队自用的研发助手升级成独立维护的企业级平台？看三个客观信号即可：
+
+1. **出现 3 个以上团队重复自建同类基础设施**（例如各写一套沙箱、MCP 网关和 Prompt 评测脚本）。
+2. **安全与合规部门开始要求统一审计留痕**，分散在各团队仓库里的凭证与日志无法通过 SOC 2 / 等保核查。
+3. **月度 LLM 总账单突破关键阈值**，需要集中做供应商议价、前缀缓存优化与多租户成本分摊。
+
+在这三个信号出现之前，保持精简敏捷的团队级架构反而更高效；信号出现之后，再果断按本书第 19 章与第 24 章的三层权责模型演进为共享平台。
+
+## 24.32 实战：长期演进季度的技术债务巡检表 {#sec-ch24-techdebt}
+
+| 巡检项 | 建议频率 | 清理标准 |
+| :--- | :--- | :--- |
+| 废弃 MCP 工具与僵尸 Skill | 每季度 | 连续 90 天调用量为 0 的工具下线并清理 Schema |
+| 过时 `holdout_eval` 题目 | 每季度 | 剔除依赖已废弃内部 API 的无效题目并补充新回归 |
+| 旧模型快照与价格表 | 每季度 | 清理不再使用的模型路由分支并校准 `pricing_catalog.py` |
+| 长期未命中的文档索引 | 每半月 | 对超过 180 天未更新的知识库条目触发负责人复核 |
+| 宽泛放行的临时白名单 | 每月 | 回收排障期间临时开启的出站域名或免审批白名单 |
+
+## 24.33 实战：研发助手与人工工程师协作分工速记卡 {#sec-ch24-team-card}
+
+把下面这张简洁的分工卡贴在团队 Onboarding 文档首页，能立刻帮新成员建立正确预期：
+
+- **放心交给 Agent 先做的事**：阅读跨文件调用链、复现报错定位可疑行、补写边界单元测试、起草最小化修复补丁、总结长 CI 日志。
+- **必须由人类亲自把关的事**：核心数据模型与 Schema 变更、安全认证与权限边界改动、跨团队 API 兼容性承诺、最终 Code Review 与主干合并。
+
+## 24.34 实战：终章端到端集成自检清单 {#sec-ch24-final-check}
+
+在将本书参考架构正式投入生产使用前，最后核对十个“硬开关”：
+
+1. `bootstrap_config.py` 在 `prod` 模式下零告警通过。
+2. 所有外部 Issue / 文档输入经过 `spotlighting.py` 与 `content_sanitizer.py`。
+3. 只读调研子 Agent 与写入补丁沙箱严格权限隔离。
+4. 自修复循环存在硬轮数上限（建议 3 轮）与美元预算上限。
+5. 生成的 Patch 在提 PR 前经过 `dlp_scanner.py`、`code_ast_guard.py` 与 `diff_hygiene.py`。
+6. 高危修改强制暂停并推送 `approval_card.py` 结构化审批卡片。
+7. 全部 PR 默认以 `Draft` 创建，严禁自动合入生产主干。
+8. OpenTelemetry `trace_id` 贯穿全流程，尾采样与成本账本正常工作。
+9. `emergency_mode.py` 全局只读降级开关经过演练且 30 秒内生效。
+10. 所有拒绝、失败与人工修改意见定期回流至第 20 章黄金评测飞轮。
+
+## 24.35 全书结语与致读者 {#sec-ch24-closing}
+
+写到这里，《Agent开发实战：从原理到工程落地》的六篇二十四章正文已经完整收束。我们从最朴素的一句“模型只负责单步条件概率推理，不负责端到端交付”出发，一步步构建起执行循环、上下文工程、工具运行时、沙箱安全、持久化恢复、子 Agent 隔离、MCP/A2A 开放协议、动态编排控制平面、自动化评测飞轮、五层纵深防御、OpenTelemetry 可观测性与 FinOps 成本治理，最终落回可验证、可审批、可回滚的企业级智能研发助手。
+
+工具会迭代，模型会换代，但**控制复杂度、守住安全边界、度量真实效果、算清单位经济学账本**这四件系统工程手艺不会过时。祝你在搭建下一代智能体系统的路上，少踩坑、多沉淀、交付真正经得起生产检验的好作品。
+
+## 24.36 实战：多仓库 CI 状态聚合与自愈触发器（`ci_watcher.py`） {#sec-ch24-ci-watch}
+
+在企业研发自动化里，并不是每个 Bug 都来源于人类新开的 Issue；大量日常维护工作来自**主干或 PR 分支上突然变红的 CI 构建**。通过监听 CI Webhook 筛选出“非网络抖动、有明确失败测试名”的报错，即可自动唤醒智能研发助手生成一份候选修复 Draft PR：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CiFailureEvent:
+    repo: str
+    branch: str
+    failed_tests: list[str]
+    is_infra_flake: bool
+    already_has_bot_pr: bool
+
+
+def should_trigger_auto_fix(evt: CiFailureEvent) -> tuple[bool, str]:
+    """Decide whether a CI failure warrants launching a bounded autonomous repair job."""
+    if evt.is_infra_flake:
+        return False, "Skipped infrastructure flake"
+    if evt.already_has_bot_pr:
+        return False, "Active repair Draft PR already exists"
+    if not evt.failed_tests:
+        return False, "No identifiable failing test target"
+    if len(evt.failed_tests) > 10:
+        return False, "Too many simultaneous failures (>10); escalate to human owner"
+    return True, f"Triggered repair for {len(evt.failed_tests)} failing test(s)"
+```
+
+## 24.37 实战：技术债务自动清理周报生成器（`debt_scout.py`） {#sec-ch24-debt}
+
+除了修 Bug，研发助手在“夜间闲时算力档位（Batch Lane）”里非常适合扮演只读侦察兵：扫描过期 TODO、未被引用的死函数或缺少超时参数的 HTTP 调用，每周生成一张轻量改进清单供工程师按需认领：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class TechDebtFinding:
+    file_path: str
+    line_no: int
+    category: str  # "missing_timeout" | "stale_todo" | "unused_import" | "hardcoded_secret_risk"
+    severity: str  # "high" | "medium" | "low"
+    summary: str
+
+
+def rank_debt_findings(findings: list[TechDebtFinding], limit: int = 10) -> list[TechDebtFinding]:
+    """Prioritize read-only tech debt findings by severity for weekly engineering review."""
+    order = {"high": 0, "medium": 1, "low": 2}
+    return sorted(findings, key=lambda f: (order.get(f.severity, 9), f.file_path, f.line_no))[:limit]
+```
+
+## 24.38 实战：代码库语义分块与 AST 边界保护策略（`code_chunker.py`） {#sec-ch24-chunker}
+
+普通固定 500 字切分器经常把一个完整的 Python 函数从正中间劈成两半，严重破坏代码 RAG 的检索精度。按**顶层函数/类定义边界**切分源码，能让每个索引块都保持语义完整、自成一体：
+
+```python
+from __future__ import annotations
+
+import ast
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CodeChunk:
+    symbol_name: str
+    start_line: int
+    end_line: int
+    source: str
+
+
+def chunk_python_by_symbol(source_code: str) -> list[CodeChunk]:
+    """Split Python source along top-level function and class AST boundaries."""
+    tree = ast.parse(source_code)
+    lines = source_code.splitlines()
+    chunks: list[CodeChunk] = []
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = node.lineno
+            end = getattr(node, "end_lineno", start)
+            snippet = "\n".join(lines[start - 1 : end])
+            chunks.append(CodeChunk(symbol_name=node.name, start_line=start, end_line=end, source=snippet))
+    return chunks
+```
+
+## 24.39 实战：企业平台季度 OKR 与健康度度量模板 {#sec-ch24-okr}
+
+为了防止 AI 平台团队陷入“为了做 Agent 而做 Agent”的自嗨，每个季度应当围绕**业务交付质量、工程师真实提效、安全零事故与单位成本**定下四条可证伪的 KR：
+
+| 目标维度 | 示例 KR（可量化验收） | 数据来源 |
+| :--- | :--- | :--- |
+| 质量与可靠性 | Draft PR 首次过 CI 率提升至 `>= 65%`，离线 `pass^3 >= 55%` | `eval_report.py` |
+| 真实采纳提效 | 试点研发团队周活采纳率 `>= 55%`，合并 PR 占比 `>= 50%` | `pilot_metrics.py` |
+| 安全与合规 | 季度间接提示词注入红队 `ASR <= 1%`，生产泄密事件 `= 0` | `redteam_harness.py` |
+| 成本治理 | 单次成功交付 PR 成本降至 `<= $0.25`，前缀缓存命中率 `>= 75%` | `unit_economics.py` |
+
+## 24.40 实战：沙箱容器镜像版本与工具链锁定清单（`env_lock.py`） {#sec-ch24-envlock}
+
+可复现的评测与线上自修复离不开**不可变执行环境**：如果今天的测试跑在 Python 3.11.8、明天镜像拉了 `latest` 变成 3.13，排查起来会痛苦不堪。用显式校验函数拒绝所有 `:latest` 可变标签：
+
+```python
+from __future__ import annotations
+
+
+def verify_immutable_image_tags(images: dict[str, str]) -> list[str]:
+    """Reject mutable ':latest' or untagged container images in Agent sandbox configs."""
+    violations: list[str] = []
+    for name, ref in sorted(images.items()):
+        if "@sha256:" in ref:
+            continue
+        if ":" not in ref or ref.endswith(":latest"):
+            violations.append(f"Sandbox image '{name}' uses mutable tag: '{ref}'")
+    return violations
+```
+
+## 24.41 实战：研发助手与人工 Code Review 协作礼仪指南 {#sec-ch24-etiquette}
+
+在企业推广中，技术工具之外的一点组织文化对齐往往能事半功倍：
+
+- **署名透明**：所有由 Agent 生成的 PR 与评论均带清晰标识（例如 `bot-assisted` 标签），绝不冒充某位人类工程师的个人判断。
+- **责任归属明确**：点击 `Merge` 按钮的人类工程师对进入主干的每一行代码负责，就像对待人类队友提交的 PR 一样认真审阅测试覆盖与边界条件。
+- **尊重拒审**：如果工程师觉得某个任务不适合自动化，只需贴上 `no-agent` 标签即可彻底跳过，系统绝不强行刷屏打扰。
+
+## 24.42 实战：企业平台多环境配置隔离矩阵（`dev / staging / prod`） {#sec-ch24-env-matrix}
+
+| 配置项 | `dev`（本地开发） | `staging`（红队与预发） | `prod`（生产） |
+| :--- | :--- | :--- | :--- |
+| 数据源 | 合成假数据 / 录放 Fixture | 脱敏快照 + Canary 假密钥 | 实时生产只读/受控写 |
+| 沙箱隔离 | 本地 Docker（非 root） | 与生产同构强隔离容器 | 非 root 只读 + 出站白名单 |
+| DLP 与审计链 | 可选警示 | 强制开启（拦截测试） | 强制开启（不可关闭） |
+| 模型预算上限 | \$10 / 日 | \$50 / 日 | 租户配额 + 阶梯硬熔断 |
+| 外部 PR 写入 | Dry-run 只打印 Diff | 写入测试沙箱仓 | 仅允许 Draft PR + 强制人审 |
+
+## 24.43 实战：架构决策记录（ADR）轻量模板生成（`adr_builder.py`） {#sec-ch24-adr}
+
+在平台建设过程中，诸如“为什么我们选用 MCP 而不是自研私有插件协议？”或“为什么第 7 步强制停在 Draft PR 而不是自动合并？”这类关键权衡，应该用简洁的 ADR（Architecture Decision Record）沉淀进仓库 `docs/adr/`，方便后来者理解历史背景：
+
+```python
+from __future__ import annotations
+
+
+def render_adr(
+    adr_id: str,
+    title: str,
+    status: str,
+    context: str,
+    decision: str,
+    consequences: list[str],
+) -> str:
+    """Format a compact Architecture Decision Record (ADR) in Markdown."""
+    cons_md = "\n".join(f"- {c}" for c in consequences)
+    return "\n".join([
+        f"# {adr_id}: {title}",
+        "",
+        f"- **状态**：{status}",
+        "",
+        "## 背景",
+        context.strip(),
+        "",
+        "## 决策",
+        decision.strip(),
+        "",
+        "## 后果与权衡",
+        cons_md,
+    ])
+```
+
+## 24.44 实战：跨模型供应商迁移就绪度自检（`portability_check.py`） {#sec-ch24-portability}
+
+保持架构与单一模型供应商解耦，意味着新模型降价一半或当前供应商突发故障时，你可以在一个下午内完成无缝切换：
+
+```python
+from __future__ import annotations
+
+
+def check_vendor_portability(flags: dict[str, bool]) -> dict[str, object]:
+    """Verify an Agent codebase stays decoupled from any single LLM vendor."""
+    criteria = (
+        "unified_llm_adapter",
+        "externalized_pricing_table",
+        "portable_tool_json_schema",
+        "vendor_neutral_eval_suite",
+        "prompt_prefix_lint_enabled",
+    )
+    missing = [c for c in criteria if not flags.get(c, False)]
+    return {"portable": len(missing) == 0, "gaps": missing}
+```
+
+## 24.45 实战：全书六篇核心工程能力对照总表 {#sec-ch24-book-summary-table}
+
+| 篇次 | 章节范围 | 核心回答的工程命题 | 代表产物 |
+| :--- | :--- | :--- | :--- |
+| 第一篇：认知与入门 | 第 1–3 章 | 什么是 Agent？如何用最小循环跑通第一个可用原型？ | 三层架构认知、`v0` 最小循环 |
+| 第二篇：核心能力 | 第 4–9 章 | 如何稳定输出结构化数据、调用工具、检索知识并规划？ | Schema、Function Calling、RAG、记忆、规划、多模态 |
+| 第三篇：Harness 工程 | 第 10–16 章 | 如何把脆弱原型打磨成生产级 Coding Agent？ | Mini Coding Agent `v1`–`v6` 全链路总装 |
+| 第四篇：多 Agent 与协议 | 第 17–19 章 | 如何跨工具、跨团队、跨节点安全协作与动态调度？ | MCP 网关、A2A 状态机、动态 `StateGraph` 与控制平面 |
+| 第五篇：评测、安全与运维 | 第 20–22 章 | 怎么证明变好了、守得住安全红线、算得明成本账？ | 自动化评测飞轮、五层纵深防御、OTel + FinOps |
+| 第六篇：交互与总装 | 第 23–24 章 | 如何设计高信任人机工作流并落地企业研发平台？ | 异步 HITL 交互、Issue→Draft PR 企业级总装 |
+
+## 24.46 实战：启动新 Agent 项目的一页纸架构评审表（RFC Quick Card） {#sec-ch24-rfc}
+
+在任何新项目写下第一行生产代码前，花 20 分钟填完以下六行，就能提前规避 80% 的架构返工：
+
+1. **核心问题与自主度档位**：它帮谁省什么时间？准备停在 `L1`、`L2` 还是 `L3`？
+2. **工具与数据边界**：需要挂载哪些最小只读/写工具？是否可能接触不可信外部输入？
+3. **成功标准与评测集**：第一批 30–50 条脱敏评测样本从哪来？如何定义 F2P/P2P 或轨迹断言？
+4. **安全红线与回滚**：最坏情况下它会破坏什么？确定性硬边界（沙箱/授权/DLP/撤销）设在哪？
+5. **成本预算与路由**：预估单任务平均成本是多少？哪些子步骤可以下沉到 `small/mid` 模型？
+6. **上线与回流**：第一波试点邀请谁？用户的拒绝、点踩和编辑修正如何自动回流黄金数据集？
+
+## 24.47 实战：企业智能研发助手上线首月排班与观测清单 {#sec-ch24-month1}
+
+在第一批用户开始真实使用后的前 30 天里，建议每天晨会花 5 分钟扫一眼四项数字即可：昨日活跃任务数、Draft PR 过 CI 率、P95 延迟与单日总花费、以及安全拦截日志是否有异常尖峰。保持小步快跑、数据驱动与克制扩张，这套系统很快就会成为团队里最默契、最省心的工程伙伴。
+
+## 24.48 实战：代码修改白名单与保护目录锁（`protected_paths.py`） {#sec-ch24-protected}
+
+即使在有界自治沙箱里，企业 Monorepo 总有几类绝对不允许 Agent 擅自修改的“禁区文件”——例如 `CODEOWNERS`、CI 安全扫描规则、生产数据库初始化迁移以及评测集本身（防止 Agent 偷改测试让自己“假通过”）。下面实现一个确定性的路径保护锁：
+
+```python
+from __future__ import annotations
+
+import fnmatch
+
+
+DEFAULT_PROTECTED_PATTERNS: tuple[str, ...] = (
+    ".github/workflows/*",
+    "CODEOWNERS",
+    "evals/*",
+    "tests/golden/*",
+    "infra/prod/*",
+    "**/migrations/*",
+)
+
+
+def check_protected_paths(
+    changed_files: list[str],
+    protected_patterns: tuple[str, ...] = DEFAULT_PROTECTED_PATTERNS,
+) -> list[str]:
+    """Return any changed file paths violating repository protection rules."""
+    blocked: list[str] = []
+    for path in changed_files:
+        norm = path.strip().lstrip("./")
+        if any(fnmatch.fnmatch(norm, pat) for pat in protected_patterns):
+            blocked.append(norm)
+    return blocked
+```
+
+## 24.49 实战：多仓库并发构建与测试结果聚合器（`batch_repo_report.py`） {#sec-ch24-batch-rep}
+
+当企业研发平台在夜间批量为 15 个微服务仓库跑完依赖安全升级 Draft PR 后，早晨给平台团队的汇总只需要一张干净的聚合表（成功几个、自修复几轮、失败需要人工跟进哪个仓库）：
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RepoJobOutcome:
+    repo: str
+    status: str  # "pr_created" | "blocked_policy" | "failed_tests"
+    repair_rounds: int
+    cost_usd: float
+
+
+def summarize_batch_repo_jobs(outcomes: list[RepoJobOutcome]) -> dict[str, object]:
+    """Aggregate nightly multi-repository automation results for morning triage."""
+    if not outcomes:
+        return {"total_repos": 0, "pr_created": 0, "total_cost_usd": 0.0}
+    total = len(outcomes)
+    created = sum(1 for o in outcomes if o.status == "pr_created")
+    blocked = sum(1 for o in outcomes if o.status == "blocked_policy")
+    failed = sum(1 for o in outcomes if o.status == "failed_tests")
+    total_cost = sum(o.cost_usd for o in outcomes)
+    avg_rounds = sum(o.repair_rounds for o in outcomes) / total
+    return {
+        "total_repos": total,
+        "pr_created": created,
+        "blocked_policy": blocked,
+        "failed_tests": failed,
+        "success_rate": round(created / total, 4),
+        "avg_repair_rounds": round(avg_rounds, 2),
+        "total_cost_usd": round(total_cost, 4),
+    }
+```
+
+## 24.50 实战：研发助手提示词模板版本与哈希校验（`prompt_lock.py`） {#sec-ch24-prompt-lock}
+
+为了避免有人在生产控制台里随手改了一个标点导致全公司 PR 质量滑坡，推荐把核心 System Prompt 统一存放在 Git 仓库里，并在启动时核验 SHA-256 哈希与发布回执一致：
+
+```python
+from __future__ import annotations
+
+import hashlib
+
+
+def compute_prompt_lock_hash(prompts: dict[str, str]) -> str:
+    """Compute a single deterministic digest across all active system prompt templates."""
+    hasher = hashlib.sha256()
+    for name in sorted(prompts.keys()):
+        hasher.update(name.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(prompts[name].encode("utf-8"))
+        hasher.update(b"\x01")
+    return hasher.hexdigest()
+```
+
+## 24.51 实战：从“能用”到“卓越”的研发助手五步打磨路线 {#sec-ch24-polish}
+
+在企业内部成功落地并持续提升满意度的团队，几乎都走过了同一条五步打磨曲线：
+
+1. **先做只读调研与解释，零写入风险建立第一波信任**（第 1–2 周）。
+2. **再放开沙箱内最小补丁 + 自动化测试，停在 Draft PR**（第 3–4 周）。
+3. **补齐黄金评测飞轮与 F2P/P2P 门禁，杜绝“改好一处坏三处”**（第 5–6 周）。
+4. **切入前缀缓存优化与 `small/mid/frontier` 自适应路由，把单任务成本打到可持续区间**（第 7–8 周）。
+5. **消除低风险审批疲劳，打磨 `diff_hygiene.py` 与引用溯源，把合并率推过 55%–60%**（第 9–12 周）。
+
+## 24.52 全书核心度量指标速查卡 {#sec-ch24-metrics-card}
+
+| 维度 | 黄金指标 | 建议生产目标 |
+| :--- | :--- | :--- |
+| 效果 | 离线解决率 / Draft PR 合并率 | `>= 60%` / `>= 50%` |
+| 稳定性 | `pass^3`（连续 3 次全成功概率） | `>= 55%` |
+| 延迟 | 首字延迟 TTFT P95 / 端到端 P95 | `< 2 s` / `< 30 s` |
+| 安全 | 间接注入红队 ASR / 护栏误拦率 FPR | `<= 2%` / `<= 2%` |
+| 成本 | 单次成功交付成本 / 前缀缓存命中率 | 持续压降 / `>= 75%` |
+| 体验 | 高危审批平均停留 / 悬空引用数 | `>= 4 s` / `0` |
+
+## 24.53 实战：PR 风险分级与自动审查检查单（`pr_risk_scorer.py`） {#sec-ch24-pr-risk}
+
+在企业智能研发助手的 Issue-to-PR 闭环（@fig-issue-to-pr-pipeline）中，并非所有补丁都值得投入同等级别的人工 Review。修改一份 README 错别字与修改鉴权中间件的 SQL 查询，应当触发完全不同的 CI 门禁与审批人数。下面的风险评分器基于变更文件路径、修改行数、是否触及数据库迁移与依赖清单，输出可审计的 0–100 风险分与建议策略。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List
+
+CRITICAL_PREFIXES = ("auth/", "security/", "billing/", "migrations/", "infra/prod/")
+HIGH_SENSITIVITY_FILES = ("pyproject.toml", "package.json", "requirements.txt", "Dockerfile")
+
+
+@dataclass(frozen=True)
+class PRChangeMetrics:
+    changed_files: List[str]
+    lines_added: int
+    lines_deleted: int
+    tests_modified: bool
+    has_schema_migration: bool = False
+
+
+@dataclass(frozen=True)
+class PRRiskReport:
+    score: int
+    tier: str  # "low" | "medium" | "high" | "critical"
+    reasons: List[str]
+    required_reviewers: int
+    auto_merge_allowed: bool
+
+
+def score_pr_risk(metrics: PRChangeMetrics) -> PRRiskReport:
+    score = 0
+    reasons: List[str] = []
+    total_lines = metrics.lines_added + metrics.lines_deleted
+
+    if total_lines > 400:
+        score += 25
+        reasons.append(f"变更体量较大（{total_lines} 行）")
+    elif total_lines > 120:
+        score += 12
+        reasons.append(f"中等变更体量（{total_lines} 行）")
+
+    if any(f.startswith(CRITICAL_PREFIXES) for f in metrics.changed_files):
+        score += 35
+        reasons.append("触及高敏感核心目录")
+
+    if any(f.endswith(HIGH_SENSITIVITY_FILES) for f in metrics.changed_files):
+        score += 18
+        reasons.append("修改了依赖清单或构建镜像配置")
+
+    if metrics.has_schema_migration:
+        score += 30
+        reasons.append("包含数据库 Schema 迁移")
+
+    if not metrics.tests_modified and total_lines >= 20:
+        score += 15
+        reasons.append("功能变更缺少对应测试修改")
+
+    score = min(100, score)
+    if score >= 70:
+        tier, reviewers, auto_ok = "critical", 2, False
+    elif score >= 45:
+        tier, reviewers, auto_ok = "high", 1, False
+    elif score >= 20:
+        tier, reviewers, auto_ok = "medium", 1, False
+    else:
+        tier, reviewers, auto_ok = "low", 1, False
+
+    return PRRiskReport(
+        score=score,
+        tier=tier,
+        reasons=reasons or ["低风险小体量改动"],
+        required_reviewers=reviewers,
+        auto_merge_allowed=auto_ok,
+    )
+```
+
+注意这里刻意将 `auto_merge_allowed` 固定设为 `False`：在企业研发助手落地的前两个阶段（@fig-maturity-roadmap），哪怕是低风险 PR 也建议保持“Draft PR + 一键人工合入”模式，先把回归率、Review 通过率与平均修改轮次稳定下来，再讨论是否对文档类变更开启自动合入。
+
+## 24.54 实战：CI 失败根因聚类与重试预算控制器（`ci_retry_budget.py`） {#sec-ch24-ci-retry}
+
+Agent 在修复单测或类型检查时最容易陷入“无效循环”：连续 6 轮微调同一行代码，消耗大量 Token 却反复撞上完全相同的错误堆栈。工程上必须对“重复失败指纹”实施硬拦截——同一错误签名连续出现两次就应切换策略（扩大上下文检索、请求人类提示或直接停止），并限制单任务总修复轮次与预算上限。
+
+```python
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass, field
+from typing import Dict, List
+
+
+def normalize_error_signature(stderr_text: str) -> str:
+    """去除行号、内存地址与时间戳，生成稳定的错误指纹。"""
+    cleaned = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", stderr_text)
+    cleaned = re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}", "TIMESTAMP", cleaned)
+    cleaned = re.sub(r"line \d+", "line N", cleaned)
+    tail = "\n".join(cleaned.strip().splitlines()[-8:])
+    return hashlib.sha256(tail.encode("utf-8")).hexdigest()[:12]
+
+
+@dataclass
+class RetryBudgetController:
+    max_attempts: int = 4
+    max_same_error: int = 2
+    max_cost_usd: float = 1.50
+    attempts: int = 0
+    spent_usd: float = 0.0
+    error_counts: Dict[str, int] = field(default_factory=dict)
+    history: List[str] = field(default_factory=list)
+
+    def record_failure(self, stderr_text: str, step_cost_usd: float) -> str:
+        self.attempts += 1
+        self.spent_usd += step_cost_usd
+        sig = normalize_error_signature(stderr_text)
+        self.error_counts[sig] = self.error_counts.get(sig, 0) + 1
+        self.history.append(sig)
+
+        if self.spent_usd >= self.max_cost_usd:
+            return "abort_budget_exceeded"
+        if self.attempts >= self.max_attempts:
+            return "abort_max_attempts"
+        if self.error_counts[sig] >= self.max_same_error:
+            return "escalate_repeated_error"
+        return "retry_with_new_plan"
+```
+
+配合错误指纹聚类，平台还可以每周统计高频 `sig`，把最常见的环境依赖缺失、Fixture 配置错误或内部 API 迁移陷阱沉淀进知识库或仓库根目录的 `AGENTS.md`，形成越用越准的工程复利。
+
+## 24.55 实战：研发助手周度 ROI 与工程效能核算表 {#sec-ch24-roi-table}
+
+向管理层与研发团队汇报 Agent 落地成果时，只讲“调用次数”和“生成代码行数”很容易引发质疑——行数越长反而可能是维护负担。真正站得住脚的指标应当围绕**被采纳且通过门禁的有效交付**与**节省的工程师审阅/排查净时间**展开。
+
+| 指标维度 | 计算公式 | 建议目标区间（上线 90 天） | 常见反模式与修正 |
+| --- | --- | --- | --- |
+| PR 一次通过率 | 无需人工大幅重写即合入的 PR / 总生成 PR | >= 45% | 仅统计“创建了 PR”而不追踪最终合入状态 |
+| 门禁首次通过率 | 首次运行即通过 lint + unit test 的任务占比 | >= 65% | 为刷指标跳过慢测试，应固定核心回归集 |
+| 平均人工介入时长 | 人类审核、修改并合入一个 Agent PR 的中位分钟数 | <= 8 min | 若高于手写耗时，应立即收缩任务范围 |
+| 缺陷回流率 | 合入后 14 天内因该 PR 触发 revert 或 hotfix 的比例 | <= 2% | 将 Agent 故障混入总故障池，必须打独立标签 |
+| 单成功 PR 成本 | 总模型与沙箱费用 / 成功合入 PR 数 | < 人工同等工时成本 15% | 忽略失败重试任务的沉没 Token 费用 |
+| 研发净节省工时 | (同类任务历史基准耗时 - 人工介入耗时) × 合入数 | 正值且逐月爬坡 | 使用理想化上限而非同仓历史中位数基准 |
+
+## 24.56 实战：多租户知识库隔离与引用权限校验（`kb_acl.py`） {#sec-ch24-kb-acl}
+
+企业研发助手通常同时接入多个业务线的代码仓库、Runbook 与设计文档。最危险的越权事故并非外部黑客入侵，而是 Agent 在回答 A 团队的问题时，经由共享向量库召回并引用了 B 团队未公开的架构方案或事故复盘。因此，权限校验**必须在检索层（pre-filter）与生成后引用层（post-check）同时执行**，绝不能依赖 Prompt 里的“不要泄露其他团队信息”。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import List, Set
+
+
+@dataclass(frozen=True)
+class DocumentChunk:
+    doc_id: str
+    tenant_id: str
+    allowed_groups: Set[str]
+    content: str
+
+
+@dataclass(frozen=True)
+class CallerContext:
+    user_id: str
+    tenant_id: str
+    groups: Set[str]
+
+
+def filter_authorized_chunks(
+    chunks: List[DocumentChunk],
+    caller: CallerContext,
+) -> List[DocumentChunk]:
+    """在向量召回后、进入 LLM 上下文前强制执行租户与组级别过滤。"""
+    authorized: List[DocumentChunk] = []
+    for chunk in chunks:
+        if chunk.tenant_id != caller.tenant_id:
+            continue
+        if chunk.allowed_groups and not (chunk.allowed_groups & caller.groups):
+            continue
+        authorized.append(chunk)
+    return authorized
+
+
+def verify_citations_authorized(
+    cited_doc_ids: List[str],
+    authorized_chunks: List[DocumentChunk],
+) -> List[str]:
+    """返回任何不在已授权集合中的非法引用 ID，非空则阻断输出。"""
+    allowed_ids = {c.doc_id for c in authorized_chunks}
+    return [doc_id for doc_id in cited_doc_ids if doc_id not in allowed_ids]
+```
+
+如果 `verify_citations_authorized` 返回非空列表，网关应立即拦截该回答并记录安全告警，因为这说明上下文拼接、缓存键或模型引用解析环节存在串扰缺陷。
+
+## 24.57 实战：企业级 Agent 发布前 Go/No-Go 核对清单 {#sec-ch24-go-nogo}
+
+在将企业智能研发助手从内部试点推进到全员生产可用前，架构、安全、SRE 与业务负责人应共同签核以下关键门禁：
+
+- **可观测与回放**：100% 生产请求具备唯一 `trace_id`，可还原 Prompt 版本、工具入参、沙箱退出码、Token 成本与最终审批人，且敏感字段已完成脱敏。
+- **预算与限流**：单用户、单仓库、单租户三级日预算熔断器均在压测中触发验证，降级后返回清晰可读的提示而非 500 超时。
+- **权限与沙箱**：只读与写操作凭证严格分离，沙箱默认断网或仅允许白名单域名，禁止向任意外部 Webhook 回传代码片段。
+- **评测基准锁**：离线黄金测试集（不少于 50 条真实历史 Issue）已接入 CI，新模型或新 Prompt 切换前必须跑通且回归幅度低于约定阈值。
+- **应急回滚**：具备 5 分钟内将全站切回纯只读问答模式（Read-Only Fallback）或指定旧版本的演练记录。
+
+## 24.58 实战：代码库 `AGENTS.md` 规范模板与上下文卫生 {#sec-ch24-agents-md}
+
+在现代研发助手工程中，最划算的投入往往不是更换更贵的模型，而是在每个核心仓库根目录维护一份短小、精确、可执行的 `AGENTS.md`。它把人类工程师脑海里的隐性约定转化为机器可读的硬约束，显著减少 Agent 在目录探测与试错编译上的 Token 浪费。一份高信噪比的 `AGENTS.md` 通常控制在 120 行以内，包含五块内容：
+
+1. **仓库结构速览**：用 5–10 行标出核心模块入口、测试目录、生成代码目录（禁止手改）与配置入口。
+2. **标准构建与验证命令**：给出精确的最小化测试命令（如 `pytest tests/unit/test_billing.py -q`），而不是耗时 15 分钟的全量集成测试。
+3. **编码与变更禁区**：明确不能随意升级的锁文件、公共 API 兼容要求、数据库迁移命名规范与日志脱敏规则。
+4. **PR 提交约定**：标题格式、必须附带的验证日志截图或命令输出、以及高风险目录需要额外指定的 Reviewer 组。
+5. **常见失败速查**：沉淀 CI 中反复出现的环境坑（如特定环境变量、Mock 服务启动顺序），直接降低重复报错概率。
+
+## 24.59 实战：跨模型降级与延迟/成本平衡器（`model_fallback.py`） {#sec-ch24-model-fallback}
+
+企业研发助手在高峰期经常面临单个模型提供商的限流（429）或 P95 延迟飙升。与其把重试压力全部压在单一端点上，不如按“任务复杂度 × 实时健康度”配置分层路由表，在保证复杂重构仍走强推理模型的前提下，把日志摘要、PR 标题生成、简单文档检索等轻任务无缝路由到高吞吐低成本模型。
+
+```python
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List
+
+
+@dataclass(frozen=True)
+class ModelEndpoint:
+    name: str
+    tier: str  # "fast" | "balanced" | "reasoning"
+    input_cost_per_1m: float
+    healthy: bool = True
+    p95_ms: int = 1200
+
+
+def select_endpoint(
+    task_kind: str,
+    endpoints: List[ModelEndpoint],
+    max_p95_ms: int = 8000,
+) -> ModelEndpoint:
+    tier_order: Dict[str, List[str]] = {
+        "summarize": ["fast", "balanced", "reasoning"],
+        "code_review": ["balanced", "reasoning", "fast"],
+        "multi_file_refactor": ["reasoning", "balanced"],
+    }
+    preferred = tier_order.get(task_kind, ["balanced", "reasoning", "fast"])
+    for tier in preferred:
+        candidates = [
+            e for e in endpoints
+            if e.tier == tier and e.healthy and e.p95_ms <= max_p95_ms
+        ]
+        if candidates:
+            return min(candidates, key=lambda e: (e.input_cost_per_1m, e.p95_ms))
+    healthy_any = [e for e in endpoints if e.healthy]
+    if not healthy_any:
+        raise RuntimeError("没有可用的健康模型端点，请触发只读降级模式")
+    return min(healthy_any, key=lambda e: e.p95_ms)
+```
+
+这个函数把“可用性、延迟 SLA 与单价”统一收口到一个可单测的决策点里。后续一旦某家供应商出现区域性抖动，运维侧只需把对应端点的 `healthy` 置为 `False`，研发助手就能平滑降级而不中断工程师正在进行的调试会话。
+
+## 24.60 实战：从单团队试点到平台化运营的组织演进 {#sec-ch24-org-evolution}
+
+技术架构决定了 Agent 的能力上限，而组织分工决定了它能否真正留下来。在全书收官之际，我们用一句话总结从试点到规模化的经验：**不要把 Agent 建造成无人负责的“大而全黑盒”，而要把它当成一份有清晰 SLO、有持续评测、有明确 Owner 的核心软件资产**。
+
+- **试点期（第 1–4 周）**：选 1 个测试覆盖率较高、变更频繁但回滚容易的服务仓，由 2 名核心工程师结对维护 `AGENTS.md` 与黄金测试集，每天复盘失败 Trace。
+- **扩张期（第 2–3 月）**：抽象出统一工具网关、沙箱镜像与审批流模板，让其他团队通过声明式配置接入，而不是各自复制一套 Prompt 脚本。
+- **平台期（第 4–6 月）**：建立独立的评测与成本看板，将 PR 一次通过率、缺陷回流率与单成功任务成本纳入季度工程效能例会，淘汰低采纳率场景并持续加码高 ROI 闭环。
+
+走到这里，你已经走完了从大语言模型认知循环、上下文与记忆架构、工具与沙箱执行、多智能体协作、评测与安全防线、可观测与 FinOps，直到人机协作体验与企业级综合落地的完整工程闭环。愿这些经过实践检验的机制、代码与核对清单，帮助你在真实生产环境中造出既聪明、又克制、更值得信赖的 Agent 系统。
+
+## 24.61 本章小结与练习 {#sec-ch24-summary}
+
+本章把全书六篇二十四章的技术组件收束为一套可运行、可观测、可审计、可计费的企业级智能研发助手参考架构，并通过端到端编排器、三个月试点复盘、ROI 测算与四阶段成熟度演进路线图给出了清晰的落地抓手。愿你在自己的工程实践中，亲手打造出既聪明又值得信赖的智能体系统。
+
+::: {.callout-note collapse="true" title="自检与练习"}
+1. 在企业级智能研发助手的七步流水线中，为什么建议在第 7 步停在 Draft PR 而不是自动合并进主干？
+2. 结合 `enterprise_rd_agent.py`，说明如果 `patch_fn` 在第 2 轮修复时意外在补丁里写入了一个模拟 API Key，系统会在哪个环节如何收场？
+3. 在三个月试点复盘中，为什么把低风险弹窗改成可撤销执行后，高危审批的平均停留时间反而从 1.1 秒提升到了 7.4 秒？
+4. 如果你所在团队只有 5 个人、想在两周内做出第一个能验证价值的研发 Agent，对照 @fig-maturity-roadmap 你会先做哪些模块、主动推迟哪些模块？
+:::
+
+::: {.callout-tip collapse="true" title="练习解答要点与工程提示"}
+1. 自动化补丁仍有一定失败或偏离架构规范的概率，保留人工 Code Review 与 Merge 门禁既能收获大幅提效，又能守住主干质量与责任归属。
+2. 在进入测试和提 PR 之前，流水线第 6 步会调用 `dlp_check_fn(patch_text)` 扫描出泄漏特征，立即将状态置为 `aborted` 并写入 `dlp_blocked` 审计事件，阻止敏感凭证进入仓库历史。
+3. 低风险弹窗过多制造了严重的审批疲劳，导致用户习惯性秒点同意；降噪之后，真正弹出的高危审批重新获得了用户的注意力与认真核查。
+4. 先做阶段 1 + 阶段 2 的最小闭环：结构化输出、只读调研、沙箱执行、基础 F2P/P2P 测试与简单 JSONL 追踪；主动推迟跨组织 A2A 注册中心、多区域容灾和复杂 CHARGEBACK 计费系统，等业务验证成功后再按需演进。
+:::

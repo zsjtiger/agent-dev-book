@@ -1,0 +1,880 @@
+# 第5章 工具调用（Function Calling） {#sec-function-calling}
+
+::: {.callout-tip title="本章学习目标"}
+学完本章后，你将能够：
+
+1. 从协议层准确理解 Function Calling 的本质——模型只生成结构化调用意图，真实执行权与验证权始终掌握在运行时手中；
+2. 设计高信噪比、强约束的工具定义与 JSON Schema 参数规范，避免含糊描述导致的误调与幻觉；
+3. 掌握单次与并行工具调用的完整消息生命周期，正确处理 `tool_call_id` 配对与工具间数据依赖（DAG）；
+4. 对工具错误进行三分类（参数错误、瞬态故障、权限/业务拒绝），设计可促成模型自愈的结构化错误反馈，并实现天气查询、只读数据库查询与安全文件读写工具集。
+:::
+
+如果说第 4 章解决的是“让模型把话说得规范”，那么本章解决的就是“让模型安全、准确地伸手触碰外部世界”。需要提前厘清本章与第 12 章的职责分工：**本章停留在“模型—工具协议层”**，讲透单个工具如何定义、调用消息如何流转、错误如何回传；而**第 12 章**则会上升到 Harness 运行时系统层，讲动态注册表、并发限流池、超时取消、输出截断与全链路指标埋点。
+
+## 5.1 工具的本质与协议视角 {#sec-tool-essence}
+
+初次接触 Function Calling（或 Tool Use）的开发者很容易产生一个直觉误解：以为把 Python 函数传给 API 后，“模型会在云端帮我把函数运行完”。事实恰恰相反。
+
+**在协议层面，工具调用本质上是一次受控的结构化输出。** 当你在请求中附上 `tools` 列表时，你并不是在上传可执行代码，而是在向模型提交一份“操作菜单”——每道菜包含函数名、自然语言功能说明与参数的 JSON Schema。模型在云端唯一做的事情，是判断当前是否需要点菜；如果需要，就暂停生成自然语言，改为输出一段符合菜单格式的 JSON 意图对象（例如 `name: "query_db_readonly"`, `arguments: "{\"sql\": \"SELECT count(*) FROM orders\"}"`）。
+
+真正的函数执行永远发生在**你自己的本地或服务端运行时进程**里。这种“**决策在模型侧、执行在宿主侧**”的协议分离带来了三项至关重要的工程优势：
+
+1. **凭据零外泄**：数据库连接串、API 密钥和本地文件系统权限永远不会离开你的基础设施，模型既看不到也不会泄露它们。
+2. **副作用完全可控**：在真正调用函数之前，宿主运行时可以插入任意确定性检查——Schema 校验、SQL 只读 AST 检查、白名单过滤、甚至弹窗等待人类点击“批准”。
+3. **跨环境与可测试性**：同一个工具 Schema 可以后端映射到真实生产数据库、本地 SQLite 影子库，或者单元测试里的纯内存 Mock 对象，模型完全无感。
+
+## 5.2 工具定义与参数 Schema 设计 {#sec-tool-schema}
+
+对于人类开发者来说，函数好不好用看的是源码注释和类型签名；对于大语言模型来说，**工具的名字、描述（`description`）和参数 Schema 就是这个工具的全部世界**。模型看不到你的函数体实现，任何隐含在实现里的假设如果不写进 Schema，就一定会导致线上误调。
+
+### 5.2.1 一份高质量工具 Schema 的五个要素
+
+以一个看似简单的“只读数据库查询”工具为例，对比劣质定义与工程级定义：
+
+```json
+// ❌ 劣质定义：名称宽泛、缺约束、无边界说明
+{
+  "name": "db",
+  "description": "查询数据库",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "q": { "type": "string" }
+    }
+  }
+}
+
+// ✅ 工程级定义：动词明确、描述含适用边界、参数带示例与上限约束
+{
+  "type": "function",
+  "function": {
+    "name": "query_db_readonly",
+    "description": "对业务分析 SQLite 数据库执行只读 SELECT 查询，返回最多 50 行结果。仅支持单条 SELECT 语句，禁止 INSERT/UPDATE/DELETE/DROP。若不确定表结构，请先调用 list_db_tables。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "sql": {
+          "type": "string",
+          "description": "合法的 SQLite SELECT 语句，必须显式指定 LIMIT（不超过 50）。示例：SELECT status, count(*) FROM tickets GROUP BY status LIMIT 20"
+        },
+        "max_rows": {
+          "type": "integer",
+          "description": "返回的最大行数，范围 1~50，默认 20。",
+          "minimum": 1,
+          "maximum": 50,
+          "default": 20
+        }
+      },
+      "required": ["sql"],
+      "additionalProperties": false
+    }
+  }
+}
+```
+
+请留意优秀定义里埋下的四个高价值细节：
+
+- **清晰的“何时使用 / 何时不用”边界**：直接指明“若不确定表结构，请先调用 `list_db_tables`”，避免模型对着不存在的列名盲猜。
+- **使用 `enum` 与值域约束收紧合法空间**：凡是只有有限集合的参数（如时间粒度 `day`/`week`/`month`、文件模式 `r`/`w`），一律使用枚举而不是自由字符串。
+- **开启 `additionalProperties: false`**：明确拒绝模型自行捏造的多余参数名。
+- **在参数描述里给出 1 个短示例**：特别是对日期格式（`YYYY-MM-DD`）、路径约定（相对工作区根目录）这类极易出错的字符串参数，一个短示例就能消除 80% 的格式误判。
+
+### 5.2.2 使用 Pydantic v2 自动导出工具 Schema
+
+手写大段嵌套 JSON Schema 既枯燥又容易与真实 Python 函数签名脱节。最佳实践是把每个工具的入参定义为 Pydantic `BaseModel`，通过 `.model_json_schema()` 自动生成契约，让**文档、Schema 校验与运行期类型检查共享同一份代码来源（SSOT）**。我们在 5.7 节的 `tool_schema.py` 中会直接实现这一装饰器封装。
+
+## 5.3 工具调用的生命周期与消息协议 {#sec-fc-lifecycle}
+
+为了在排查协议级 `400` 报错时不抓瞎，你必须把一次完整 Function Calling 的消息往返烂熟于心。@fig-fc-sequence 描绘了四个参与方之间的标准时序。
+
+![Function Calling 协议生命周期时序图](../../figures/ch05/fig-05-01-fc-sequence.jpg){#fig-fc-sequence width=94%}
+
+一次完整的单步工具调用涉及两轮 LLM API 请求和严格配对的四类消息：
+
+1. **请求 1（Agent 运行时 → LLM API）**：携带 `user` 提问与可用 `tools` Schema 列表。
+2. **响应 1（LLM API → Agent 运行时）**：返回一条 `role: "assistant"` 消息，`finish_reason` 为 `"tool_calls"`，内含一个或多个调用对象，每个对象携带全局唯一的 `id`（例如 `call_9x7a...`）、函数名 `name` 以及**JSON 字符串形态**的 `arguments`。
+3. **本地执行（运行时 → 工具执行器）**：解析 `arguments` JSON → 用 Pydantic 校验参数合法性 → 执行实际安全检查与函数体 → 将返回值序列化为字符串（通常为 JSON 或紧凑文本）。
+4. **请求 2（Agent 运行时 → LLM API）**：必须完整保留响应 1 的 `assistant` 消息（原样带上 `tool_calls` 数组），并在其后紧跟对应数量的 `role: "tool"` 消息，每条消息通过 **`tool_call_id`** 与前面某个调用精确匹配。
+5. **响应 2（LLM API → Agent 运行时）**：模型读取工具观察结果，若信息足够则生成最终自然语言回复（`finish_reason: "stop"`）；若还需下一步操作，则继续发起新的 `tool_calls`。
+
+::: {.callout-warning title="最常见的协议报错：孤立的 ToolMessage"}
+几乎所有主流模型 API 都会严格校验消息序列的拓扑完整性：
+- 每一条 `assistant` 消息里的每一个 `tool_calls[i].id`，都**必须**紧跟着一条 `tool_call_id` 相同的 `role: "tool"` 消息；
+- 不能在两者之间插入普通的 `user` 或 `system` 消息；
+- 如果用户在历史裁剪或异常恢复时删掉了前半截 `assistant` 消息却留下了 `ToolMessage`，API 会直接拒绝请求并返回 `400 Bad Request`。第 11 章设计上下文压缩时，必须把“**成对保留/成对淘汰 `assistant(tool_calls) + tool` 组**”作为硬约束。
+:::
+
+## 5.4 并行工具调用与依赖关系 {#sec-parallel-tools}
+
+现代主流模型早已支持**单回合同时发起多个 `tool_calls`**（Parallel Tool Calling）。例如，当用户问“请对比上海和北京的天气，顺便读一下项目配置文件并查一下昨日告警总数”时，优秀的模型不会傻傻地花 4 个串行回合逐一查询，而是在第 1 回合一次性输出 3 个互不依赖的只读调用请求。
+
+![并行工具调用与依赖关系 DAG 图](../../figures/ch05/fig-05-02-parallel-dag.jpg){#fig-parallel-dag width=94%}
+
+@fig-parallel-dag 展示了并行阶段与依赖串行阶段的典型拓扑：
+
+- **独立只读阶段（并发执行）**：`get_weather`、`query_db_readonly` 和 `read_file` 三者之间没有数据依赖，运行时使用 `asyncio.gather()`（或在同步代码里用线程池）并发发出，整个阶段的总耗时取决于最慢的那个调用 $\max(t_1, t_2, t_3)$，而不是累加 $t_1 + t_2 + t_3$。
+- **结果汇总屏障（Barrier）**：等待本回合全部并行调用结束（或超时失败）后，**按照原始 `tool_calls` 的 ID 一一生成 `ToolMessage`** 回填到消息列表，确保配对完整。
+- **依赖执行阶段（串行执行）**：像 `write_report(inputs)` 这类依赖前序输出结果的动作，或者可能产生写冲突的文件修改操作，**绝不能**在无锁状态下与前置动作盲目并发，而应放到下一回合或显式串行阶段执行。
+
+### 5.4.1 并行调用的三个边界约束
+
+并非所有场景都适合无脑并行，工程上至少需要守住三条底线：
+
+1. **写操作默认串行**：两个并行的 `write_file` 如果恰好指向同一个文件，就会引发竞态覆盖；除非工具调度器实现了基于资源路径的互斥锁，否则默认只对声明为 `read_only=True` 的工具启用并发。
+2. **注意下游连接池上限**：如果模型单回合一次性吐出 15 个 SQL 查询，不加并发信号量（`asyncio.Semaphore`）的直接 `gather` 可能瞬间打满数据库连接池或触发第三方 API 429 限流。
+3. **部分失败不拖垮整体**：如果 3 个并行调用中 2 个成功、1 个超时，绝不能让异常直接跳出 `gather` 丢弃已成功的 2 份结果（使用 `return_exceptions=True`）。应当把 2 份成功结果和 1 份结构化超时错误一并回填给模型，模型往往能直接利用已有结果或只针对失败项发起重试。
+
+## 5.5 错误处理与模型自愈 {#sec-tool-error-handling}
+
+在传统后端编程里，函数遇错通常直接抛出异常中断请求；但在 Agent 系统里，**只要错误是可解释、可恢复的，直接崩溃就是最差的选择**。相反，不同类别的错误应当走完全不同的处理通道。@fig-error-recovery 给出了三分类恢复策略。
+
+![工具错误分类反馈与模型自愈闭环](../../figures/ch05/fig-05-03-error-recovery.jpg){#fig-error-recovery width=94%}
+
+1. **第一类：参数 / Schema 错误（回传模型自愈）**
+   例如缺必填字段、整数传成字符串、日期格式写成 `2026/12/23` 而非 `2026-12-23`、或 SQL 里写错了列名。这类错误**模型自己完全有能力修好**。不要只冷冰冰地返回 `"invalid args"`，而应构造高信息密度的结构化错误：`{"ok": false, "error_type": "validation_error", "message": "字段 date 格式不合法", "expected": "YYYY-MM-DD", "hint": "请检查并修正参数后重试"}`。
+2. **第二类：瞬态外部故障（运行时静默退避重试）**
+   例如网络闪断、DNS 抖动、HTTP `429` 限流或 `503` 服务暂不可用。这类问题**不应该打扰模型的上下文**（既浪费回合数和 Token，又可能误导模型以为工具彻底坏了）。由宿主运行时在本地执行带抖动的指数退避重试（例如 0.5s → 1s → 2s），仅当重试耗尽仍失败时才向模型返回 `external_unavailable` 状态。
+3. **第三类：权限拒绝 / 业务规则拦截（明确告知边界）**
+   例如模型试图执行 `DROP TABLE`、读取工作区外的 `/etc/passwd` 或查询无权限的租户数据。运行时必须硬性阻断，并向模型返回清晰的边界说明（`permission_denied: 仅允许执行单条只读 SELECT 查询`），引导模型换用合法方案或如实向用户报告权限不足，而不是无休止地重试越权操作。
+
+::: {.callout-important title="错误反馈的黄金准则：永远不要裸露堆栈或吞掉原因"}
+既不要把长达 80 行的 Python Traceback 原样倒进模型上下文，也不要简单返回 `null` 或 `""`。好的工具错误返回值应当像给同事写的一句报错便签：**发生了什么、哪个字段/条件出了问题、允许的合法范围是什么、下一步建议怎么改。**
+:::
+
+## 5.6 工具设计原则 {#sec-tool-design-principles}
+
+在长期维护生产级 Agent 工具集的过程中，有六条经验原则被反复证明能大幅提升调用准确率并降低排障成本：
+
+1. **高内聚、按用户意图而非底层表接口封装**：不要把 40 个细碎的 REST CRUD 微接口原封不动暴露给模型（模型很难在 40 个相似工具里选对，而且光 Schema 就吃掉 10,000 Token）。把高频操作聚合为 5–8 个语义清晰的业务工具（如 `search_tickets` 而非拆成 `get_ticket_by_id`、`list_ticket_ids`、`filter_ticket_status`）。
+2. **单一工具职责明确，命名避免歧义**：工具名使用“动词 + 名词”格式（`read_file`、`query_db_readonly`、`get_weather`），避免出现 `process_data`、`do_action`、`run_helper` 这类万能黑洞名。
+3. **输出紧凑且自带元信息**：例如搜索文件返回结果时，如果共命中 240 行而只返回了前 30 行，必须在返回值里显式附带 `"total_matches": 240, "truncated": true, "hint": "请增加关键词缩小范围"`，防止模型把截断结果误认为全部事实。
+4. **副作用分级与默认只读**：凡是可能修改数据、写磁盘或发消息的工具，必须与只读工具严格区分开来，并在实现层提供 `dry_run` 或预览 Diff 能力。
+5. **幂等性设计**：由于网络重试与循环恢复的存在，同一个写工具可能会被意外调用两次。为写操作设计幂等键（`idempotency_key`）或唯一约束，避免重复创建工单或重复写入记录。
+6. **像给新入职实习生写文档一样测工具描述**：把工具 Schema 单独拿出来让一位不看源码的同事读一遍——如果同事不知道什么时候该用、参数该传什么格式，大语言模型大概率也猜不对。
+
+## 5.7 实战：天气查询、数据库只读查询与文件读写工具 {#sec-ch05-practice}
+
+下面实现本章三个可复用的核心代码文件：统一的 **Pydantic 工具定义与校验装饰器（`tool_schema.py`）**，以及包含 **天气查询、只读 SQLite 查询、安全文件读写** 的工具集（`basic_tools.py`）。
+
+### 5.7.1 工具契约封装（`tool_schema.py`）
+
+```python
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, Callable, Type
+from pydantic import BaseModel, ValidationError
+
+
+@dataclass
+class ToolSpec:
+    name: str
+    description: str
+    args_model: Type[BaseModel]
+    func: Callable[..., Any]
+    read_only: bool = True
+
+    def to_openai_schema(self) -> dict[str, Any]:
+        schema = self.args_model.model_json_schema()
+        schema.setdefault("additionalProperties", False)
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": schema,
+            },
+        }
+
+    def invoke(self, raw_arguments: str | dict[str, Any]) -> str:
+        """统一完成 JSON 解析、Pydantic 参数校验、调用执行与结构化错误包装。"""
+        try:
+            payload = (
+                json.loads(raw_arguments or "{}")
+                if isinstance(raw_arguments, str)
+                else raw_arguments
+            )
+        except json.JSONDecodeError as exc:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error_type": "json_parse_error",
+                    "message": f"参数不是合法 JSON：{exc.msg}",
+                    "hint": "请检查引号、逗号与括号是否完整后重试。",
+                },
+                ensure_ascii=False,
+            )
+
+        try:
+            validated = self.args_model.model_validate(payload)
+        except ValidationError as exc:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error_type": "validation_error",
+                    "message": "参数未通过 Schema 校验",
+                    "details": [
+                        {"field": ".".join(map(str, e["loc"])), "issue": e["msg"]}
+                        for e in exc.errors()
+                    ],
+                    "hint": "请根据 details 修正参数类型或必填项。",
+                },
+                ensure_ascii=False,
+            )
+
+        try:
+            result = self.func(validated)
+            return json.dumps({"ok": True, "data": result}, ensure_ascii=False)
+        except PermissionError as exc:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error_type": "permission_denied",
+                    "message": str(exc),
+                },
+                ensure_ascii=False,
+            )
+        except Exception as exc:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error_type": "tool_runtime_error",
+                    "message": f"{type(exc).__name__}: {exc}",
+                },
+                ensure_ascii=False,
+            )
+```
+
+### 5.7.2 三类基础工具实现（`basic_tools.py`）
+
+请特别注意以下实现中的三道内置安全防线：SQL 工具同时使用**连接级只读模式（`mode=ro`）**和**语句级正则守卫**；文件工具严格使用 `is_relative_to()` 杜绝目录穿越漏洞（修复了第 3 章练习提到的兄弟目录前缀绕过问题）；所有返回结果均带结构化状态与截断元信息。
+
+```python
+from __future__ import annotations
+
+import re
+import sqlite3
+from pathlib import Path
+from typing import Literal
+from pydantic import BaseModel, Field
+from tool_schema import ToolSpec
+
+
+# ---------- 工具 1：天气查询（模拟/可替换真实 HTTP API） ----------
+class GetWeatherArgs(BaseModel):
+    city: str = Field(..., min_length=1, max_length=40, description="城市中文或英文名，如 上海")
+    unit: Literal["celsius", "fahrenheit"] = Field(
+        default="celsius", description="温度单位"
+    )
+
+
+_MOCK_WEATHER = {
+    "上海": {"temp_c": 18, "condition": "多云", "humidity": 65},
+    "北京": {"temp_c": 7, "condition": "晴", "humidity": 32},
+    "深圳": {"temp_c": 24, "condition": "小雨", "humidity": 78},
+}
+
+
+def _get_weather_impl(args: GetWeatherArgs) -> dict:
+    city = args.city.strip()
+    record = _MOCK_WEATHER.get(city)
+    if record is None:
+        raise ValueError(
+            f"暂未查询到城市 '{city}' 的数据。支持示例：{', '.join(_MOCK_WEATHER)}"
+        )
+    temp = record["temp_c"] if args.unit == "celsius" else round(record["temp_c"] * 1.8 + 32, 1)
+    return {
+        "city": city,
+        "temperature": temp,
+        "unit": args.unit,
+        "condition": record["condition"],
+        "humidity_pct": record["humidity"],
+    }
+
+
+# ---------- 工具 2：只读 SQLite 查询 ----------
+class QueryDbArgs(BaseModel):
+    sql: str = Field(..., min_length=6, description="单条合法 SQLite SELECT 查询语句")
+    max_rows: int = Field(default=20, ge=1, le=50, description="最多返回行数（1~50）")
+
+
+_FORBIDDEN_SQL = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|ATTACH|DETACH|PRAGMA|VACUUM|REPLACE)\b",
+    re.IGNORECASE,
+)
+
+
+def make_readonly_db_tool(db_path: Path) -> ToolSpec:
+    def _query_impl(args: QueryDbArgs) -> dict:
+        sql = args.sql.strip().rstrip(";")
+        if ";" in sql:
+            raise PermissionError("仅允许执行单条 SQL 语句，禁止分号拼接多语句。")
+        if not sql.lower().startswith(("select", "with")):
+            raise PermissionError("仅允许执行只读 SELECT / WITH 查询。")
+        if _FORBIDDEN_SQL.search(sql):
+            raise PermissionError("检测到潜在写操作或管理指令关键字，已拒绝执行。")
+
+        uri = f"file:{db_path.resolve()}?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=5.0) as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.execute(sql)
+            rows = cur.fetchmany(args.max_rows + 1)
+            truncated = len(rows) > args.max_rows
+            data = [dict(r) for r in rows[: args.max_rows]]
+            return {
+                "row_count": len(data),
+                "truncated": truncated,
+                "rows": data,
+            }
+
+    return ToolSpec(
+        name="query_db_readonly",
+        description="对业务分析 SQLite 数据库执行只读 SELECT 查询，返回最多 50 行记录。",
+        args_model=QueryDbArgs,
+        func=_query_impl,
+        read_only=True,
+    )
+
+
+# ---------- 工具 3：工作区内安全文件读写 ----------
+class ReadFileArgs(BaseModel):
+    path: str = Field(..., description="相对于工作区根目录的文件路径")
+    start_line: int = Field(default=1, ge=1, description="起始行号（从 1 开始）")
+    end_line: int = Field(default=120, ge=1, description="结束行号")
+
+
+class WriteFileArgs(BaseModel):
+    path: str = Field(..., description="相对于工作区根目录的目标文件路径")
+    content: str = Field(..., description="要写入的完整 UTF-8 文本内容")
+    overwrite: bool = Field(default=False, description="目标文件已存在时是否允许覆盖")
+
+
+def make_file_tools(workspace_root: Path) -> list[ToolSpec]:
+    root = workspace_root.resolve()
+
+    def _resolve_safe(rel_path: str) -> Path:
+        target = (root / rel_path).resolve()
+        if not target.is_relative_to(root):
+            raise PermissionError(f"拒绝越界访问工作区外部路径：{rel_path}")
+        return target
+
+    def _read_impl(args: ReadFileArgs) -> dict:
+        target = _resolve_safe(args.path)
+        if not target.is_file():
+            raise FileNotFoundError(f"文件不存在：{args.path}")
+        if args.end_line < args.start_line:
+            raise ValueError("end_line 必须大于等于 start_line")
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        total = len(lines)
+        sliced = lines[args.start_line - 1 : min(args.end_line, args.start_line + 199)]
+        return {
+            "path": args.path,
+            "total_lines": total,
+            "range": [args.start_line, min(args.end_line, total)],
+            "truncated": total > args.end_line,
+            "content": "\n".join(sliced),
+        }
+
+    def _write_impl(args: WriteFileArgs) -> dict:
+        target = _resolve_safe(args.path)
+        if target.exists() and not args.overwrite:
+            raise FileExistsError(
+                f"文件 {args.path} 已存在；若确认覆盖，请显式传入 overwrite=true。"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(args.content, encoding="utf-8")
+        return {
+            "path": args.path,
+            "bytes_written": len(args.content.encode("utf-8")),
+            "overwritten": target.exists(),
+        }
+
+    return [
+        ToolSpec(
+            name="read_file",
+            description="按行号范围读取工作区内文本文件（单次最多返回 200 行）。",
+            args_model=ReadFileArgs,
+            func=_read_impl,
+            read_only=True,
+        ),
+        ToolSpec(
+            name="write_file",
+            description="在工作区内写入 UTF-8 文本文件。若目标已存在默认拒绝覆盖。",
+            args_model=WriteFileArgs,
+            func=_write_impl,
+            read_only=False,
+        ),
+    ]
+
+
+get_weather_tool = ToolSpec(
+    name="get_weather",
+    description="查询指定城市的当前天气、温度与湿度。",
+    args_model=GetWeatherArgs,
+    func=_get_weather_impl,
+    read_only=True,
+)
+```
+
+### 5.7.3 用 `pytest` 验证三类边界
+
+编写单元测试时，建议至少验证五类情况：正常返回 `ok: true`、参数缺失返回 `validation_error`（带字段详情）、SQL 注入分号拼接返回 `permission_denied`、文件工具传入 `../secret.txt` 或兄弟前缀目录被 `is_relative_to()` 拦截、以及 `write_file` 在默认 `overwrite=False` 下拒绝静默覆盖已有文件。
+
+## 5.8 本章小结与练习 {#sec-ch05-summary}
+
+本章从协议视角拆解了工具调用的本质：模型只产出结构化的调用意图，宿主运行时掌握全部验证、权限与执行权。我们通过工程级 JSON Schema 与 Pydantic v2 统一了参数契约；理清了 `assistant(tool_calls)` 与 `ToolMessage(tool_call_id)` 严格配对的生命周期；区分了并行只读阶段与依赖串行阶段的 DAG 调度；建立了参数错误、瞬态故障与权限拒绝的三分类恢复机制；并沉淀了可直接复用的 `tool_schema.py` 与 `basic_tools.py`。
+
+下一章，我们将攻克企业级 Agent 最核心的外部知识接口——**检索增强生成（RAG）与 Agentic RAG**。
+
+::: {.callout-note title="自检与练习" collapse="true"}
+1. **缺陷审查**：仔细阅读 5.7.2 节中 `_write_impl` 函数的最后一行返回值 `"overwritten": target.exists()`。这里藏着一个隐蔽的逻辑 Bug！请你指出来并给出修复写法。
+2. **并行安全性**：假设模型在同一回合返回了 3 个工具调用：`[read_file("a.py"), write_file("a.py", ...), read_file("b.py")]`。运行时如果直接丢进 `asyncio.gather()` 并发执行会发生什么？应当如何调整调度？
+3. **只读 SQL 绕过思考**：`_FORBIDDEN_SQL` 用正则拦截了 `DELETE`、`DROP` 等关键字，但如果某个业务表里正好有一列叫 `updated_at` 或 `created_by`，或者某个字符串字面量里出现了 `"Please drop me a note"`，正则会误伤吗？如果误伤了，底层还有哪道防线在兜底？更严谨的校验方式是什么？
+4. **工具聚合设计**：某 HR 系统有 12 个原子接口（分别按工号、姓名、部门、入职日期查询员工，以及查请假余额、查考勤异常等）。按 5.6 节的工具设计原则，你会把它收敛成哪 2–3 个高内聚工具？
+:::
+
+::: {.callout-tip title="练习解答要点与工程提示" collapse="true"}
+1. **隐藏 Bug 定位**：`target.write_text(...)` 执行之后，文件必然已经存在，所以 `"overwritten": target.exists()` 会**永远返回 `True`**！正确写法是在写入之前先保存状态：`existed = target.exists()`，最终返回 `"overwritten": existed`。
+2. **并行读写冲突**：并发执行 `read_file("a.py")` 与 `write_file("a.py")` 会触发典型的**读写竞态**——可能读到旧内容、半写入内容或新内容。稳妥做法是依据 `read_only` 与目标资源路径做分组调度：先并行执行所有只读工具，再按顺序执行写工具；或者在执行器层为相同文件路径加读写锁（RWLock）。
+3. **正则误伤与 AST 方案**：`\b` 词边界能避免 `updated_at` 误伤，但**依然会误伤**字符串字面量（如 `WHERE note LIKE '%delete%'`）。第一层虽然误伤但好在没有放行写操作；真正的终极防线是 SQLite 连接级的 `mode=ro`（以及生产数据库中配置真正只有 `SELECT` 权限的只读 DB 账号）。如需更精确的语句层校验，应引入 SQL AST 解析器（如 `sqlglot` 或 `sqlparse`）判断语句根节点类型。
+4. **HR 工具收敛示例**：可收敛为 3 个高内聚工具：① `search_employees(query, department?, status?)`（合并按工号/姓名/部门检索，内部智能路由）；② `get_employee_attendance(employee_id, start_date, end_date)`（合并考勤异常与请假明细）；③ `get_leave_balance(employee_id, year?)`。工具数从 12 个骤降至 3 个，Schema Token 节省约 70%，模型选错工具的概率显著下降。
+:::
+
+
+## 5.9 进阶专题：工具注册膨胀、异步并发与跨语言/远程协议预热 {#sec-ch05-advanced}
+
+把第 5 章的基础工具写顺后，当你的 Agent 接入的业务系统从 2 个扩展到 10 个时，新的工程挑战会立刻浮出水面。本节提前剖析三个高频难题，为第 12 章（工具编排与执行）和第 19 章（MCP 生态）做好铺垫。
+
+### 5.9.1 工具数量膨胀的“准确率悬崖”
+
+很多团队在尝试搭建“万能企业助手”时，习惯一口气把公司所有微服务的 API 全部转换成工具 Schema 塞进每一次请求里——CRM 15 个、OA 12 个、Jira 10 个、GitLab 18 个，合计 **55 个工具**。
+
+这样做会立刻触发双重灾难：
+
+1. **固定前缀成本飙升**：平均每个工具 Schema 约占 150–250 Token，55 个工具仅定义就吞掉 **10,000+ Token**，且在每一回合重复发送。
+2. **工具选择准确率骤降**：语义相近的工具（如 `search_docs`、`find_wiki`、`query_knowledge_base`）越多，模型在决策边界上的注意力就越分散，误调率、漏调率和参数张冠李戴的概率呈明显上升。
+
+经验上，单回合直接暴露给模型的工具列表最好控制在 **5–15 个**。当系统能力总数超过这个阈值时，正确的架构演进路线有三条：① 按角色/场景拆分专职子 Agent（第 15 章）；② 合并细粒度接口为高内聚意图工具（5.6 节）；③ 引入动态工具检索与渐进式加载（第 12 章）。
+
+### 5.9.2 从同步工具走向异步并发调度
+
+在 `basic_tools.py` 中，为了保持示例简洁，所有工具都写成了同步函数。但一旦接入真实的 HTTP 天气接口、远端数据库或向量检索服务，网络 IO 等待会成为最大延迟瓶颈。
+
+下面的精简调度器展示了如何在不破坏 `tool_call_id` 配对顺序的前提下，对声明为 `read_only=True` 的调用启用并发，而对写操作保持严格串行：
+
+```python
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from tool_schema import ToolSpec
+
+
+async def dispatch_tool_calls(
+    tool_calls: list[dict[str, Any]],
+    registry: dict[str, ToolSpec],
+    max_concurrency: int = 4,
+) -> list[dict[str, Any]]:
+    """
+    先并发执行所有只读工具（受信号量限流），再串行执行写工具；
+    最终严格按照原始 tool_calls 的顺序返回 ToolMessage 列表。
+    """
+    sem = asyncio.Semaphore(max_concurrency)
+    results_by_id: dict[str, str] = {}
+
+    async def _run_one(tc: dict[str, Any]) -> None:
+        cid = tc["id"]
+        spec = registry.get(tc["name"])
+        if spec is None:
+            results_by_id[cid] = f'{{"ok": false, "error_type": "unknown_tool", "message": "{tc["name"]}"}}'
+            return
+        async with sem:
+            # 对同步函数使用 to_thread 避免阻塞事件循环
+            output = await asyncio.to_thread(spec.invoke, tc["arguments"])
+            results_by_id[cid] = output
+
+    readonly_calls = [tc for tc in tool_calls if registry.get(tc["name"]) and registry[tc["name"]].read_only]
+    write_or_unknown = [tc for tc in tool_calls if tc not in readonly_calls]
+
+    if readonly_calls:
+        await asyncio.gather(*(_run_one(tc) for tc in readonly_calls), return_exceptions=True)
+
+    for tc in write_or_unknown:
+        await _run_one(tc)
+
+    return [
+        {
+            "role": "tool",
+            "tool_call_id": tc["id"],
+            "content": results_by_id.get(tc["id"], '{"ok": false, "error_type": "internal_error"}'),
+        }
+        for tc in tool_calls
+    ]
+```
+
+注意这段代码里三个极其细腻的工程细节：① 用 `asyncio.Semaphore` 限制最大并发，保护下游数据库；② 用 `asyncio.to_thread` 包装同步函数，防止 SQLite 或文件 IO 阻塞异步事件循环；③ **按原始 `tool_calls` 顺序组装返回列表**，哪怕内部是并发乱序完成的。
+
+### 5.9.3 从本地工具到开放协议（MCP）的平滑过渡
+
+本章的 `ToolSpec` 抽象实际上已经悄悄为第 19 章的 **MCP（Model Context Protocol）** 埋好了接口。因为无论是本地 Python 函数还是远端 MCP Server 暴露的工具，在模型和主循环眼中，本质上都只是同一组契约：`name`、`description`、`json_schema` 以及一个接收参数并返回字符串的 `invoke()` 方法。只要保持这层抽象干净，未来你把内部工具迁往独立 MCP 服务时，主循环几乎无需重写。
+
+### 5.9.4 `ToolSpec` 设计自检清单
+
+在向你的生产仓库合入任何新工具之前，花两分钟对照以下五条核对：
+
+1. 工具名是否清晰表达动作与对象，且没有与现有工具产生语义重叠？
+2. `description` 是否明确说明了**适用边界、前置依赖工具与典型禁止操作**？
+3. 是否通过 Pydantic 模型导出了 `additionalProperties: false` 与明确的值域/枚举限制？
+4. 所有可预测的异常（缺参、SQL 越权、文件不存在、结果过长）是否都转换为了结构化 JSON 错误并附带 `hint`？
+5. 副作用标记 `read_only` 是否如实填写，写操作是否具备幂等保护或覆盖前确认机制？
+
+做到这五条，你的工具集就已经跨过了绝大多数“玩具脚本”的门槛，真正具备了可被 Harness 安全调度与长期维护的工程品质。
+
+
+## 5.10 深度拆解：工具调用的协议边缘情况与真实故障复盘 {#sec-ch05-edge-cases}
+
+在开发机上跑通两三个工具只需要一个下午，但在生产环境里让十几个工具每天稳定支撑数万次调用，真正消耗工程师时间的往往是那些教科书极少提及的协议边缘情况与业务故障。本节总结六个最具代表性的实战坑点与根治方案。
+
+### 5.10.1 坑点一：同一回合部分工具调用重复与幂等性灾难
+
+某订单运维 Agent 提供了一个 `create_compensation_ticket(order_id, amount, reason)` 工具，用于给受损客户创建赔付工单。某天上游网关出现一次短暂超时，模型在第一回合实际上已经发出了创建请求且后端数据库已成功落库，但宿主运行时因为 HTTP 读取超时误判为失败并触发了自动重试；更糟糕的是，模型在另一类场景下也偶尔会在同一回合并行生成两条几乎相同的 `create_compensation_ticket` 调用，导致同一笔订单被创建了两张重复赔付工单。
+
+**根治方案（两层幂等护栏）**：
+
+1. **业务语义级幂等键**：不要完全依赖随机生成的 `tool_call_id` 作为幂等键（因为模型重调时一定会生成新的 `tool_call_id`）。应当由后端基于确定性业务指纹（例如 `sha256(f"{order_id}:{reason}:{date}")`）建立数据库唯一约束；若重复命中，直接返回已有工单信息 `{"ok": true, "deduplicated": true, "ticket_id": "TK-1024"}`，既安全又不报错。
+2. **写工具默认禁并发 + 禁自动重试**：对 `read_only=False` 的工具，运行时绝不能在超时后静默重发；超时状态应当返回 `unknown_outcome_timeout`，明确要求模型或人工先调用 `get_ticket_by_order(order_id)` 核实结果是否已经落库，再决定后续动作。
+
+### 5.10.2 坑点二：幻觉工具名与过期 Schema 漂移
+
+在多版本灰度发布期间，一个非常容易被忽视的故障是**缓存会话里的历史 `tool_calls` 与当前注册表不一致**。例如，昨天用户开启了一个长会话，模型在历史记录里成功调用过旧工具 `search_wiki_v1`；今天发版后团队把它重命名成了 `search_knowledge_base`。当用户继续在老会话里追问时，模型顺着上下文里的旧样本模仿出了一个对不存在工具 `search_wiki_v1` 的调用。
+
+**根治方案**：
+
+1. 宿主运行时面对未知工具名时绝不能抛 `KeyError` 崩掉循环，而应返回结构化的可恢复提示：`{"ok": false, "error_type": "unknown_tool", "message": "工具 search_wiki_v1 不存在或已下线", "available_tools": ["search_knowledge_base", "read_file", ...]}`；
+2. 重要工具改名时尽量保留一个版本的兼容别名（Alias），在返回值里附带废弃提示（`deprecated_notice`），逐步引导过渡；
+3. 对确实需要强下线的工具，在恢复历史会话时通过上下文预处理将其旧调用描述映射或标注为历史已归档工具。
+
+### 5.10.3 坑点三：模型“口头承诺调用工具”，但 `tool_calls` 为空
+
+在实际使用中，尤其是部分中小型开源模型或受长对话稀释影响的场景下，经常会出现一种让人哭笑不得的现象：模型在正文里信誓旦旦地回复“好的，我马上为您查询上海今天的天气和订单状态……”，但它的 `finish_reason` 却是 `"stop"`，`tool_calls` 列表完全是空的！结果用户干等半天，什么也没有发生。
+
+**根治方案**：
+
+1. 清晰核查工具描述是否过于晦涩，导致模型在当前语义下置信度不足、不敢发起调用；
+2. 对于**第一步必须执行检索或查询**的确定性节点（例如“故障诊断入口”），不要只依赖 `tool_choice="auto"`，可以显式传入 `tool_choice="required"`（强制至少调用一个工具）或直接指定某一个工具名 `tool_choice={"type": "function", "function": {"name": "search_logs"}}`；
+3. 在评估集里单独监控“**应调未调率（Missed Tool Call Rate）**”，防止切换更便宜模型时出现隐性退化。
+
+### 5.10.4 坑点四：大数字精度丢失与时区/日期歧义
+
+在财务、订单与数据分析工具中，有两个看似微小但后果极重的参数细节：
+
+- **64 位雪花 ID / 大整数精度**：如果把类似 `1847293019283746512` 的订单 ID 定义为 JSON `integer` 经某些前端 JavaScript 环境（`Number.MAX_SAFE_INTEGER = 2^53 - 1`）中转，末尾三位会被悄悄抹成 `000`，导致数据库查无此单。**工程铁律：所有业务 ID（订单号、工单号、用户 ID、雪花 ID）一律在工具 Schema 中定义为 `string`！**
+- **相对日期与时区**：当用户问“查一下昨天的营收”时，模型并不知道服务器此刻处于 UTC 还是东八区（UTC+8）。正确的做法是在工具描述里规定所有时间参数均须采用 **带时区的 ISO 8601 字符串或明确约定业务时区（如 `Asia/Shanghai`）的 `YYYY-MM-DD`**，同时在第 5 层动态上下文里注入当前精确时间与星期几。
+
+### 5.10.5 坑点五：只读 SQL 工具的更严谨防线——从正则走向分层沙箱
+
+5.7 节中 `basic_tools.py` 用了 `mode=ro` 叠加正则关键字拦截。在实际企业生产中，面对 PostgreSQL、MySQL 或 DuckDB 等分析型数据库时，仅靠正则往往还不够应对两类风险：**一是性能炸弹（慢查询拖垮数据库）**，模型写出一个没有任何过滤条件的五表笛卡尔积 `JOIN`，虽然它是纯只读 `SELECT`，却能把线上从库 CPU 打到 100%；**二是敏感列越权读取**，模型虽然没写删库语句，却顺手查出了 `users` 表的 `password_hash`、`phone` 或 `id_card`。
+
+生产级只读数据库工具应当叠加四层防护：
+
+| 防护层 | 具体工程手段 | 拦截的风险类型 |
+| :--- | :--- | :--- |
+| **第 1 层：账号权限隔离** | 独立只读 DB 账号，仅授予脱敏分析视图（View）的 `SELECT` 权限 | 写操作、删库、敏感字段泄露 |
+| **第 2 层：AST 语法树校验** | 用 `sqlglot` 解析 AST，断言仅含单条 `Select` 根节点且仅引用白名单表 | 多语句注入、系统表探测、正则误伤 |
+| **第 3 层：资源与超时熔断** | 数据库会话级设置 `statement_timeout = 3000ms` 与强制 `LIMIT 50` | 慢查询拖死从库、千万行全表拖回爆窗 |
+| **第 4 层：返回值脱敏与体积上限** | 对返回字典执行手机号/密钥掩码，超 16 KB 自动截断并附带 `truncated: true` | PII 泄露、工具结果挤爆上下文 |
+
+### 5.10.6 坑点六：不同模型供应商的 `tool_calls` 协议细微差异
+
+尽管各大模型平台都在向 OpenAI 风格靠拢，但在跨供应商切换时，仍然存在几处容易踩雷的细节：
+
+1. **工具名字符集限制**：部分接口严格要求函数名匹配 `^[a-zA-Z0-9_-]{1,64}$`，不能包含点号 `.`（如 `db.query` 会报 `400`）或中文。因此命名统一采用小写蛇形 `db_query` 最稳妥。
+2. **参数类型严格度**：个别供应商要求 JSON Schema 顶层必须包含 `"properties": {}`（哪怕工具无参），否则直接报错拒绝请求；使用 Pydantic 空模型导出时需检查生成结果。
+3. **单回合多调用的返回格式**：部分平台要求若 `assistant` 返回了 3 个 `tool_calls`，接下来的 3 条 `ToolMessage` 必须按相同顺序紧随其后；我们 5.9.2 节的 `dispatch_tool_calls` 专门保留了按原始 `tool_calls` 顺序组装返回列表的逻辑，正是为了彻底规避这一兼容性隐患。
+
+## 5.11 实战扩展：为 `basic_tools.py` 编写完整的 `pytest` 测试套件 {#sec-ch05-tests}
+
+为了真正贯彻“代码先验证、工具再上线”的工程原则，下面给出一套可直接运行的 `pytest` 单元测试文件（`tests/test_ch05_tools.py`），它不依赖任何外部网络或付费 API，在 0.1 秒内即可把本章工具集的所有正常路径与异常边界全部测透：
+
+```python
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from basic_tools import get_weather_tool, make_readonly_db_tool, make_file_tools
+
+
+def test_weather_success_and_validation_error() -> None:
+    ok_res = json.loads(get_weather_tool.invoke('{"city": "上海", "unit": "celsius"}'))
+    assert ok_res["ok"] is True
+    assert ok_res["data"]["city"] == "上海"
+
+    bad_json = json.loads(get_weather_tool.invoke('{"city": "上海"'))
+    assert bad_json["ok"] is False
+    assert bad_json["error_type"] == "json_parse_error"
+
+    bad_schema = json.loads(get_weather_tool.invoke('{"unit": "kelvin"}'))
+    assert bad_schema["ok"] is False
+    assert bad_schema["error_type"] == "validation_error"
+    fields = {d["field"] for d in bad_schema["details"]}
+    assert "city" in fields
+    assert "unit" in fields
+
+
+def test_readonly_db_blocks_writes_and_multistatements(tmp_path: Path) -> None:
+    db = tmp_path / "sample.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY, status TEXT)")
+        conn.execute("INSERT INTO tickets (status) VALUES ('open'), ('closed')")
+        conn.commit()
+
+    tool = make_readonly_db_tool(db)
+    ok_res = json.loads(tool.invoke({"sql": "SELECT status FROM tickets ORDER BY id"}))
+    assert ok_res["ok"] is True
+    assert ok_res["data"]["row_count"] == 2
+
+    inj = json.loads(tool.invoke({"sql": "SELECT 1; DROP TABLE tickets"}))
+    assert inj["ok"] is False
+    assert inj["error_type"] == "permission_denied"
+
+    upd = json.loads(tool.invoke({"sql": "DELETE FROM tickets WHERE id = 1"}))
+    assert upd["ok"] is False
+    assert upd["error_type"] == "permission_denied"
+
+
+def test_file_tools_sandbox_and_overwrite_guard(tmp_path: Path) -> None:
+    workspace = tmp_path / "work"
+    secret_dir = tmp_path / "work_secret"
+    workspace.mkdir()
+    secret_dir.mkdir()
+    (secret_dir / "key.txt").write_text("TOP_SECRET", encoding="utf-8")
+
+    read_tool, write_tool = make_file_tools(workspace)
+
+    # 兄弟目录前缀绕过防护验证（is_relative_to）
+    esc = json.loads(read_tool.invoke({"path": "../work_secret/key.txt"}))
+    assert esc["ok"] is False
+    assert esc["error_type"] == "permission_denied"
+
+    # 写入新文件成功，重复默认覆盖被拒绝
+    w1 = json.loads(write_tool.invoke({"path": "notes/a.txt", "content": "hello"}))
+    assert w1["ok"] is True
+    w2 = json.loads(write_tool.invoke({"path": "notes/a.txt", "content": "new"}))
+    assert w2["ok"] is False
+    assert w2["error_type"] == "tool_runtime_error"
+
+    # 显式 overwrite=True 覆盖成功
+    w3 = json.loads(
+        write_tool.invoke({"path": "notes/a.txt", "content": "new", "overwrite": True})
+    )
+    assert w3["ok"] is True
+    r1 = json.loads(read_tool.invoke({"path": "notes/a.txt"}))
+    assert r1["ok"] is True
+    assert r1["data"]["content"] == "new"
+```
+
+请注意测试里专门构造了 `work` 与 `work_secret` 两个目录，用来回归验证第 3 章练习提到的兄弟目录前缀绕过漏洞。只要把这组测试挂进 CI，任何未来的路径拼接重构如果误退回 `startswith()`，测试就会在合入主分支前第一时间亮红灯。
+
+## 5.12 从协议层迈向生产工具体系：本章验收标准 {#sec-ch05-checklist}
+
+在结束第二部分关于工具协议的学习、准备迈向第 6 章（RAG）之前，可以用下面这组可验证的验收标准检查自己手中的工具代码：
+
+1. **契约单一事实源**：所有工具的 OpenAI JSON Schema 均由 Pydantic v2 模型自动导出，且无手动维护的双份定义；
+2. **输入全防御**：任何畸形 JSON、缺参、类型错误或多余字段都会转化为带 `field` 与 `hint` 的结构化 `validation_error`，绝不导致进程未捕获异常退出；
+3. **读写与副作用显式分离**：每个 `ToolSpec` 明确标记 `read_only`，写操作具备覆盖保护或幂等键，且不与只读查询盲目并发；
+4. **越界与注入硬拦截**：数据库工具拥有连接级只读约束与单语句限制，文件工具使用 `is_relative_to()` 严格锁死在工作区根目录内；
+5. **输出自带上下文元信息**：所有列表查询与文件读取结果均显式返回 `total` / `truncated` 标识，防止模型把截断视图当成全部数据做出错误推断。
+
+守住这五条协议与契约层底线，后续在第 12 章为其套上动态注册表、并发限流池与指标埋点，以及在第 19 章将其暴露为标准 MCP Server 时，整套系统都会展现出极高的扩展性与工程韧性。
+
+
+## 5.13 进阶实战：带退避重试与结果截断保护的协议适配层 {#sec-ch05-adapter}
+
+在真实项目里，外部 API（天气服务、CRM、内部微服务、日志平台）远比内存字典脆弱。为了把第 5 章的工具协议层直接推向准生产水准，本节进一步剖析两项最常与 `ToolSpec` 配合使用的机制：**指数退避重试封装** 与 **工具返回体体积保护**。
+
+### 5.13.1 指数退避重试（含随机抖动 Jitter）
+
+正如 5.5 节所述，对于 HTTP `429`（限流）、`502`/`503`/`504`（网关暂态异常）或短连接超时，应当由宿主运行时静默消化重试，而不是立刻抛给模型打断思路。下面提供一个通用且简洁的重试包装函数，内置 **Exponential Backoff + Full Jitter**（随机抖动可避免多并发请求在同一毫秒齐刷刷重击下游服务形成“惊群效应”）：
+
+```python
+from __future__ import annotations
+
+import random
+import time
+from typing import Callable, TypeVar
+
+T = TypeVar("T")
+
+
+class TransientToolError(RuntimeError):
+    """表示可通过短暂等待后重试恢复的瞬态外部故障（如 429 / 503 / 闪断）。"""
+
+
+def call_with_backoff(
+    fn: Callable[[], T],
+    max_attempts: int = 3,
+    base_delay_sec: float = 0.4,
+    max_delay_sec: float = 4.0,
+) -> T:
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except TransientToolError as exc:
+            last_exc = exc
+            if attempt >= max_attempts:
+                break
+            cap = min(max_delay_sec, base_delay_sec * (2 ** (attempt - 1)))
+            sleep_sec = random.uniform(cap * 0.5, cap)
+            time.sleep(sleep_sec)
+    assert last_exc is not None
+    raise last_exc
+```
+
+注意一个关键设计约束：**只捕获显式标记的 `TransientToolError`**，绝不能无差别捕获所有 `Exception`！如果某个工具是因为参数非法（`ValueError`）或越权访问（`PermissionError`）失败，重试 3 次不仅毫无意义，还会白白浪费 5 秒延迟并制造更多错误告警日志。
+
+### 5.13.2 工具返回体体积保护与结构化摘要截断
+
+在 `basic_tools.py` 中，我们已经在数据库查询和文件读取内部限制了行数上限。但在面对第三方 HTTP API 或自由文本搜索时，单条记录本身可能就包含几万字符的 JSON 或 Base64 附件。为了从底层守住协议层底线，可以在返回序列化阶段增加一道统一的**字符预算闸门**：
+
+```python
+def truncate_tool_payload(text: str, max_chars: int = 8000) -> str:
+    """当工具序列化结果超出单次安全预算时，保留首尾关键上下文并明确标注截断。"""
+    if len(text) <= max_chars:
+        return text
+    head_len = int(max_chars * 0.65)
+    tail_len = int(max_chars * 0.25)
+    omitted = len(text) - head_len - tail_len
+    return (
+        f"{text[:head_len]}\n"
+        f"...[结果过长，已省略中间 {omitted} 个字符；请缩小查询范围或增加过滤条件]...\n"
+        f"{text[-tail_len:]}"
+    )
+```
+
+之所以采用“**保留 65% 头部 + 保留 25% 尾部**”而不是简单粗暴地只切前 `max_chars` 个字符，是因为在绝大多数研发与业务输出中，最核心的结构信息（表头、文件导入、任务命令）在头部，而最关键的结论与异常堆栈（AssertionError、退出码、统计汇总）往往在尾部。第 11 章将把这一机制进一步升级为“完整输出写入临时文件 + 向模型返回文件路径与局部检索接口”的外部化存储体系。
+
+## 5.14 真实工程案例：某企业研发数据查询工具集的重构前后对比 {#sec-ch05-refactor-case}
+
+某研发效能团队最初为内部 Agent 接了一套直接从 OpenAPI 文档自动生成的工具集，一共暴露了 **28 个接口**。上线两周后，Trace 统计暴露出三个典型顽疾：
+
+1. **工具选择准确率仅 68%**：接口名称充斥着 `get_v2_proj_issue_list_by_filter`、`fetch_issue_detail_ext` 这类历史遗留命名，模型频繁选错接口或漏传隐含的必填 `tenant_id` 参数；
+2. **固定前缀膨胀严重**：28 个自动生成的 JSON Schema 合计吃掉 **6,200+ Token**，哪怕用户只是问一句“昨天有几个 P1 缺陷”，模型也要先读完一大堆用不上的权限管理与导出接口；
+3. **错误处理粗暴**：后端接口直接把 Java 堆栈或 HTML `502` 错误页透传给模型，导致模型误以为“系统彻底崩溃”，直接放弃后续排查。
+
+### 5.14.1 四步重构动作
+
+团队没有换底层模型，仅用三天时间按本章原则完成了工具层重构：
+
+1. **按业务意图合并接口**：把 28 个细碎接口收敛为 **6 个高内聚工具**（`search_issues`、`get_issue_timeline`、`query_sprint_metrics`、`get_service_owner`、`search_docs`、`list_recent_deployments`），固定 Schema Token 直接从 6,200 骤降至 **1,350**（节省 **78%**）；
+2. **将租户与鉴权信息移出模型参数**：`tenant_id`、`operator_id` 等安全上下文由宿主运行时从登录态注入，**绝不**让模型自己填写或猜传，彻底杜绝了跨租户越权隐患；
+3. **统一收敛为 `ToolSpec` + Pydantic 参数约束**：把日期、优先级、状态枚举全部收紧为明确选项，并附上 1 个合法值示例；
+4. **规范化错误映射与截断保护**：把 `429/503` 收进运行时静默重试，把 `400/404` 转成带修复建议的结构化 JSON（如 `"未找到服务 order-svc，相近候选：order-api, order-worker"`），同时拦截超过 8,000 字符的返回体。
+
+### 5.14.2 重构带来的工程收益
+
+同一套 60 条研发数据问答回归集上的复测结果显示：
+
+| 核心指标 | 重构前（28 个直转接口） | 重构后（6 个高内聚 `ToolSpec`） | 变化幅度 |
+| :--- | :---: | :---: | :---: |
+| **首轮工具选对率** | 68.3% | **93.3%** | **+25.0%** |
+| **平均固定 Schema Token** | 6,200 | **1,350** | **-78.2%** |
+| **端到端任务完成率** | 61.7% | **88.3%** | **+26.6%** |
+| **参数校验失败后自愈率** | 34.0% | **86.0%** | **+52.0%** |
+
+这张表直观地证明了一件事：**不要把给后端微服务调用的原始 OpenAPI 文档直接当成给大模型用的工具集。** 面向模型的工具设计本质上是一门“人机（机机）接口设计艺术”，投入三天打磨工具契约带来的收益，往往远胜于花三周反复折腾系统提示词。
+
+## 5.15 工具调用的观测指标与日常运营基线 {#sec-ch05-metrics}
+
+为了在第 12 章正式构建工具可观测性模块之前先建立清晰的数据抓手，建议为每一个 `ToolSpec` 默认记录以下五项基础指标（直接追加进第 3 章 `simple_tracer.py` 的 JSONL 日志即可）：
+
+1. **调用频次（Call Count）**：发现哪些工具高频使用（值得重点优化延迟与缓存），哪些工具长期零调用（应当果断下线以节省前缀 Token）。
+2. **参数校验失败率（Validation Error Rate）**：某个工具的 `validation_error` 如果持续超过 **5%**，通常意味着它的 `description` 写得有歧义，或者某个参数的格式约定过于反直觉，应当第一时间修改 Schema 说明。
+3. **运行时故障率（Runtime Error Rate）与超时率**：区分工具本身的代码 Bug 与上游依赖抖动。
+4. **平均/P95 返回字符数（Payload Size）**：第一时间揪出那个正在悄悄吃爆上下文窗口的“胖工具”。
+5. **自愈成功率（Recovery Rate）**：当某次调用返回 `error_type` 后，模型在下一回合修正参数并成功调用的比例。自愈率偏低说明你的错误提示信息不够具体，模型看完报错依然不知道该怎么改。
+
+至此，我们已经在第二部分前两章打下了最关键的两块底座：**单步提示词与强类型输出契约（第 4 章）**，以及 **受控、可自愈、高内聚的工具调用协议（第 5 章）**。接下来，你将在此基础上学习检索增强生成（第 6 章）、长期记忆系统（第 7 章）、推理与规划（第 8 章）和多模态交互（第 9 章），逐步集齐构建生产级智能体所需的全部核心能力。
+
+
+## 5.16 端到端链路复盘：一次多工具并发与自愈的完整轨迹 {#sec-ch05-trace-walkthrough}
+
+为了把本章讲过的 Schema 校验、并行只读调度、依赖串行执行以及结构化错误自愈串成一个完整画面，下面按时间顺序拆解一个真实复合任务在运行时的全部回合流转。
+
+### 5.16.1 任务目标与可用工具
+
+用户输入目标：“请同时帮我查一下上海和北京当前的天气，顺便统计分析数据库 `tickets` 表中各类状态工单的数量，然后把汇总简报写入 `reports/daily_brief.md`。”
+
+当前注册表暴露了本章构建的四个工具：`get_weather`（只读）、`query_db_readonly`（只读）、`read_file`（只读）和 `write_file`（读写，受工作区隔离与默认防覆盖保护）。
+
+### 5.16.2 三回合完整执行轨迹剖析
+
+**第 1 回合（模型决策：并行发起 3 个无依赖只读调用）**
+
+模型正确识别出“查上海天气”“查北京天气”和“查工单状态分布”三者之间没有数据依赖，于是在单回合 `assistant` 消息中同时输出了 3 个 `tool_calls`：
+
+- `call_01`: `get_weather({"city": "上海", "unit": "celsius"})`
+- `call_02`: `get_weather({"city": "北京", "unit": "celsius"})`
+- `call_03`: `query_db_readonly({"sql": "SELECT status, count(*) AS cnt FROM tickets GROUP BY status", "max_rows": 20})`
+
+运行时调用 `dispatch_tool_calls`（5.9.2 节）。由于三项均为 `read_only=True`，执行器在信号量保护下使用 `asyncio.gather` 并发执行。假设天气接口各耗时 350 毫秒、SQLite 查询耗时 15 毫秒，整个阶段的总墙钟耗时仅约 **360 毫秒**（而非串行累加的 715 毫秒）。随后执行器严格按 `call_01 → call_02 → call_03` 的原始顺序组装三条 `ToolMessage` 回填给模型。
+
+**第 2 回合（模拟常见异常：参数路径误写引发自愈）**
+
+模型拿到全部天气与工单统计后，发起写工具调用 `call_04`: `write_file({"path": "reports/daily_brief.md", "content": "..."})`。假设此时 `reports/daily_brief.md` 已经存在昨日留下的旧版文件，且模型按默认参数没有传入 `overwrite=true`。
+
+`ToolSpec.invoke` 拦截了这次静默覆盖企图，返回结构化错误：`{"ok": false, "error_type": "tool_runtime_error", "message": "文件 reports/daily_brief.md 已存在；若确认覆盖，请显式传入 overwrite=true。"}`。注意，运行时**既没有崩溃，也没有擅自帮模型把文件覆盖掉**，而是把决定权连同清晰提示交还给了策略层。
+
+**第 3 回合（模型决策：修正策略或安全另存）**
+
+看到明确提示后，一个遵循安全准则的模型此时有两种合理收场方式：如果用户目标未授权覆盖旧简报，它会改为写入带日期的新文件名（例如 `reports/daily_brief_20261223.md`）并向用户说明保留了昨日文件；如果用户明确要求覆盖更新，它才会显式带上 `overwrite=true` 重试。随后收到 `{"ok": true, "data": {"path": "...", "bytes_written": 412}}`，循环进入最终答复阶段并输出干净简洁的中文汇总。
+
+### 5.16.3 从本例提炼的三条协议层设计精髓
+
+1. **并行带来的不只是速度，更是回合数压缩**：把 3 次独立查询压进 1 个回合，不仅省下了 2 次模型推理延迟，还少重放了 2 次不断膨胀的历史上下文前缀，同时压低了时间与 Token 成本。
+2. **结构化报错赋予模型“知情纠错”能力**：哪怕没有硬编码“重命名重试”分支，只要工具返回的报错文本清楚说明了原因和合法选项，现代模型就能自己走出合理且安全的补救路径。
+3. **显式写意图防止静默数据灾难**：通过把 `overwrite` 默认设为 `False`，哪怕模型发生幻觉误传了一个核心配置文件的路径（如 `config.py`），已有文件也会被第一道防线稳稳保住——这正是工程化工具与玩具脚本最本质的差别。
+
+### 5.16.4 延伸思考：何时把“模型直调”升级为“带审批的工具网关”
+
+本章实现的 `ToolSpec` 已经具备了很好的本地校验与隔离能力。但在企业多团队协作场景里，一旦某个工具开始涉及**外部资金、生产配置变更、批量群发通知或跨系统写权限**，仅靠 `overwrite=False` 还远远不够。你需要在工具执行之前再插入一层统一的“风险策略拦截与人工审批闸门”。这正是本书第三部分 **第 12 章（工具编排与执行）** 与 **第 13 章（权限、沙箱与安全边界）** 将在迷你 Coding Agent Harness 中亲手实现的重头戏。
+
+
+## 5.17 常见问题速查与生产上线前十条检查单 {#sec-ch05-faq}
+
+为了方便你在日常开发工具集成时随时对照排查，下表汇总了协议层最常出现的六类报错与修复路径：
+
+| 报错现象 | 典型根因 | 首选修复手段 |
+| :--- | :--- | :--- |
+| **`tool_calls` 参数为空 `{}`** | 描述过于笼统，或必填字段未在 `required` 中声明 | 补齐 `required` 数组并在 `description` 中给出示例 |
+| **连续 3 轮调用同一工具无进展** | 返回值缺少“未找到/已截断”等清晰状态信号 | 在返回值中显式包含 `truncated`、`total` 与 `hint` |
+| **`400` 报 `messages` 顺序非法** | 截断或回滚时拆散了 `assistant(tool_calls)` 与 `ToolMessage` | 按调用组原子保留或成对删除 |
+| **多工具并发打满连接池** | 未加 `Semaphore` 直接对大量并行调用执行 `gather` | 限制 `max_concurrency` 并配置超时 |
+| **ID 字段末尾变 `000`** | 将 64 位整数 ID 声明为 `integer` 经 JS 网关损失精度 | 所有业务 ID 一律改用 `string` |
+| **写操作重复落库** | 超时后运行时自动重发写请求 | 写工具禁自动重试并引入业务幂等键 |
+
+### 5.17.1 工具集上线前十条检查单
+
+在把任何新工具或工具集正式合入生产 Agent 注册表之前，逐项确认：
+
+1. 工具名符合 `^[a-zA-Z0-9_-]{1,64}$` 规范且无语义重叠。
+2. Schema 由 Pydantic v2 单一事实源自动生成，并显式设置 `additionalProperties: false`。
+3. 租户 ID、操作人 ID、密钥等安全上下文由运行时注入，不暴露给模型参数。
+4. 明确填写 `read_only` 标记，写操作默认不与其它工具盲目并发。
+5. 数据库查询拥有只读账号隔离与行数/超时上限；文件操作使用 `is_relative_to()` 锁死根目录。
+6. 参数错误返回字段路径与合法格式示例，瞬态外部故障由运行时带抖动退避重试。
+7. 所有返回体经过体积保护（超阈值首尾截断并附带提示）。
+8. 写操作支持幂等键或显式 `overwrite=true` 确认，杜绝静默覆盖。
+9. 至少编写 3 条离线 `pytest` 用例覆盖正常路径、参数异常与越界拦截。
+10. 在 Tracer 中完整记录调用耗时、错误分类、返回体大小与模型自愈结果。
+
+
+### 5.17.2 给工具编写“对模型友好”的返回格式规范
+
+很多人花大力气优化工具入参 Schema，却随手把后端对象直接 `json.dumps()` 返回给模型。实际线上调优表明，**返回值的可读性与紧凑度对下一回合决策准确率的影响毫不逊色于入参设计**：
+
+- **剔除无关技术字段**：如数据库内部的 `row_version`、`created_by_uuid`、`is_deleted: false` 和冗长空数组 `[]`，只保留模型推理真正需要消费的业务字段。
+- **把枚举码翻译为可读文本**：与其返回 `{"status": 3}` 让模型猜 `3` 代表什么，不如直接返回 `{"status": "pending_approval"}`，从源头上消除状态误读。
+- **用明确字段传递分页与下一步动作**：当查询结果超过单页上限时，附带 `"has_more": true, "next_cursor": "..."`，让模型无需盲目猜测页码或重复拉取同一批数据。

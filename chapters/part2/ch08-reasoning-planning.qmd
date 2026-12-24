@@ -1,0 +1,987 @@
+# 第8章 推理与规划 {#sec-reasoning-planning}
+
+::: {.callout-tip title="本章学习目标"}
+学完本章后，你将能够：
+
+1. 准确区分提示词级推理（CoT、Self-Consistency）与原生推理模型（Thinking Tokens、Interleaved Thinking）的机制差异与适用边界。
+2. 从零实现带死循环熔断、重复调用检测与预算守卫的 ReAct 循环（`react_loop.py`）。
+3. 设计并实现支持 DAG 依赖调度、失败局部重试与动态重规划的 Plan-and-Execute 引擎（`plan_execute.py`）。
+4. 辨析 Reflection（反思）的有效前提与“自嗨式回音室”陷阱，知道何时必须引入外部确定性验证器。
+5. 量化评估树搜索推理（ToT、MCTS、Beam Search）的 Token 成本与成功率收益曲线，并据此做出合理的推理架构选型。
+:::
+
+前几章我们分别给 Agent 装上了可靠的协议输出（第 4 章）、结构化的工具调用（第 5 章）、企业级外部知识检索（第 6 章）以及跨会话长期记忆（第 7 章）。但仅拥有这些零件，系统充其量还只是一个“手脚齐全、记忆不错，却只会按单步指令反射弧行事的执行器”。一旦面对需要拆解子目标、权衡约束、验证假设并在碰壁后改换路线的复杂任务——例如“调查上周支付网关 P99 延迟翻倍的根因并给出可回滚修复方案”，或者“跨五份竞品财报做三维度指标对比并生成验证后的结论报告”——模型能否稳定地**思考、规划、执行、观察并自我纠错**，就成了决定 Agent 成败的核心分水岭。
+
+本章聚焦 Agent 的“大脑中枢”——推理与规划。我们将先沿技术演进脉络拆解推理能力的跃迁（从 CoT 到原生 Reasoning Model 与交替思考），随后深入剖析工程界最常用的四大编排范式（ReAct、Plan-and-Execute、Reflection 与 Search-based Reasoning），给出可直接复用的 Python 核心模块，并用真实生产案例复盘那些最容易让推理链路烧钱却跑偏的工程故障。
+
+## 8.1 从提示词思维链到原生推理模型 {#sec-reasoning-evolution}
+
+过去三年里，大语言模型的推理范式经历了一次从“外部 Prompt 技巧”到“模型原生测试时计算（Test-Time Compute）”的根本转向。如图 @fig-reasoning-evolution 所示，这一演进大致可以分为四个清晰阶段。
+
+![大模型推理能力演进与测试时计算分配机制示意图](../../figures/ch08/fig-08-01-reasoning-evolution.jpg){#fig-reasoning-evolution width="100%"}
+
+### 8.1.1 提示词级推理：CoT 与 Self-Consistency
+
+最早的突破来自 **Chain-of-Thought（CoT，思维链）**：研究人员发现，与其强迫模型在下一个 Token 直接吐出最终数字或结论，不如通过少量示范或一句“让我们一步一步思考”，引导模型先把中间推导步骤写进输出序列。从 Transformer 的计算视角看，这相当于用**自回归生成的 Token 序列充当了临时的草稿纸（Scratchpad）**——每生成一个中间步骤，后续注意力层都能把先前计算出的局部状态重新纳入视野，从而在有限的网络深度下完成了多步串行计算。
+
+紧随其后的是 **Self-Consistency（自洽性采样）**：既然单条思维链可能因为某个采样节点的微小误差走向歧途，那就用较高温度并行采样 $k$ 条独立推理路径（例如 $k=5$ 或 $k=9$），抽取各自最终结论后执行多数表决（Majority Voting）。在数学、逻辑和单选题这类有清晰离散答案的任务上，Self-Consistency 往往能带来显著的准确率跃升；但在开放式代码编写或工具调用场景里，它的缺陷同样刺眼——你无法对“五份不同的代码补丁”直接做简单投票，而且 Token 成本直接乘以 $k$。
+
+### 8.1.2 原生推理模型：Thinking Tokens 与强化学习内化
+
+提示词级 CoT 本质上是在“模仿人类写出的解题步骤”，模型并没有被系统性地训练过如何**回溯（Backtrack）、自我质疑（Self-Verification）和策略试错**。新一代原生推理模型（Reasoning Models）通过大规模带可验证奖励的强化学习（RLVR，如代码单测通过、数学答案匹配），直接把“拆解→验证→发现错误→推翻重来→得出结论”的搜索行为内化进了模型权重之中。
+
+在 API 协议层，这体现为两类截然不同的 Token：
+- **Thinking Tokens（思考 Token）**：模型在内部草稿区生成的推理过程。它们通常与最终面向用户的正文输出（Content Tokens）隔离，既不直接污染给用户看的结果，也不必全部回传进后续轮次的历史上下文（取决于厂商协议与是否开启交替思考）。
+- **Visible Output Tokens（可见输出 Token）**：经过内部核验后向用户或下游系统呈现的结论、计划或工具调用指令。
+
+### 8.1.3 Interleaved Thinking（交替思考）为何是 Agent 的关键拐点
+
+早期的推理模型往往只在回合最开始“闷头想一大段”，然后一次性输出全部动作。这对纯数学题很有效，但放到多步工具调用的 Agent 场景就非常别扭：工具返回的真实世界数据充满了意外（文件不存在、API 超时、日志里出现了意料之外的报错码），在拿到工具返回值之前，“空想十步”毫无意义。
+
+**Interleaved Thinking（交替思考）** 打破了这种割裂，允许模型在**每一次工具调用返回 `Observation` 之后，都重新进入一次 Thinking 阶段**：先消化刚才观察到的新证据，检查它是否推翻了原有假设，再决定下一步是继续深入查证、修正参数重试，还是直接收口回答。在工程上，这意味着我们必须把推理预算（`thinking_budget`）从“单次问答总预算”精细拆解为“单步思考上限 + 全局任务总预算”两级控制。
+
+| 推理范式 | 思考发生时机 | 是否支持回溯与自我验证 | 对外部工具反馈的响应 | 典型 Token 放大倍数 | 适用任务特征 |
+|---|---|---|---|---|---|
+| **Direct Answer** | 无显式推理 | 否 | 弱 | 1× | 分类、简单抽取、固定改写 |
+| **Prompt CoT** | 最终输出前 | 弱（易一路错到底） | 需靠外部编排 | 2× ~ 4× | 常规业务规则判断、轻量说明 |
+| **Self-Consistency** | 多条并行路径 | 中（靠多数投票去噪） | 差（难投票合并工具动作） | 5× ~ 15× | 离线高价值单选/数学/打分任务 |
+| **Native Reasoning（单段思考）** | 回合开始前一次性思考 | 强（RL 内化回溯） | 中 | 4× ~ 20× | 算法题、架构设计方案、复杂 SQL 编写 |
+| **Interleaved Thinking（交替思考）** | 每次 `Observation` 返回后 | 极强（证据驱动纠偏） | 极强 | 6× ~ 30× | 长程排障、代码重构、多源研究 Agent |
+
+::: {.callout-important title="不要把所有步骤都交给高强度思考"}
+在工程落地中最昂贵的误区，是给简单的“格式转换”“读取文件内容”或“把 JSON 渲染成 Markdown”也开满 `thinking_budget`。一个高效的 Agent 往往采用**路由分层**：由低延迟、低成本的快速模型负责常规参数提取与摘要压缩，仅在初始规划、异常诊断、方案权衡与最终核验节点开启高强度推理。第 23 章还会进一步展开成本与延迟的精细算账方法。
+:::
+
+## 8.2 ReAct：推理与行动交织的基础循环 {#sec-react}
+
+如果说第 3 章的最小 Agent 跑通了 `LLM → Tool → LLM` 的物理管道，那么 **ReAct（Reasoning + Acting）** 就是给这条管道装上了“边想边做”的认知节奏。如图 @fig-react-loop 所示，每一次循环迭代都严格遵循 `Thought → Action → Observation` 的交替节拍：模型先结合目标与已有观察写下当前判断与意图（Thought），再发出单个或并行一批工具调用（Action），执行层返回真实世界的结果或报错信息（Observation），随后再进入下一轮判断，直至产出终态答案或触碰熔断边界。
+
+![ReAct 推理与行动交织循环及死循环熔断机制图](../../figures/ch08/fig-08-02-react-loop.jpg){#fig-react-loop width="100%"}
+
+### 8.2.1 为什么“先写 Thought 再调 Tool”能提升成功率
+
+即便现代大模型已经具备原生 Function Calling（第 5 章），在需要多步探索的任务里，让模型在发出工具调用前先生成一小段显式思考（或者启用原生交替思考）依然能带来肉眼可见的稳定性收益。原因有三点：
+
+1. **抑制盲目试探**：没有思考缓冲时，模型很容易直接复制用户问句里的模糊词汇去搜知识库或查数据库；显式 Thought 逼着模型先把“我要验证哪个假设、缺哪两个字段”梳理清楚，工具参数质量更高。
+2. **显式记录状态进度**：在十轮以上的排查过程中，Thought 充当了轻量级工作日志（Working Notes），提醒模型“我已经排除 A 服务超时，下一步必须核查 B 数据库连接池”。
+3. **异常归因与策略切换**：当某次工具调用返回空结果或 `PermissionDenied` 时，Thought 会强迫模型反思“是不是筛选条件太窄了，应该放宽时间范围”，而不是机械地原样再调一遍。
+
+### 8.2.2 生产环境中 ReAct 最常见的四种失控模式
+
+Demo 里的 ReAct 跑三轮就得出答案，生产里的 ReAct 却经常在深夜把几百万 Token 悄悄烧光。下面是工程复盘中出现频率最高的四种失控形态：
+
+| 失控模式 | 典型表象 | 根本原因 | 确定性工程护栏 |
+|---|---|---|---|
+| **鬼打墙死循环（Spin Loop）** | 连续 4 次用完全相同（或高度相似）的参数调用同一个报错工具 | 模型缺乏明确的“连续失败即换路/退出”信号，且对历史报错产生局部惯性 | 对 `(tool_name, canonical_args)` 做哈希计数；同参连续出现 ≥ 2 次立即注入强制警告，≥ 3 次硬熔断 |
+| **假装已执行（Hallucinated Observation）** | 在文本里自己编造 `Observation: {"status": "ok"}`，根本没发真实工具请求 | 早年纯文本拼接式 ReAct 的固有通病；或系统未严格区分助手文本与工具回包角色 | 全面采用结构化原生 Tool Calling 协议，严禁在 User/System 文本里解析自定义标签伪造观察 |
+| **过早放弃/收口（Premature Stopping）** | 第一次检索没命中，立刻回复“未找到相关资料”结束任务 | 缺乏“至少换一种查询方式复核一次”的策略约束，或工具错误信息过于敷衍 | 工具返回空时附上可操作建议（如“可尝试放宽日期或去掉 `doc_type` 过滤”） |
+| **目标漂移（Goal Drift）** | 排查线上接口报错时顺手花 8 轮去分析无关历史日志，彻底忘记回答用户最初的问题 | `Observation` 噪声过大（如直接倾倒 2 万字符原始日志）淹没了初始 `User Query` | 对长工具输出做截断与摘要（第 11 章），并在每步循环护栏里附带当前剩余步数与核心目标锚点 |
+
+### 8.2.3 实战：带死循环熔断与预算守卫的 `react_loop.py`
+
+下面的代码实现了一个不依赖重型框架、可直接集成进你自研 Agent 引擎的 ReAct 控制器。它内置了四道硬护栏：**最大步数上限（`max_steps`）、累计 Token 预算上限（`max_total_tokens`）、同参重复调用指纹检测（`canonical_call_key`）以及连续报错强制降级收口**。
+
+```python
+import hashlib
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Literal, Optional
+
+
+@dataclass
+class ToolSpec:
+    """工具注册条目。"""
+    name: str
+    description: str
+    handler: Callable[[Dict[str, Any]], str]
+
+
+@dataclass
+class StepDecision:
+    """单步推理模型返回的标准化决策。"""
+    thought: str
+    action_name: Optional[str] = None
+    action_args: Optional[Dict[str, Any]] = None
+    final_answer: Optional[str] = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+
+@dataclass
+class ReactTraceStep:
+    """单步执行轨迹记录，用于可观测性与回放审计。"""
+    step: int
+    thought: str
+    action_name: Optional[str]
+    action_args: Optional[Dict[str, Any]]
+    observation: Optional[str]
+    status: Literal["tool_ok", "tool_error", "repeat_blocked", "final"]
+
+
+@dataclass
+class ReactResult:
+    """ReAct 循环最终输出。"""
+    status: Literal["completed", "max_steps", "budget_exceeded", "loop_broken"]
+    answer: str
+    total_tokens: int
+    steps: List[ReactTraceStep] = field(default_factory=list)
+
+
+def canonical_call_key(tool_name: str, args: Dict[str, Any]) -> str:
+    """生成工具调用的稳定规范化指纹，忽略字典键顺序差异。"""
+    payload = json.dumps(
+        {"tool": tool_name, "args": args},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+class ReactRunner:
+    """带预算守卫、重复检测与错误收敛的生产级 ReAct 控制器。"""
+
+    def __init__(
+        self,
+        llm_step_fn: Callable[[str, List[Dict[str, Any]], str], StepDecision],
+        tools: List[ToolSpec],
+        max_steps: int = 10,
+        max_total_tokens: int = 40_000,
+        max_same_call: int = 2,
+        max_consecutive_errors: int = 3,
+        max_observation_chars: int = 3_000,
+    ) -> None:
+        self.llm_step_fn = llm_step_fn
+        self.tools = {t.name: t for t in tools}
+        self.max_steps = max_steps
+        self.max_total_tokens = max_total_tokens
+        self.max_same_call = max_same_call
+        self.max_consecutive_errors = max_consecutive_errors
+        self.max_observation_chars = max_observation_chars
+
+    def _truncate_obs(self, obs: str) -> str:
+        if len(obs) <= self.max_observation_chars:
+            return obs
+        head = obs[: self.max_observation_chars - 120]
+        return f"{head}\n...[已截断：原始长度 {len(obs)} 字符，请使用更精确的过滤条件查询]..."
+
+    def run(self, user_goal: str) -> ReactResult:
+        history: List[Dict[str, Any]] = []
+        trace: List[ReactTraceStep] = []
+        call_counts: Dict[str, int] = {}
+        total_tokens = 0
+        consecutive_errors = 0
+        guardrail_note = ""
+
+        for step_idx in range(1, self.max_steps + 1):
+            remaining = self.max_steps - step_idx + 1
+            hint = (
+                f"剩余可用步数：{remaining}/{self.max_steps}；"
+                f"已消耗 Token：{total_tokens}/{self.max_total_tokens}。"
+            )
+            if guardrail_note:
+                hint = f"{hint} 系统提示：{guardrail_note}"
+                guardrail_note = ""
+
+            decision = self.llm_step_fn(user_goal, history, hint)
+            total_tokens += decision.prompt_tokens + decision.completion_tokens
+
+            if total_tokens > self.max_total_tokens:
+                return ReactResult(
+                    status="budget_exceeded",
+                    answer=decision.final_answer or "已达到本次任务 Token 预算上限，以上为已获取的阶段性结论。",
+                    total_tokens=total_tokens,
+                    steps=trace,
+                )
+
+            if decision.final_answer is not None or decision.action_name is None:
+                answer = decision.final_answer or "任务已结束，但未生成明确答复。"
+                trace.append(ReactTraceStep(step_idx, decision.thought, None, None, None, "final"))
+                return ReactResult(status="completed", answer=answer, total_tokens=total_tokens, steps=trace)
+
+            tool_name = decision.action_name
+            tool_args = decision.action_args or {}
+            fp = canonical_call_key(tool_name, tool_args)
+            call_counts[fp] = call_counts.get(fp, 0) + 1
+
+            if call_counts[fp] > self.max_same_call:
+                obs = (
+                    f"[GUARDRAIL_BLOCK] 检测到你已用完全相同的参数调用 `{tool_name}` 超过 "
+                    f"{self.max_same_call} 次。禁止继续重复调用，请更换思路/参数，或基于现有信息直接总结。"
+                )
+                trace.append(ReactTraceStep(step_idx, decision.thought, tool_name, tool_args, obs, "repeat_blocked"))
+                history.append({"thought": decision.thought, "action": tool_name, "args": tool_args, "observation": obs})
+                consecutive_errors += 1
+                if consecutive_errors >= self.max_consecutive_errors:
+                    return ReactResult(
+                        status="loop_broken",
+                        answer="检测到连续重复或无效工具调用，已触发安全熔断，请缩小问题范围后重试。",
+                        total_tokens=total_tokens,
+                        steps=trace,
+                    )
+                guardrail_note = "上一轮因重复调用被拦截，请务必切换策略。"
+                continue
+
+            tool = self.tools.get(tool_name)
+            if tool is None:
+                obs = f"[TOOL_ERROR] 未知工具 `{tool_name}`。可用工具：{list(self.tools.keys())}"
+                status: Literal["tool_ok", "tool_error"] = "tool_error"
+                consecutive_errors += 1
+            else:
+                try:
+                    raw_obs = tool.handler(tool_args)
+                    obs = self._truncate_obs(str(raw_obs))
+                    status = "tool_ok"
+                    consecutive_errors = 0
+                except Exception as exc:  # noqa: BLE001
+                    obs = f"[TOOL_ERROR] 工具 `{tool_name}` 执行异常：{type(exc).__name__}: {exc}"
+                    status = "tool_error"
+                    consecutive_errors += 1
+
+            trace.append(ReactTraceStep(step_idx, decision.thought, tool_name, tool_args, obs, status))
+            history.append({"thought": decision.thought, "action": tool_name, "args": tool_args, "observation": obs})
+
+            if consecutive_errors >= self.max_consecutive_errors:
+                guardrail_note = "已连续多次工具报错，请不要盲目重试，先基于已有信息说明卡点。"
+
+        return ReactResult(
+            status="max_steps",
+            answer="已达到最大执行步数上限，任务未完全收敛，请检查中间轨迹。",
+            total_tokens=total_tokens,
+            steps=trace,
+        )
+```
+
+仔细看 `ReactRunner` 里的一个小设计：当 `total_tokens > self.max_total_tokens` 或 `call_counts[fp] > self.max_same_call` 时，系统并没有简单抛出一个裸异常让前端白屏，而是返回带有清晰终态 `status` 与阶段性上下文的 `ReactResult`。在生产体验里，**“有边界地优雅失败并交出已核实线索”**，永远比“卡死转圈 60 秒后报 500”强得多。
+
+## 8.3 Plan-and-Execute：先全局拆解，再分步落实 {#sec-plan-execute}
+
+ReAct 擅长“边走边看”的探索性任务，但面对步骤超过 6 步、彼此之间存在清晰依赖关系、且需要全局一致性的复杂工程任务时，纯 ReAct 往往会显得**视野狭隘**——它走一步看一步，经常干到第 7 步才发现前面第 2 步拉的数据口径和第 5 步对不上，或者把本可以并行执行的四个查询串行跑了四遍，延迟翻了几倍。
+
+**Plan-and-Execute（规划与执行分离）** 范式正是为了弥补 ReAct 的短板而诞生的，其整体结构如图 @fig-plan-execute 所示。它将控制流拆解为三个职责正交的阶段：
+
+1. **Planner（规划器，通常用强推理模型）**：通读用户目标与可用能力清单，产出一张结构化的有向无环图（DAG）任务计划。每个子任务节点明确包含 `task_id`、`goal`、`depends_on`、`expected_output` 与 `acceptance_check`。
+2. **Executor（执行器，通常用快/低成本模型或子 ReAct 循环）**：按拓扑分层逐批执行**前置依赖已全部满足**的节点。同一层内互不依赖的节点可以 `asyncio.gather` 并发执行，显著压降端到端延迟。
+3. **Replanner / Verifier（核验与动态重规划器）**：每完成一批节点或某个节点失败后，对照验收标准检查阶段产物。如果一切顺利，继续推进下一层；如果某节点返回了推翻原假设的新事实（例如“目标表不存在，数据已迁移至归档库”），就只对**尚未执行的下游子图**做局部重规划，保留已完成节点的成果。
+
+![Plan-and-Execute 分层 DAG 规划执行与动态重规划架构图](../../figures/ch08/fig-08-03-plan-execute.jpg){#fig-plan-execute width="100%"}
+
+### 8.3.1 ReAct 与 Plan-and-Execute 的选型对照
+
+在真实的 Agent 架构里，这两种范式从来不是非此即彼的二选一，而是经常以**“外层 Plan-and-Execute 管全局 DAG，内层单节点用短步数 ReAct 跑探索”**的混合形态出现。
+
+| 维度 | 纯 ReAct | Plan-and-Execute | 混合架构（Plan DAG + 节点短 ReAct） |
+|---|---|---|---|
+| **全局视野与完整性** | 弱（易遗漏子目标） | 强（先列出完整清单） | 强 |
+| **应对未知报错的灵活性** | 极强（随时拐弯） | 弱（死板执行旧计划容易翻车） | 强（局部重试 + 下游重规划） |
+| **并行提速潜力** | 低（默认串行步进） | 高（同层 DAG 节点可并发） | 高 |
+| **成本控制能力** | 中（步数难预估） | 高（Planner 用贵模型，Executor 用便宜模型） | 最优（把好钢用在刀刃上） |
+| **典型适用场景** | 单点排障、快问快查、不确定性极高的网页探索 | 固定流程报告生成、多数据源对齐、批量迁移任务 | 企业级研究报告、复杂代码重构、多系统交付 |
+
+### 8.3.2 实战：支持 DAG 依赖与动态重规划的 `plan_execute.py`
+
+下面是一份可直接运行的 `plan_execute.py` 核心引擎，包含拓扑分层解析（含环检测）、同层节点执行、失败重试以及局部下游重规划钩子：
+
+```python
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Literal, Optional, Set
+
+
+TaskStatus = Literal["pending", "running", "done", "failed", "skipped"]
+
+
+@dataclass
+class PlanNode:
+    """DAG 任务计划中的单个可执行节点。"""
+    task_id: str
+    goal: str
+    depends_on: List[str] = field(default_factory=list)
+    expected_output: str = ""
+    status: TaskStatus = "pending"
+    result: str = ""
+    error: str = ""
+    attempts: int = 0
+    max_attempts: int = 2
+
+
+class PlanCycleError(ValueError):
+    """任务依赖图中存在循环依赖时抛出。"""
+
+
+def topo_layers(nodes: Dict[str, PlanNode]) -> List[List[str]]:
+    """计算有向无环图的拓扑分层；同层节点可并行执行。"""
+    indegree: Dict[str, int] = {nid: 0 for nid in nodes}
+    children: Dict[str, List[str]] = {nid: [] for nid in nodes}
+
+    for nid, node in nodes.items():
+        for dep in node.depends_on:
+            if dep not in nodes:
+                raise ValueError(f"节点 `{nid}` 引用了不存在的依赖 `{dep}`")
+            indegree[nid] += 1
+            children[dep].append(nid)
+
+    queue = deque(sorted(nid for nid, deg in indegree.items() if deg == 0))
+    layers: List[List[str]] = []
+    visited = 0
+
+    while queue:
+        current_layer = list(queue)
+        queue.clear()
+        layers.append(current_layer)
+        for nid in current_layer:
+            visited += 1
+            for ch in sorted(children[nid]):
+                indegree[ch] -= 1
+                if indegree[ch] == 0:
+                    queue.append(ch)
+
+    if visited != len(nodes):
+        raise PlanCycleError("任务计划 DAG 中检测到循环依赖，拒绝执行")
+    return layers
+
+
+class PlanAndExecuteEngine:
+    """支持拓扑分层、失败局部重试与动态重规划的轻量引擎。"""
+
+    def __init__(
+        self,
+        planner_fn: Callable[[str], List[PlanNode]],
+        executor_fn: Callable[[PlanNode, Dict[str, str]], str],
+        replanner_fn: Optional[Callable[[str, Dict[str, PlanNode], PlanNode], Optional[List[PlanNode]]]] = None,
+        synthesizer_fn: Optional[Callable[[str, Dict[str, PlanNode]], str]] = None,
+        max_replans: int = 2,
+    ) -> None:
+        self.planner_fn = planner_fn
+        self.executor_fn = executor_fn
+        self.replanner_fn = replanner_fn
+        self.synthesizer_fn = synthesizer_fn
+        self.max_replans = max_replans
+
+    def _ready_nodes(self, nodes: Dict[str, PlanNode]) -> List[PlanNode]:
+        ready: List[PlanNode] = []
+        for node in nodes.values():
+            if node.status != "pending":
+                continue
+            if all(nodes[d].status == "done" for d in node.depends_on):
+                ready.append(node)
+        return ready
+
+    def _mark_downstream_skipped(self, nodes: Dict[str, PlanNode], failed_id: str) -> None:
+        visited: Set[str] = set()
+        stack = [failed_id]
+        while stack:
+            cur = stack.pop()
+            for nid, node in nodes.items():
+                if cur in node.depends_on and nid not in visited and node.status == "pending":
+                    node.status = "skipped"
+                    node.error = f"前置依赖 `{failed_id}` 失败，跳过执行"
+                    visited.add(nid)
+                    stack.append(nid)
+
+    def run(self, user_goal: str) -> Dict[str, object]:
+        nodes: Dict[str, PlanNode] = {n.task_id: n for n in self.planner_fn(user_goal)}
+        topo_layers(nodes)  # 启动前先做一次静态无环校验
+        replan_count = 0
+
+        while True:
+            ready = self._ready_nodes(nodes)
+            if not ready:
+                break
+
+            for node in ready:
+                dep_outputs = {d: nodes[d].result for d in node.depends_on}
+                node.status = "running"
+                success = False
+                while node.attempts < node.max_attempts and not success:
+                    node.attempts += 1
+                    try:
+                        node.result = self.executor_fn(node, dep_outputs)
+                        node.status = "done"
+                        node.error = ""
+                        success = True
+                    except Exception as exc:  # noqa: BLE001
+                        node.error = f"{type(exc).__name__}: {exc}"
+
+                if not success:
+                    node.status = "failed"
+                    updated_plan: Optional[List[PlanNode]] = None
+                    if self.replanner_fn is not None and replan_count < self.max_replans:
+                        updated_plan = self.replanner_fn(user_goal, nodes, node)
+                    if updated_plan:
+                        replan_count += 1
+                        # 保留已完成节点，仅替换待执行的子图
+                        done_nodes = {nid: n for nid, n in nodes.items() if n.status == "done"}
+                        for new_n in updated_plan:
+                            if new_n.task_id not in done_nodes:
+                                done_nodes[new_n.task_id] = new_n
+                        topo_layers(done_nodes)
+                        nodes = done_nodes
+                        break
+                    self._mark_downstream_skipped(nodes, node.task_id)
+
+        final_summary = (
+            self.synthesizer_fn(user_goal, nodes)
+            if self.synthesizer_fn
+            else "\n".join(
+                f"[{n.task_id}] ({n.status}) {n.goal}: {n.result or n.error}"
+                for n in nodes.values()
+            )
+        )
+        return {
+            "replans": replan_count,
+            "nodes": {nid: {"status": n.status, "attempts": n.attempts, "result": n.result, "error": n.error} for nid, n in nodes.items()},
+            "final_answer": final_summary,
+        }
+```
+
+这段实现里有一个容易被忽视却极其关键的工程细节：**每次 `replanner_fn` 返回新计划时，先强制保留 `status == "done"` 的已完成节点，只替换未完成子图，并且立刻重新跑一遍 `topo_layers()` 做环检测和悬空依赖校验**。这避免了重规划器偶尔吐出重复步骤把前面花钱查完的数据重查一遍，也杜绝了重规划引入循环依赖导致整个调度器挂死。
+
+## 8.4 Reflection（反思）与外部确定性验证器 {#sec-reflection}
+
+让模型“自己检查一遍自己的答案”（Self-Critique / Reflection）是提升输出质量最直观的思路之一：第一轮生成初稿（Draft），第二轮切换为“严格审校员”角色挑毛病（Critique），第三轮按修改意见产出定稿（Revise）。然而，大量学术复现与工业 A/B 实验揭示了一个反直觉的事实：**在没有外部新信息注入的情况下，纯靠 LLM 自己反思自己，很多时候不但不涨分，反而会把原本对的答案改错。**
+
+### 8.4.1 为什么“空对空反思”容易陷入回音室
+
+原因在于模型的误差具有**高度相关性**：如果一个推理模型在第一轮因为误解了某个 API 参数或算错了一步乘法才得出错误结果，你在第二轮把同样的话丢回给同一个模型问“你觉得哪里有问题？”，它大概率会陷入两种失败状态：
+- **盲目自信（Sycophantic Confirmation）**：审校员顺着初稿流畅的语气点头称是，“检查无误，逻辑严密”，白白多烧一倍 Token。
+- **过度自我怀疑（Over-correction / Flip-flopping）**：一旦你在 Prompt 里强硬要求“必须找出至少三个问题”，哪怕初稿本来完全正确，模型也会硬凑出三个吹毛求疵甚至完全错误的“改进点”，把正确答案改崩。
+
+### 8.4.2 真正有效的反思必须挂接“确定性验证信号（Grounding Signal）”
+
+工程上行之有效的 Reflection，永远遵循一个黄金原则：**先让确定性程序给出客观报错证据，再让模型针对证据做修正**。下表列出了不同任务领域最可靠的外部验证器：
+
+| 任务领域 | 无效的空对空反思 | 有效的证据驱动反思（外部验证器） |
+|---|---|---|
+| **代码生成与修复** | “请检查这段 Python 代码有没有 Bug” | 运行 `ruff` / `mypy` / `pytest`，把真实报错栈与失败断言原样喂回模型 |
+| **SQL 与数据分析** | “请核对这条 SQL 的逻辑是否正确” | 在只读沙箱先执行 `EXPLAIN` 与 `LIMIT 5`，把语法错误、空结果或异常行数喂回模型 |
+| **结构化 JSON/配置** | “请检查字段是否符合要求” | 走 Pydantic / JSON Schema 校验器（第 4 章），精准回传缺失字段与类型冲突路径 |
+| **知识报告与引用** | “请确保文中数据真实可靠” | 脚本正则校验每个 `[引用编号]` 是否存在于检索切片池，并比对关键数字是否在原文出现 |
+| **数学与财务计算** | “请再心算一遍这个总和” | 强制调用 Python 计算器工具执行精确算术核验 |
+
+当你无法构造外部硬验证器时，退而求其次的办法是**异构模型交叉审校（Cross-Model Critique）**——例如用擅长广度综合的模型写初稿，再用推理更严密或训练分布不同的模型对照明确的 Rubric（评分细则清单）做逐项核查，并允许审校员直接输出 `PASS` 提前终止，绝不强迫它“无病呻吟”。
+
+
+## 8.5 搜索式推理：ToT、MCTS 与 PRM 的成本边界 {#sec-search-reasoning}
+
+无论 ReAct 还是 Plan-and-Execute，在任意时刻通常都只维护**一条当前正在推进的主路径**。如果某个关键岔路口选错了（比如在数学证明里选错了辅助线，或者在代码架构设计里选错了并发模型），往往要走到很深的地方才发现走不通，回溯代价极大。**搜索式推理（Search-based Reasoning）** 把“思维演进”显式建模为一棵状态搜索树（如图 @fig-search-tree 所示），允许系统同时探索多条候选分支，借助评估函数剪枝劣质路径、聚焦高潜力节点。
+
+![树搜索推理（ToT、Beam Search 与 MCTS）节点扩展与 PRM 剪枝示意图](../../figures/ch08/fig-08-04-search-tree.jpg){#fig-search-tree width="100%"}
+
+### 8.5.1 三种典型树搜索机制
+
+1. **Tree of Thoughts（ToT，思维树）**：在每一步并行让模型生成 $b$ 个不同的下一步思路（分支因子 $b=3\sim 5$），由价值评估函数（Value Estimator）对每个候选打分，再配合广度优先（BFS）或深度优先（DFS）向下展开，遇到明显违背约束的死胡同立即剪枝。它适合“谜题求解、创意方案筛选、严格约束排班”等一步走错满盘皆输的问题。
+2. **Beam Search（束搜索）**：BFS 的工程务实变体。在每一层只保留得分最高的前 $W$ 条路径（束宽 $W=2\sim 4$），丢弃其余分支，避免搜索树随深度 $d$ 呈 $b^d$ 指数爆炸。
+3. **MCTS（蒙特卡洛树搜索）**：借鉴 AlphaGo 的经典框架，循环执行选择（Selection，常使用 UCB1 公式平衡利用与探索）、扩展（Expansion）、模拟/滚动（Simulation）与反向传播（Backpropagation）四个阶段。配合**过程奖励模型（Process Reward Model, PRM）**对每一个中间推理步骤而非仅对最终结果打分，能够在复杂证明和代码合成中把有限的测试时计算预算集中砸向最有希望的子树。
+
+### 8.5.2 算一笔现实账：搜索树 Token 爆炸与 PRM 偏差
+
+设想一个分支因子 $b=3$、最大深度 $d=4$ 的朴素 ToT 搜索：如果不剪枝，叶子节点数量就已经达到 $3^4 = 81$ 个，累计评估与扩展节点数高达 $1 + 3 + 9 + 27 + 81 = 121$ 个。即使启用 Beam Search（束宽 $W=3$，每节点扩展 $b=3$ 条候选），每层仍需生成和打分 $9$ 个节点，4 层合计 $36$ 次节点扩展 + $36$ 次打分调用，**端到端 Token 开销是单路径推理的 20~50 倍**，且延迟通常在数十秒到数分钟。
+
+| 搜索策略 | 节点扩展规模（深度 $d$） | 延迟特征 | 外部打分器依赖 | 工程适用场景 |
+|---|---|---|---|---|
+| **单路径 ReAct / CoT** | $O(d)$ | 秒级 | 无 | 95% 的日常在线交互式 Agent |
+| **Best-of-$N$ + 验证器** | $O(N \cdot d)$（可全并行） | 与单路径接近 | **强**（需单测/Schema/编译器） | 离线高价值代码生成、SQL 合成 |
+| **Beam Search ($W$)** | $O(W \cdot b \cdot d)$ | 十秒至分钟级 | 中到强（PRM 或 Rubric） | 结构化方案推演、复杂写作提纲 |
+| **MCTS + PRM** | 固定模拟预算 $M$ | 分钟级 | 极强（需高校准度 PRM） | 数学/形式化证明、离线自动算法发现 |
+
+::: {.callout-warning title="大多数在线业务，请用“原生推理模型 + Best-of-N”替代自研 MCTS"}
+除非你的团队拥有领域专属的**确定性验证器**（如编译器、形式化验证器或仿真器）或高质量训练的 PRM，否则在通用应用层手写一套 LLM 自打分 MCTS 往往是“**高成本、低收益**”的典型过度设计：因为打分模型本身同样会犯错，搜索算法只会加速去过拟合打分器的偏好漏洞（Reward Hacking）。先用原生推理模型自带的 Thinking Tokens 吃到模型权重内化后的搜索红利；只有当单次采样成功率卡在瓶颈且任务有客观验真器时，再叠加 Best-of-N 并行采样与自动验证。
+:::
+
+## 8.6 Thinking Budget 治理、推理状态回传与成本护栏 {#sec-thinking-budget}
+
+把原生推理模型接入生产级 Agent 后，工程团队很快会遇到三个此前普通 Chat 模型不存在的新问题：**思考时间失控、多轮上下文膨胀以及推理过程泄密/困惑**。
+
+### 8.6.1 动态 Thinking Budget 分级策略
+
+不同子任务的认知难度相差悬殊。与其全局写死 `thinking_budget = 8192`，不如在调度层做一个简单的**三级思考预算路由器**：
+- **Low / Off（0 ~ 512 Token）**：工具返回 JSON 后的字段转写、简单表格格式化、已知模板的摘要压缩、明确的单步检索参数构造。
+- **Medium（1,024 ~ 4,096 Token）**：常规多步工具调用决策、中等复杂度 SQL 生成、单文件 Bug 定位与修复。
+- **High（8,192 ~ 16,384+ Token）**：多模块架构重构规划、根因不明的跨服务线上故障诊断、存在多重硬约束冲突的方案综合。
+
+在工程实现上，还要始终为**“思考本身”设置硬性超时与总 Token 截断**。当模型在某个无解或歧义极高的输入上陷入反复纠结时，如果不限制思考上限，它完全可能一个人默默吐出 15,000 个 Thinking Token 最后却因为输出窗口耗尽而没能写出正文答案。一个稳妥的经验值是：**始终为可见正文输出预留至少 25% 的 `max_output_tokens` 安全垫**，并记录每个环节的 `thinking_tokens / visible_tokens` 比值作为成本监控看板的核心曲线。
+
+### 8.6.2 多轮 Agent 轨迹中的 Thinking 内容处理
+
+在支持多轮交替思考（Interleaved Thinking）的 API 里，有一条常被踩坑的协议细节：**你必须严格遵循对应厂商关于“是否以及如何把上一轮 `thinking` 块回传进历史消息”的规定**。
+- 在某些协议中，当助手发出 `tool_call` 并收到 `tool_result` 后，你必须在**同一个任务回合内**原样保留上一条 `thinking` 块（有时还附带加密签名 `signature` 用于完整性校验），否则模型的连续推理状态会断裂，甚至触发 API 400 校验错误。
+- 一旦当前回合彻底结束、用户开启新一轮对话时，许多框架会选择**丢弃上一轮的冗长思考过程，只保留最终可见回复与核心工具摘要**，以免历史 Thinking Token 在 10 轮对话后把上下文窗口迅速挤爆。
+
+### 8.6.3 面向最终用户的“思考过程”展示规范
+
+产品经理经常要求把 Thinking Tokens 实时流式展示在聊天界面上增加“科技感”。工程上需要注意两件事：第一，原始内部思考里可能夹杂大量试探性错误假设、工具内部字段名或重复自言自语，直接全量铺在正文里会让普通用户眼花缭乱；第二，最佳体验通常是**默认折叠的轻量进度条**，只向用户流式推送可读的一句话阶段摘要（例如“正在核对订单表分片规则…”、“已定位到 2 份故障复盘报告，正在交叉验证…”），点击后才展开详细轨迹。这既给了用户明确的等待确定感，又保持了主界面的清爽克制。
+
+## 8.7 实战：组合 RAG、计划与核验的多步研究 Agent（`research_agent.py`） {#sec-ch08-practice}
+
+下面我们把本章讲到的 ReAct 守卫、Plan-and-Execute 分层拆解、以及**基于外部证据核验的 Reflection（引用检查）**串联起来，编写一个最小完整、可直接运行的 `research_agent.py`。它可以作为企业级深度研究助手或研发排障助手的骨架模块，在第 6 章的混合检索器与第 16 章的综合系统里无缝复用。
+
+```python
+import re
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Set
+
+
+@dataclass
+class EvidenceDoc:
+    """检索返回的带唯一编号证据切片。"""
+    doc_id: str
+    title: str
+    content: str
+
+
+@dataclass
+class ResearchSubTask:
+    """研究计划中的单个子问题。"""
+    task_id: str
+    question: str
+    queries: List[str] = field(default_factory=list)
+    findings: str = ""
+    evidence_ids: List[str] = field(default_factory=list)
+
+
+@dataclass
+class CitationAuditResult:
+    """确定性引用核验结果，用作证据驱动 Reflection 的客观反馈。"""
+    cited_ids: List[str]
+    invalid_ids: List[str]
+    uncited_evidence_count: int
+    passed: bool
+
+
+def audit_citations(draft_text: str, valid_doc_ids: Set[str]) -> CitationAuditResult:
+    """正则提取正文中的所有 [DOC-XXX] 引用标记，校验其真实存在性。"""
+    found = re.findall(r"\[([A-Za-z0-9_-]+)\]", draft_text)
+    seen: List[str] = []
+    for fid in found:
+        if fid not in seen:
+            seen.append(fid)
+    invalid = [fid for fid in seen if fid not in valid_doc_ids]
+    unused = len(valid_doc_ids - set(seen))
+    return CitationAuditResult(
+        cited_ids=seen,
+        invalid_ids=invalid,
+        uncited_evidence_count=unused,
+        passed=(len(invalid) == 0 and (len(seen) > 0 or len(valid_doc_ids) == 0)),
+    )
+
+
+class MultiStepResearchAgent:
+    """结合规划拆解、证据检索与确定性引用反思的多步研究 Agent。"""
+
+    def __init__(
+        self,
+        plan_fn: Callable[[str], List[ResearchSubTask]],
+        search_fn: Callable[[str], List[EvidenceDoc]],
+        summarize_task_fn: Callable[[ResearchSubTask, List[EvidenceDoc]], str],
+        draft_report_fn: Callable[[str, List[ResearchSubTask], List[EvidenceDoc]], str],
+        revise_report_fn: Callable[[str, str, CitationAuditResult, List[EvidenceDoc]], str],
+        max_revise_rounds: int = 2,
+    ) -> None:
+        self.plan_fn = plan_fn
+        self.search_fn = search_fn
+        self.summarize_task_fn = summarize_task_fn
+        self.draft_report_fn = draft_report_fn
+        self.revise_report_fn = revise_report_fn
+        self.max_revise_rounds = max_revise_rounds
+
+    def run(self, topic: str) -> Dict[str, object]:
+        # 阶段 1：全局规划（Plan）
+        subtasks = self.plan_fn(topic)
+        evidence_pool: Dict[str, EvidenceDoc] = {}
+
+        # 阶段 2：逐子任务检索与阶段归纳（Execute）
+        for task in subtasks:
+            task_docs: List[EvidenceDoc] = []
+            seen_local: Set[str] = set()
+            for q in task.queries:
+                for doc in self.search_fn(q):
+                    if doc.doc_id not in evidence_pool:
+                        evidence_pool[doc.doc_id] = doc
+                    if doc.doc_id not in seen_local:
+                        task_docs.append(doc)
+                        seen_local.add(doc.doc_id)
+            task.evidence_ids = sorted(seen_local)
+            task.findings = self.summarize_task_fn(task, task_docs)
+
+        all_docs = list(evidence_pool.values())
+        valid_ids = set(evidence_pool.keys())
+
+        # 阶段 3：合成初稿（Draft）
+        report = self.draft_report_fn(topic, subtasks, all_docs)
+        audit = audit_citations(report, valid_ids)
+
+        # 阶段 4：证据驱动的确定性反思修订（Grounded Reflection）
+        revisions = 0
+        while not audit.passed and revisions < self.max_revise_rounds:
+            revisions += 1
+            report = self.revise_report_fn(topic, report, audit, all_docs)
+            audit = audit_citations(report, valid_ids)
+
+        return {
+            "topic": topic,
+            "subtask_count": len(subtasks),
+            "evidence_count": len(all_docs),
+            "revisions": revisions,
+            "citation_audit": {
+                "passed": audit.passed,
+                "cited_ids": audit.cited_ids,
+                "invalid_ids": audit.invalid_ids,
+            },
+            "report": report,
+        }
+```
+
+这个骨架清晰展示了本章的核心主张：**规划（`plan_fn`）保证不漏关键维度，证据池（`evidence_pool`）保证跨子任务来源去重统一，确定性审计（`audit_citations`）保证反思环只在“真抓到伪造或缺失引用”时才触发，绝不空烧 Token。**
+
+## 8.8 生产环境推理与规划故障复盘：三个真实案例 {#sec-ch08-postmortems}
+
+理论和代码骨架总是整齐干净，真正让人长记性的是线上交过的学费。下面三个复盘案例全部来自企业级 Agent 的真实排障记录。
+
+### 8.8.1 案例一：重规划循环导致单次工单烧掉 180 万 Token
+
+某 SRE 值班 Agent 在排查“用户登录偶尔 502”时，接入了 Plan-and-Execute 引擎，但研发同学没有限制 `max_replans`，也没有强制保留已完成节点。执行到第 3 步“拉取 Ingress 网关日志”时，因为时间窗口参数写得太宽返回超时失败。Replanner 拿到报错后重新生成了一套几乎一模一样的 5 步计划，连前面已经查完的 DNS 与证书状态都推翻重查了一遍。结果在凌晨无人值守的 12 分钟里，任务反复重规划了 14 轮，累计消耗超过 180 万 Token 才因网关总超时中断。
+
+**根治措施**：加上三条硬规矩——① `max_replans <= 2` 硬上限；② 重规划只能替换未完成子图，绝不重跑 `done` 节点；③ 同一错误指纹（如某数据源持续超时）出现 2 次后直接标记降级并向值班工程师输出已收集线索，而不是指望换个措辞重写计划就能修好对方宕机。
+
+### 8.8.2 案例二：高强度 Reflection 把正确的 SQL 改成了语法错误
+
+某 BI 问数 Agent 初期在生成 SQL 后默认多跑一轮“专家审校员”Prompt，没有连接数据库校验。测试集复盘发现，原本一次写对的 SQL 中有 11% 在审校后反而被改坏——最典型的是审校模型误以为方言函数 `DATE_TRUNC('month', created_at)` 不存在，硬把它改成了 MySQL 风格的 `DATE_FORMAT`，结果直接在 PostgreSQL 生产只读库上报错。
+
+**根治措施**：彻底砍掉纯文本的 SQL 审校环节，换成**“只读沙箱 `EXPLAIN` + 空结果启发式检查”**。只有当 PostgreSQL 引擎真吐出语法/字段错误，或者查询返回 0 行且涉及疑似枚举值拼写错误时，才触发修订模型并附带真实报错与表结构快照。改造后，问数准确率提升了 14 个百分点，平均延迟还下降了 1.3 秒。
+
+### 8.8.3 案例三：未设置工具返回截断引发的目标漂移
+
+某代码库调研 Agent 在执行 `grep` 工具时没有限制最大返回字符数。当它搜索一个常见词 `timeout` 时，工具直接把 1,200 行匹配结果（约 38,000 Token）原封不动塞进了 ReAct 的 `Observation`。下一轮模型被海量的无关文件路径彻底淹没，不仅忘记了用户最初问的是“支付回调重试逻辑”，还顺着日志里偶然出现的一个测试脚本开始了长达 6 轮的无关分析。
+
+**根治措施**：在执行层统一配置 `max_observation_chars` 硬截断（同时返回总命中数与更细过滤建议，如“共命中 1,200 行，仅展示前 40 行，请加上 `path=services/payment/` 缩小范围”），让工具自身学会保护推理模型的注意力窗口。
+
+## 8.9 振荡死循环检测、状态检查点与断点续跑 {#sec-loop-checkpoint}
+
+在第 8.2.3 节里，`ReactRunner` 已经能拦截“完全相同的参数连续调用 3 次”的直白死循环。但在真实生产日志里，更隐蔽、也更烧钱的死循环往往长成另外三种模样：
+
+1. **ABAB 振荡循环**：第 3 步查 `A` 发现缺字段，第 4 步查 `B` 发现依赖 `A`，第 5 步又去查 `A`，第 6 步再查 `B`。单个参数连续重复次数永远是 1，普通哈希计数器根本抓不到它。
+2. **微扰改写循环**：模型每轮只改一个无关紧要的字词或空格（例如 `query="订单超时原因"` → `query="订单 超时 的原因"` → `query="查询订单超时原因"`），精确 SHA-256 指纹每次都不一样，但实际检索语义和返回切片池几乎 100% 重合。
+3. **无信息增益空转（Zero Information Gain）**：模型确实换了 5 个不同的工具参数，但连续 4 轮工具返回的 `Observation` 全是空列表或同一条 `403 Forbidden` 报错。
+
+### 8.9.1 三层环路探测器（`loop_detector.py`）
+
+针对上述三种隐蔽模式，工程上可以部署一个独立、轻量的 `LoopDetector`，同时检查**精确周期重复（A-B-A-B）、字符 Bigram 语义微扰重复、以及连续零新增证据计数**：
+
+```python
+import re
+from collections import deque
+from typing import Deque, Dict, Set, Tuple
+
+
+def _normalize_text(text: str) -> str:
+    lowered = text.strip().lower()
+    return re.sub(r"\s+", " ", lowered)
+
+
+def _char_bigrams(text: str) -> Set[str]:
+    compact = re.sub(r"\s+", "", text.lower())
+    if len(compact) < 2:
+        return {compact} if compact else set()
+    return {compact[i : i + 2] for i in range(len(compact) - 1)}
+
+
+def _jaccard(a: Set[str], b: Set[str]) -> float:
+    if not a and not b:
+        return 1.0
+    union = len(a | b)
+    return len(a & b) / union if union else 0.0
+
+
+class LoopDetector:
+    """识别精确重复、ABAB 振荡、微扰改写与连续无增益空转的四合一探测器。"""
+
+    def __init__(
+        self,
+        window_size: int = 8,
+        near_dup_threshold: float = 0.88,
+        max_no_progress_steps: int = 3,
+    ) -> None:
+        self.recent_signatures: Deque[Tuple[str, str]] = deque(maxlen=window_size)
+        self.recent_bigrams: Deque[Tuple[str, Set[str]]] = deque(maxlen=window_size)
+        self.near_dup_threshold = near_dup_threshold
+        self.max_no_progress_steps = max_no_progress_steps
+        self.no_progress_streak = 0
+        self.seen_obs_hashes: Set[str] = set()
+
+    def record_and_check(
+        self,
+        tool_name: str,
+        raw_args_repr: str,
+        observation_text: str,
+    ) -> Dict[str, object]:
+        norm_args = _normalize_text(raw_args_repr)
+        sig = (tool_name, norm_args)
+        bg = _char_bigrams(norm_args)
+
+        exact_hits = sum(1 for item in self.recent_signatures if item == sig)
+        near_hits = sum(
+            1
+            for t, prev_bg in self.recent_bigrams
+            if t == tool_name and _jaccard(bg, prev_bg) >= self.near_dup_threshold
+        )
+
+        # 检测是否出现 ABAB 周期振荡（至少最近 4 步）
+        oscillating = False
+        if len(self.recent_signatures) >= 3:
+            seq = list(self.recent_signatures)[-3:] + [sig]
+            if seq[0] == seq[2] and seq[1] == seq[3] and seq[0] != seq[1]:
+                oscillating = True
+
+        obs_norm = _normalize_text(observation_text)[:500]
+        if obs_norm in self.seen_obs_hashes or "[TOOL_ERROR]" in observation_text:
+            self.no_progress_streak += 1
+        else:
+            self.no_progress_streak = 0
+            self.seen_obs_hashes.add(obs_norm)
+
+        self.recent_signatures.append(sig)
+        self.recent_bigrams.append((tool_name, bg))
+
+        reason = ""
+        severity = "ok"
+        if oscillating:
+            severity = "block"
+            reason = "检测到 ABAB 周期振荡调用模式"
+        elif exact_hits >= 2:
+            severity = "block"
+            reason = f"滑动窗口内 `{tool_name}` 精确重复调用已达 {exact_hits + 1} 次"
+        elif near_hits >= 2:
+            severity = "warn"
+            reason = f"滑动窗口内 `{tool_name}` 参数微扰相似度过高（≥{self.near_dup_threshold}）"
+        elif self.no_progress_streak >= self.max_no_progress_steps:
+            severity = "warn"
+            reason = f"连续 {self.no_progress_streak} 步未获得新有效观察证据"
+
+        return {
+            "severity": severity,
+            "reason": reason,
+            "exact_hits": exact_hits,
+            "near_hits": near_hits,
+            "no_progress_streak": self.no_progress_streak,
+        }
+```
+
+### 8.9.2 状态检查点（Checkpoint）：让长程规划不怕中途崩溃
+
+当一个 Plan-and-Execute 任务需要跑 2~5 分钟、跨越 8 个子任务时，运行进程随时可能因为容器重启、上游 LLM 网关 `503` 或网络抖动而中断。如果所有状态只存在于 Python 内存变量 `nodes` 里，一旦崩溃，前面花掉的 15 万 Token 和全部中间查询结果就会瞬间归零。
+
+因此，长程规划器应当在**每完成一个节点或每次重规划之后**，将完整状态快照序列化持久化（轻量场景用本地 SQLite WAL 文件，分布式场景用 PostgreSQL / Redis）：
+- `run_id` 与 `user_goal`（任务唯一标识与原始目标锚点）；
+- `plan_version` 与当前 `nodes` 状态字典（含每个节点的 `status`、`attempts`、`result`、`error`）；
+- `replan_count` 与累计 `total_tokens`（确保恢复续跑后预算护栏**不会清零重置**）；
+- `evidence_pool` 快照（避免下游合成节点丢失已核实的引用编号）。
+
+重启后只需按 `run_id` 加载最新检查点，所有 `status == "done"` 的节点直接跳过，从上次停下的 `pending` / `running` 节点继续推进。这种简单的“每步落盘 + 幂等恢复”设计，是生产级长程 Agent 区别于玩具脚本的核心标志之一（第 15 章和第 18 章还会围绕持久化与 Checkpoint 展开更完整的运行时架构）。
+
+## 8.10 复杂任务分解的粒度控制与并发调度 {#sec-decomp-concurrency}
+
+在使用 Plan-and-Execute 拆解复杂任务时，最常见的两个规划极端分别是**“拆得太粗”**和**“拆得太细”**：
+- **拆得太粗（Under-decomposition）**：Planner 只输出 2 个大而空泛的节点——“1. 调研所有问题背景；2. 撰写完整报告”。执行器接到节点 1 依然像无头苍蝇一样在 ReAct 里瞎撞，规划层形同虚设。
+- **拆得太细（Over-decomposition）**：Planner 把一个 3 分钟就能搞定的任务拆成了 18 个碎片节点，每个节点都要单独发一次 LLM 请求、拼接一遍系统提示词和上下文摘要，光是编排开销与串行等待就把延迟拖长了 4 倍，而且跨节点信息传递每次都要经历一次“总结有损压缩”，到第 15 步时原始关键数字早就走样了。
+
+### 8.10.1 黄金粒度准则：“单个可执行节点 = 1~3 次工具调用 + 可独立验收”
+
+经验上，一个高质量的规划节点应当同时满足三个判据：
+1. **边界清晰**：可以用一句话说清输入依赖是什么、产出格式是什么（例如“提取 2025 年 Q4 支付服务 P99 延迟 Top-3 峰值时间点及对应发布版本号”）。
+2. **工具步数可控**：单个叶子节点在子执行器内通常只需 1~3 次工具调用即可收口，不需要再套一层嵌套 Planner。
+3. **节点总数收敛**：常规线上交互任务建议控制在 **3~7 个节点**；深度离线研究或大型代码迁移任务一般不超过 **12 个节点**。如果确实超过了 12 个，优先按模块分组做两级摘要，而不是拉平铺成一张 30 节点的蜘蛛网。
+
+### 8.10.2 并发执行时的限流（Semaphore）与失败隔离
+
+当 `topo_layers()` 返回同一层有 5 个可并行节点（例如同时调研 5 家竞品或扫描 5 个微服务仓库）时，直接无节制地 `asyncio.gather(*tasks)` 很容易瞬间打爆下游 API 的 RPM/TPM 限流，引发连锁 `429 Too Many Requests` 重试风暴。稳妥的并发调度器应当内置三道控制：
+- **全局信号量（`asyncio.Semaphore`）**：将同层真实并发度限制在下游模型与检索服务的舒适区（例如 3~5 并发）。
+- **单节点独立超时**：给每个叶子节点设置硬超时（如 30 秒），避免一颗慢节点拖死整层聚合。
+- **部分成功策略（Partial Success）**：对于“对比 5 家竞品”这类可容忍局部缺失的任务，若其中 4 家成功、1 家源站超时，应该允许汇总节点**基于 4 家已核实数据正常出报告，并在末尾坦诚标注第 5 家缺失原因**，而不是因为 1/5 的超时直接把整份任务判成 100% 失败。
+
+## 8.11 推理与规划系统的量化评测框架 {#sec-reasoning-eval}
+
+在调整推理模型、修改 `thinking_budget` 或切换 ReAct / Plan-and-Execute 编排时，绝不能只靠“我觉得这个版本好像更聪明了”。推理类 Agent 的评测必须同时衡量**结果对不对、稳定性高不高、过程顺不顺、以及花钱值不值**四个维度。
+
+### 8.11.1 `pass@k` 与 `pass^k`：为什么可靠性比“偶然做对”更重要
+
+学术榜单常喜欢报 **`pass@k`**（独立跑 $k$ 次，**至少有 1 次**成功就算通过）。它衡量的是模型的“能力上限”，但在真实企业生产里，用户每次点下发送按钮只给你**一次**机会。因此，工程团队更应该盯紧 **`pass^k`**（独立跑 $k$ 次，**全部 $k$ 次都成功**才算通过）。
+
+举个直观的数值对比（承接第 1 章的可靠性数学直觉）：
+- 若某个 Agent 方案在某任务上的单次成功率为 `0.85`，跑 `k=5` 次时，它的 `pass@5` 高达 $1 - (1-0.85)^5 \approx 99.99\%$，看起来几乎无敌；但它的 `pass^5` 只有 $0.85^5 \approx 44.4\%$——也就是说，在要求连续稳定交付的生产流水线里，一半以上的随机 5 次连跑都会至少翻车一次。
+- 当你把单次成功率从 `0.85` 提升到 `0.95`（靠增加确定的验证器、结构化约束与更好的工具报错）时，`pass@5` 几乎看不出变化，但 `pass^5` 会直接跃升至 $0.95^5 \approx 77.4\%$！
+
+### 8.11.2 四个常被忽视的过程级推理指标
+
+除了最终成功率，每次回归评测还应输出以下四项过程诊断指标：
+
+| 过程指标 | 定义与计算口径 | 健康参考区间 | 异常时的排查方向 |
+|---|---|---|---|
+| **平均步数膨胀比（Step Overhead）** | 实际执行步数 ÷ 人工标注的最优理论步数 | 1.0× ~ 1.8× | > 2.5× 说明规划混乱、反复走弯路或工具返回值不够清晰 |
+| **死循环/熔断触发率（Loop Break Rate）** | 触发 `max_steps`、`loop_broken` 或 `budget_exceeded` 的任务占比 | < 3% | 偏高时检查工具报错信息是否可操作、环路探测器阈值是否合理 |
+| **过度思考率（Overthinking Rate）** | 简单查询（最优 ≤ 1 步）却消耗了 > 2,000 Thinking Tokens 的比例 | < 10% | 引入轻量路由器，为简单查询降低或关闭 `thinking_budget` |
+| **验证器一次通过率（First-Pass Verify）** | 无需 Reflection 修订即通过外部验证器（如单测/Schema/引用）的比例 | 持续上升 | 若长期偏低，说明初始 Prompt 约束或工具 Schema 定义存在歧义 |
+
+将这四项指标与 `pass^3`、`P95 端到端延迟` 和 `单任务平均美元成本` 并排画成版本演进对照表，每次更换基座模型或重构规划引擎后，你就能一眼看清“多花的钱到底换来了多少实打实的可靠性增益”。
+
+## 8.12 延迟感知的 UX 设计与渐进式输出策略 {#sec-reasoning-ux}
+
+随着原生推理模型和多步 Plan-and-Execute 的普及，Agent 完成一次复杂任务的耗时从普通聊天的 1.5 秒拉长到了 15 秒甚至 90 秒。很多团队只顾着优化后台准确率，却忽略了前端交互体验：用户盯着一个毫无变化的转圈图标看 12 秒，就会下意识以为“卡死了”并直接关掉网页或连点重试。
+
+### 8.12.1 降低“感知延迟”的四个实用设计
+
+1. **首屏 1 秒内必有结构化计划反馈**：进入 Plan-and-Execute 模式时，先流式吐出已拆解好的 3~6 个步骤清单（带待执行状态圆点），让用户立刻确认“它确实理解了我的意图，而且正在按合理路径干活”。
+2. **阶段性产物渐进呈现**：每完成一个叶子节点，实时更新对应步骤的状态图标、耗时（如 `2.1s`）与一行极简关键发现（例如“已读取 `order_service.log`，锁定 3 条超时异常”）。如果中间发现某个高风险判断歧义，还可以顺势暂停请求用户确认，而不必傻等到 60 秒后才发现方向全错了。
+3. **支持随时取消与优雅中断（Cancellation Token）**：用户在第 8 秒发现自己漏写了一个筛选条件时，必须能够一键点“停止生成”，后端同步向正在运行的 LLM 流和工具子进程传递取消信号，立即停止继续烧 Token。
+4. **耗时预期分级与异步通知**：预估 10 秒内能完成的交互保持同步流式；预估超过 60 秒的深度多步研究或批量代码审计，主动提示“预计耗时约 2~3 分钟，你可以继续浏览其他页面，完成后将通知你”，并在后台配合检查点持久化稳步推进。
+
+## 8.13 推理与规划常见反模式速查表 {#sec-reasoning-antipatterns}
+
+在进入本章小结前，把开发评审中最常出现的 6 个反模式整理成一张速查对照表，方便团队在 Code Review 时快速排雷：
+
+| 反模式 | 典型误用表现 | 带来的直接后果 | 推荐替代做法 |
+|---|---|---|---|
+| **万物皆 ReAct** | 连“提取邮件里的日期和金额”这种单步抽取也套上 10 步 ReAct 框架 | 延迟翻 4 倍、稳定性反降 | 用单次结构化输出（第 4 章）解决确定性任务 |
+| **无上限盲目重试** | `while not done:` 没有 `max_steps`、没有 `max_total_tokens`、没有 `max_replans` | 凌晨一条异常输入烧光单日 API 预算 | 全链路四重硬护栏（步数、Token、重规划、总超时） |
+| **空对空无限反思** | 写完 SQL/代码/报告后，没有任何外部报错仍强迫模型“再挑 3 个错” | 把原本正确的答案改崩，白烧双倍成本 | 挂接确定性外部验证器；无验证器时允许审校输出 `PASS` |
+| **全节点顶配思考** | 摘要、翻译、JSON 格式化全部开满 `thinking_budget = 16384` | 延迟爆炸、成本失控、过度思考 | 按子任务难度实施 Low / Medium / High 分级预算路由 |
+| **裸日志塞满观察区** | 直接把 3 万字符的 `grep` 或报错全量拼回 `Observation` | 上下文瞬间稀释，引发目标漂移 | 工具层硬截断 + 总量提示 + 诱导模型缩小过滤条件 |
+| **重规划丢弃成果** | 局部节点失败后直接清空全局状态从第 1 步重跑 | 重复查询、浪费成本、容易引发死循环 | 仅替换未完成子图，保留 `done` 节点并重新做 DAG 无环校验 |
+
+
+## 8.14 混合模型路由实现：`reasoning_router.py` {#sec-reasoning-router}
+
+在前面 8.1 节和 8.6 节中，我们反复强调不要把所有节点都交给顶配推理模型。落地到代码里，这其实不需要复杂的元学习模型，只需要一个规则清晰、可观测、可随时灰度调参的**轻量级推理路由器（`ReasoningRouter`）**。
+
+它的工作原则是**“默认快模型 + 明确特征升档 + 失败自动升级（Escalation）”**：
+1. **默认走快速档（`fast`）**：覆盖格式转换、字段提取、常规单轮问答、简单检索参数生成等占总调用量 60%~75% 的低难度步骤。
+2. **命中复杂特征直通高档（`reasoning_medium` / `reasoning_high`）**：当任务阶段属于 `plan`（全局 DAG 拆解）、`diagnose`（多源报错归因）、`replan`（失败动态重规划）或用户问题包含显式多约束对比、数学推演、跨文件代码重构信号时，直接分配对应的 `thinking_budget`。
+3. **验证失败自动升档（Retry Escalation）**：如果快速档产出的结果没有通过外部确定性验证器（例如 Pydantic Schema 报错、SQL `EXPLAIN` 语法失败或引用核验未通过），第二次重试自动把该请求升档到 `reasoning_medium`，并附带客观报错信息。这样既守住了日常请求的低延迟与低成本，又兜住了长尾复杂样本的成功率。
+
+```python
+from dataclasses import dataclass
+from typing import Literal, Optional
+
+
+RouteTier = Literal["fast", "reasoning_medium", "reasoning_high"]
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    """路由决策结果：指定模型档位、思考预算与决策理由。"""
+    tier: RouteTier
+    model_alias: str
+    thinking_budget: int
+    temperature: float
+    reason: str
+
+
+@dataclass
+class TaskSignals:
+    """用于推理路由的轻量请求特征。"""
+    stage: Literal["format", "extract", "summarize", "tool_step", "plan", "replan", "diagnose", "verify"]
+    prompt_chars: int
+    retry_attempt: int = 0
+    previous_verify_failed: bool = False
+    requires_multi_constraint: bool = False
+    high_stakes_action: bool = False
+
+
+def route_reasoning_tier(signals: TaskSignals) -> RouteDecision:
+    """根据任务阶段、约束复杂度与验证失败重试状态选择最优推理档位。"""
+    # 1. 高风险决策、失败重规划或深度根因诊断直接给足思考预算
+    if signals.stage in {"replan", "diagnose"} or signals.high_stakes_action:
+        return RouteDecision(
+            tier="reasoning_high",
+            model_alias="model-reasoning-pro",
+            thinking_budget=8192,
+            temperature=0.2,
+            reason=f"stage={signals.stage} 或涉及高风险决策，直接启用高强度推理",
+        )
+
+    # 2. 若上一轮确定性验证器报错，执行一次自动升档
+    if signals.previous_verify_failed and signals.retry_attempt >= 1:
+        tier: RouteTier = "reasoning_high" if signals.retry_attempt >= 2 else "reasoning_medium"
+        return RouteDecision(
+            tier=tier,
+            model_alias="model-reasoning-pro" if tier == "reasoning_high" else "model-reasoning-std",
+            thinking_budget=8192 if tier == "reasoning_high" else 3072,
+            temperature=0.1,
+            reason=f"验证器第 {signals.retry_attempt} 次失败，触发自动升档纠偏",
+        )
+
+    # 3. 全局规划与复杂多约束任务默认走中等推理档
+    if signals.stage == "plan" or signals.requires_multi_constraint:
+        return RouteDecision(
+            tier="reasoning_medium",
+            model_alias="model-reasoning-std",
+            thinking_budget=3072,
+            temperature=0.2,
+            reason="全局拆解或多约束权衡任务，启用中等思考预算",
+        )
+
+    # 4. 其余格式化、抽取、常规摘要与普通工具步进默认走快速低成本模型
+    if signals.stage in {"format", "extract", "summarize"} and signals.prompt_chars < 16000:
+        return RouteDecision(
+            tier="fast",
+            model_alias="model-fast-flash",
+            thinking_budget=0,
+            temperature=0.0,
+            reason="低认知负载确定性步骤，跳过 Thinking 以压降延迟与成本",
+        )
+
+    return RouteDecision(
+        tier="fast",
+        model_alias="model-fast-flash",
+        thinking_budget=512,
+        temperature=0.1,
+        reason="常规工具步进，保留轻量思考缓冲兼顾响应速度",
+    )
+```
+
+### 8.14.1 路由策略的灰度校准与收益测算
+
+假设你的 Agent 每天处理 10,000 次复杂业务请求，平均每次请求包含 1 次规划、4 次工具步进、1 次验证与 1 次最终格式化，合计 70,000 次模型调用。如果不做路由，全部 70,000 次都开满 `reasoning_high`（假设平均思考 + 输出耗时 6.5 秒、单价是快模型的 8 倍），不仅总账单惊人，单次任务端到端等待也会轻松突破 40 秒。
+
+接入上述 `ReasoningRouter` 后，约 71% 的调用（`format`、常规 `tool_step` 与简单摘要）落在 `fast` 档，仅 `plan`、`diagnose` 以及约 8%~12% 触发验证器失败自动升档的样本落在中/高档。在大多数企业研发与客服工单基准上，这种混合路由能在**端到端任务准确率波动小于 0.5 个百分点（甚至持平）**的前提下，直接把平均单任务模型成本压低 **55%~70%**，并将 P95 交互等待时间砍掉一半以上。
+
+在上线初期，建议在 Trace 日志里完整记录 `route_tier`、`route_reason`、`escalated_from_fast` 与最终是否通过验证器。每两周统计一次各个阶段的“快速档一次通过率”：如果某个原本放在 `fast` 档的子阶段升档率长期超过 35%，说明它本质上就属于中高难度推理，直接把该阶段默认升至 `reasoning_medium` 反而更省重试开销。
+
+
+### 8.14.2 规划提示词的“最小必要约束”与交接契约
+
+工程上给 Planner 写系统提示词时，最容易走入两个极端：要么只写“请把任务拆成步骤”，导致模型吐出散文式空话无法解析；要么塞进两千字极其繁琐的微管理条文，反而束缚了强推理模型的全局判断力。一套经过验证的 Planner 提示词只需锁死五条最小必要约束：
+
+1. **输出强类型 Schema**：强制返回包含 `task_id`、`goal`、`depends_on`、`expected_output` 与 `verification_method` 的 JSON 数组（第 4 章结构化输出），杜绝“第一步、第二步”自由文本。
+2. **显式节点上限与粒度红线**：明确约定“最多 7 个节点，每个叶子节点应能在 1~3 次工具调用内完成；可独立执行的子查询请保持 `depends_on` 为空以便并发调度”。
+3. **禁止捏造工具与隐藏前提**：仅允许规划当前注册工具清单确实能够完成的操作；若用户目标缺少关键输入（例如未指定目标时间段或环境名称），允许规划器在第一步输出 `clarify` 节点请求用户确认，而非硬猜参数往下跑。
+4. **交接契约清晰化**：要求每个节点在 `expected_output` 里写明下游依赖它时真正需要的**精简结构**（例如“返回最多 5 条异常时间戳与服务名，不要粘贴原始日志全文”），从源头切断跨节点上下文膨胀。
+5. **失败与兜底预期**：提示 Planner 区分“强依赖节点”（失败即中断重规划）和“增强信息节点”（超时可降级跳过并在最终报告标注缺失），避免整份交付被某个边缘数据源拖垮。
+
+把这套契约与本章的 `PlanAndExecuteEngine`、`LoopDetector` 和 `ReasoningRouter` 组合起来，你的 Agent 推理与规划层就已经具备了从原型走向高可用生产的全部核心骨架。
+
+
+## 8.15 推理架构选型速查与本章小结 {#sec-ch08-summary}
+
+面对一个全新业务需求，你可以按以下决策路径快速确定本章的推理与规划架构：
+
+1. **输入输出确定、步骤固定且不超过 2 步**：直接用单次 LLM 调用或低思考预算（Low Thinking Budget）+ 结构化输出（第 4 章），**不要强行上 ReAct**。
+2. **步骤不确定、需根据外部反馈动态调整（如排障、查库、代码定位）**：使用 **ReAct + 原生交替思考**，务必内置步数上限、Token 预算、同参重复检测与工具输出截断。
+3. **步骤超过 6 步、子任务维度明确且适合并行提速（如多源研究报告、跨表分析）**：采用 **Plan-and-Execute 混合架构**——强模型做外层 DAG 规划（含环检测与局部重规划），快模型或短步数 ReAct 负责单个叶子节点执行。
+4. **需要进一步提升正确率**：优先接入**外部确定性验证器**（编译器、单测、Schema、`EXPLAIN`、引用审计）做证据驱动 Reflection；仅在仍达不到门槛且具备客观验证器的高价值离线任务里，才考虑引入 **Best-of-N** 或受控的树搜索。
+
+在完成本章后，我们的 Agent 已经同时具备了协议、工具、知识、记忆与推理规划五大核心模块。接下来第 9 章，我们将补齐第二篇（核心能力层）的最后一块拼图——**多模态与环境交互**，让 Agent 走出纯文本对话框，真正看懂图像与界面、听懂实时语音，并安全地操作浏览器与隔离沙箱。
+
+::: {.callout-note title="自检与练习" collapse="true"}
+1. **概念辨析**：为什么在多步工具调用的 Agent 场景中，Interleaved Thinking（交替思考）比只在回合开始时思考一次的单段推理模型更有效？
+2. **代码改造**：在 `ReactRunner`（第 8.2.3 节）中，当前的重复调用指纹只拦截了“参数完全一模一样”的请求。如果模型每次只是把参数 `query="支付超时"` 微调成 `query="支付 超时 "`（多一个空格）或翻页重复绕圈，该如何改进检测逻辑？
+3. **系统设计**：为一个“自动排查 Kubernetes Pod CrashLoopBackOff 故障并输出修复建议”的运维 Agent 设计推理架构：请画出（文字描述）哪些节点用固定 DAG、哪些节点用短 ReAct、哪个节点必须挂接外部验证器，以及哪里必须设置硬熔断。
+4. **反思陷阱**：请举出一个你所在业务领域里“空对空自我反思反而更容易改错”的真实场景，并设计一个低成本的确定性验证器替代它。
+:::
+
+::: {.callout-tip title="练习解答要点与工程提示" collapse="true"}
+1. **交替思考的价值**：真实世界的工具输出经常推翻初始假设（如文件不存在、接口参数已废弃、返回空结果）。单段思考只能在接触外部事实前“盲推”，而交替思考让模型每次收到 `Observation` 后都能重新核验假设、调整后续策略，大幅减少一条道走到黑的浪费。
+2. **模糊重复检测改进**：① 对字符串参数先做轻量归一化（去首尾空白、折叠连续空格、统一小写）；② 维护最近 $N$ 步（如 4 步）的 `(tool_name, normalized_args)` 滑动窗口而非仅比对上一轮，以拦截 `A → B → A → B` 振荡死循环；③ 对检索类查询可计算字符 Bigram Jaccard 相似度（例如 > 0.92 视为高度重复）。
+3. **K8s 排障 Agent 建议架构**：外层用 3 节点固定 DAG（① 采集层并行拉取 `describe pod` / `events` / 上次退出容器 `logs --previous` → ② 诊断层短步数 ReAct 按报错特征按需查配置或近期变更历史 → ③ 建议生成与安全验证层）。验证器层用 `kubectl diff` 或 YAML Schema dry-run 校验修复补丁；硬熔断包括最大诊断步数 6 步、禁止任何写操作直接执行（必须走人工审批 HITL，见第 13/22 章）。
+4. **确定性验证器思路**：典型例子包括正则提取规则、财务报表汇总口径、API 权限配置 JSON。与其让模型再读一遍检查逻辑，不如分别挂接“正负样例单元测试跑分”“Python 精确求和交叉核对”“Schema + 模拟鉴权断言”，用 10 毫秒内的程序报错取代 2 秒的模糊自省。
+:::
