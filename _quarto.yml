@@ -6,6 +6,7 @@ book:
   title: "Agent开发实战：从原理到工程落地"
   subtitle: "核心能力、Harness 工程与生产级系统架构"
   author: "许奎"
+  cover-image: figures/cover.jpg
   chapters:
     - index.qmd
     - part: "第一篇 认知与入门"

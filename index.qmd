@@ -1,5 +1,7 @@
 # 前言 {.unnumbered}
 
+![](figures/cover.jpg){width=360px fig-align="center" fig-alt="Agent开发实战：从原理到工程落地 封面"}
+
 ::: {.callout-tip title="本书定位与阅读承诺"}
 本书不讲某个框架的 API 说明书，也不堆砌只跑得通一次的玩具 Demo。它从系统工程的第一性原理出发，带你构建一套可观测、可中断、可受控、可评测的智能体（Agent）运行时系统（Harness），并将这套能力落到真实的软件研发与企业业务场景中。
 :::
