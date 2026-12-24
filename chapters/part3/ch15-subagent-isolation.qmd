@@ -1,4 +1,4 @@
-# 子 Agent 编排、并发隔离与工作区协同（Mini Coding Agent v6） {#sec-ch15}
+# 第15章 子 Agent 编排、并发隔离与工作区协同（Mini Coding Agent v6） {#sec-ch15}
 
 ::: {.callout-tip}
 ## 本章学习目标

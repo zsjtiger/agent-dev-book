@@ -1,4 +1,4 @@
-# 状态持久化、检查点与断点恢复（Mini Coding Agent v5） {#sec-ch14}
+# 第14章 状态持久化、检查点与断点恢复（Mini Coding Agent v5） {#sec-ch14}
 
 ::: {.callout-tip}
 ## 本章学习目标

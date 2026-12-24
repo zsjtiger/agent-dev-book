@@ -1,4 +1,4 @@
-# 异构多 Agent 协作与 A2A（Agent-to-Agent）通信协议 {#sec-ch18}
+# 第18章 异构多 Agent 协作与 A2A（Agent-to-Agent）通信协议 {#sec-ch18}
 
 ::: {.callout-tip}
 ## 本章学习目标

@@ -60,10 +60,10 @@ format:
   html:
     theme: cosmo
     toc: true
-    number-sections: true
+    number-sections: false
     code-fold: false
   pdf:
     documentclass: scrbook
     toc: true
-    number-sections: true
+    number-sections: false
     colorlinks: true

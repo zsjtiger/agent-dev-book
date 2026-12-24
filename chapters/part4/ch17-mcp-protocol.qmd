@@ -1,4 +1,4 @@
-# 开放工具协议：MCP（Model Context Protocol）架构、实现与安全治理 {#sec-ch17}
+# 第17章 开放工具协议：MCP（Model Context Protocol）架构、实现与安全治理 {#sec-ch17}
 
 ::: {.callout-tip}
 ## 本章学习目标
